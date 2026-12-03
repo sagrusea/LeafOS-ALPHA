@@ -74,6 +74,14 @@ impl Keyboard {
         }
     }
 
+    pub fn alt_pressed(&self) -> bool {
+        self.left_alt || self.right_alt
+    }
+
+    pub fn shift_pressed(&self) -> bool {
+        self.left_shift || self.right_shift
+    }
+
     pub fn process_scancode(&mut self, scancode: u8) -> Option<KeyEvent> {
         if self.pause_remaining > 0 {
             self.pause_remaining -= 1;

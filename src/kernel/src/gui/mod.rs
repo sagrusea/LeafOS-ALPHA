@@ -1,7 +1,23 @@
-use crate::framebuffer;
-use crate::sync::{Mutex, Once};
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+//! Public GUI facade. Existing callers continue to use `crate::gui::*` while
+//! window management, events, widgets, and compositing live in their own modules.
+
+use backend as framebuffer;
+
+mod compositor;
+mod backend;
+mod events;
+mod renderer;
+mod widgets;
+mod window_manager;
+
+pub use events::GuiEvent;
+pub use renderer::refresh_top_bar_if_due;
+pub use window_manager::Window;
+
+use compositor::{Compositor, DamageBatch, Rect, Surface, MAX_DAMAGE_RECTS};
+use renderer::{remove_cursor, render_desktop, render_terminal_rows, render_window_area};
+use widgets::{TerminalBuffer, TerminalKeyBuffer};
+use window_manager::state;
 
 const MAX_WINDOWS: usize = 8;
 const EVENT_CAPACITY: usize = 64;
@@ -33,598 +49,9 @@ const TEXT: (u8, u8, u8) = (235, 245, 255);
 const MUTED: (u8, u8, u8) = (160, 180, 200);
 const STATUS_BAR_HEIGHT: usize = 32;
 
-static LAST_TOP_BAR_SECOND: AtomicU64 = AtomicU64::new(u64::MAX);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DockAction {
-    Terminal,
-    Edit,
-    Info,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuiEvent {
-    Key(u8),
-    Mouse {
-        x: i32,
-        y: i32,
-        buttons: u8,
-        wheel_delta: i32,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Window {
-    pub id: u32,
-    pub owner: u64,
-    pub x: usize,
-    pub y: usize,
-    pub width: usize,
-    pub height: usize,
-    pub title: [u8; 32],
-    pub title_length: usize,
-    pub visible: bool,
-    rects: [WindowRect; MAX_WINDOW_RECTS],
-    rect_count: usize,
-    texts: [WindowText; MAX_WINDOW_TEXT],
-    text_count: usize,
-    terminal: bool,
-    terminal_buffer: TerminalBuffer,
-    key_buffer: TerminalKeyBuffer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TerminalKeyBuffer {
-    bytes: [u8; KEY_BUFFER_CAPACITY],
-    head: usize,
-    length: usize,
-}
-
-impl TerminalKeyBuffer {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; KEY_BUFFER_CAPACITY],
-            head: 0,
-            length: 0,
-        }
-    }
-
-    fn push(&mut self, byte: u8) {
-        if self.length == KEY_BUFFER_CAPACITY {
-            return;
-        }
-        let tail = (self.head + self.length) % KEY_BUFFER_CAPACITY;
-        self.bytes[tail] = byte;
-        self.length += 1;
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() > KEY_BUFFER_CAPACITY.saturating_sub(self.length) {
-            return false;
-        }
-        for byte in bytes.iter().copied() {
-            self.push(byte);
-        }
-        true
-    }
-
-    fn pop(&mut self) -> Option<u8> {
-        if self.length == 0 {
-            return None;
-        }
-        let byte = self.bytes[self.head];
-        self.head = (self.head + 1) % KEY_BUFFER_CAPACITY;
-        self.length -= 1;
-        Some(byte)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TerminalLine {
-    bytes: [u8; TERMINAL_COLUMNS],
-    color: u32,
-    length: usize,
-}
-
-impl TerminalLine {
-    const EMPTY: Self = Self {
-        bytes: [0; TERMINAL_COLUMNS],
-        color: 0,
-        length: 0,
-    };
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TerminalBuffer {
-    lines: [TerminalLine; TERMINAL_ROWS],
-    first_line: usize,
-    line_count: usize,
-    cursor_column: usize,
-    scrollback_offset: usize,
-    input_anchor: Option<(usize, usize)>,
-    input_cursor: Option<(usize, usize)>,
-    pending_rows: Option<(usize, usize)>,
-    pending_full_redraw: bool,
-    foreground: (u8, u8, u8),
-}
-
-impl TerminalBuffer {
-    const fn new() -> Self {
-        Self {
-            lines: [TerminalLine::EMPTY; TERMINAL_ROWS],
-            first_line: 0,
-            line_count: 1,
-            cursor_column: 0,
-            scrollback_offset: 0,
-            input_anchor: None,
-            input_cursor: None,
-            pending_rows: None,
-            pending_full_redraw: false,
-            foreground: DEFAULT_TERMINAL_TEXT,
-        }
-    }
-
-    fn set_foreground(&mut self, color: (u8, u8, u8)) {
-        self.foreground = color;
-    }
-
-    fn append(&mut self, bytes: &[u8]) -> (usize, usize, bool) {
-        let start_row = self.line_count - 1;
-        let first_line = self.first_line;
-        if !bytes.is_empty() {
-            self.scrollback_offset = 0;
-        }
-        for byte in bytes.iter().copied() {
-            match byte {
-                b'\n' => self.new_line(),
-                b'\r' => {
-                    let line = self.current_line_mut();
-                    line.bytes = [0; TERMINAL_COLUMNS];
-                    line.color = 0;
-                    line.length = 0;
-                    self.cursor_column = 0;
-                }
-                b'\t' => {
-                    for _ in 0..4 {
-                        self.append_byte(b' ');
-                    }
-                }
-                byte if byte >= b' ' && byte != 0x7f => self.append_byte(byte),
-                _ => {}
-            }
-        }
-        (start_row, self.line_count - 1, self.first_line != first_line)
-    }
-
-    fn append_byte(&mut self, byte: u8) {
-        if self.cursor_column == TERMINAL_COLUMNS {
-            self.new_line();
-        }
-        let column = self.cursor_column;
-        let color = (u32::from(self.foreground.0) << 16)
-            | (u32::from(self.foreground.1) << 8)
-            | u32::from(self.foreground.2);
-        let line = self.current_line_mut();
-        if line.length == 0 {
-            line.color = color;
-        }
-        line.bytes[column] = byte;
-        line.length = line.length.max(column + 1);
-        self.cursor_column += 1;
-    }
-
-    fn new_line(&mut self) {
-        let next_line = if self.line_count < TERMINAL_ROWS {
-            let next_line = (self.first_line + self.line_count) % TERMINAL_ROWS;
-            self.line_count += 1;
-            next_line
-        } else {
-            self.first_line = (self.first_line + 1) % TERMINAL_ROWS;
-            (self.first_line + self.line_count - 1) % TERMINAL_ROWS
-        };
-        self.lines[next_line] = TerminalLine::EMPTY;
-        self.cursor_column = 0;
-        self.scrollback_offset = 0;
-    }
-
-    fn current_line_mut(&mut self) -> &mut TerminalLine {
-        let index = (self.first_line + self.line_count - 1) % TERMINAL_ROWS;
-        &mut self.lines[index]
-    }
-
-    fn begin_input(&mut self) {
-        let line = (self.first_line + self.line_count - 1) % TERMINAL_ROWS;
-        self.input_anchor = Some((line, self.cursor_column));
-        self.input_cursor = None;
-    }
-
-    fn redraw_input(&mut self, bytes: &[u8], cursor: usize) {
-        let Some((anchor_line, anchor_column)) = self.input_anchor else {
-            return;
-        };
-        let anchor_row = (anchor_line + TERMINAL_ROWS - self.first_line) % TERMINAL_ROWS;
-        if anchor_row >= self.line_count {
-            return;
-        }
-
-        let anchor = &mut self.lines[anchor_line];
-        anchor.bytes[anchor_column..].fill(0);
-        if anchor_column == 0 {
-            anchor.color = 0;
-        }
-        anchor.length = anchor_column;
-        for row in anchor_row + 1..self.line_count {
-            let line_index = (self.first_line + row) % TERMINAL_ROWS;
-            self.lines[line_index] = TerminalLine::EMPTY;
-        }
-        self.line_count = anchor_row + 1;
-        self.cursor_column = anchor_column;
-        self.input_cursor = None;
-
-        for (index, byte) in bytes.iter().copied().enumerate() {
-            if index == cursor {
-                self.mark_input_cursor();
-            }
-            self.append(&[byte]);
-        }
-        if cursor >= bytes.len() {
-            self.mark_input_cursor();
-        }
-    }
-
-    fn mark_input_cursor(&mut self) {
-        if self.cursor_column == TERMINAL_COLUMNS {
-            self.new_line();
-        }
-        let line = (self.first_line + self.line_count - 1) % TERMINAL_ROWS;
-        self.input_cursor = Some((line, self.cursor_column));
-    }
-
-    fn record_pending_damage(&mut self, rows: (usize, usize), full_redraw: bool) {
-        if full_redraw {
-            self.pending_full_redraw = true;
-            self.pending_rows = None;
-        } else if !self.pending_full_redraw {
-            self.pending_rows = Some(match self.pending_rows {
-                Some((start, end)) => (start.min(rows.0), end.max(rows.1)),
-                None => rows,
-            });
-        }
-    }
-
-    fn take_pending_damage(&mut self) -> Option<Option<(usize, usize)>> {
-        if !self.pending_full_redraw && self.pending_rows.is_none() {
-            return None;
-        }
-        let rows = if self.pending_full_redraw {
-            None
-        } else {
-            self.pending_rows
-        };
-        self.pending_full_redraw = false;
-        self.pending_rows = None;
-        Some(rows)
-    }
-
-    fn scroll(&mut self, delta: i32, visible_rows: usize) -> bool {
-        let max_offset = self.line_count.saturating_sub(visible_rows);
-        let new_offset = (self.scrollback_offset as i64 + i64::from(delta))
-            .clamp(0, max_offset as i64) as usize;
-        let changed = self.scrollback_offset != new_offset;
-        self.scrollback_offset = new_offset;
-        changed
-    }
-
-    #[cfg(test)]
-    fn line(&self, row: usize) -> &[u8] {
-        let index = (self.first_line + row) % TERMINAL_ROWS;
-        &self.lines[index].bytes[..self.lines[index].length]
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WindowRect {
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    color: (u8, u8, u8),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WindowText {
-    x: usize,
-    y: usize,
-    bytes: [u8; MAX_TEXT_BYTES],
-    length: usize,
-    color: (u8, u8, u8),
-}
-
-impl WindowText {
-    const EMPTY: Self = Self {
-        x: 0,
-        y: 0,
-        bytes: [0; MAX_TEXT_BYTES],
-        length: 0,
-        color: (0, 0, 0),
-    };
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WindowSnapshot {
-    id: u32,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-    title: [u8; 32],
-    title_length: usize,
-    rect_count: usize,
-}
-
-impl WindowRect {
-    const EMPTY: Self = Self {
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0,
-        color: (0, 0, 0),
-    };
-}
-
-impl Window {
-    const fn empty() -> Self {
-        Self {
-            id: 0,
-            owner: 0,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            title: [0; 32],
-            title_length: 0,
-            visible: false,
-            rects: [WindowRect::EMPTY; MAX_WINDOW_RECTS],
-            rect_count: 0,
-            texts: [WindowText::EMPTY; MAX_WINDOW_TEXT],
-            text_count: 0,
-            terminal: false,
-            terminal_buffer: TerminalBuffer::new(),
-            key_buffer: TerminalKeyBuffer::new(),
-        }
-    }
-
-    fn add_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) -> bool {
-        if width == 0
-            || height == 0
-            || x.saturating_add(width) > self.width
-            || y.saturating_add(height) > self.height
-            || self.rect_count == MAX_WINDOW_RECTS
-        {
-            return false;
-        }
-        self.rects[self.rect_count] = WindowRect {
-            x,
-            y,
-            width,
-            height,
-            color,
-        };
-        self.rect_count += 1;
-        true
-    }
-
-    fn add_text(&mut self, x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) -> bool {
-        let pixel_width = text.len().saturating_mul(TERMINAL_CELL_WIDTH);
-        if text.is_empty()
-            || text.len() > MAX_TEXT_BYTES
-            || x.saturating_add(pixel_width) > self.width
-            || y.saturating_add(8) > self.height
-            || self.text_count == MAX_WINDOW_TEXT
-        {
-            return false;
-        }
-        let command = &mut self.texts[self.text_count];
-        command.x = x;
-        command.y = y;
-        command.bytes[..text.len()].copy_from_slice(text);
-        command.length = text.len();
-        command.color = color;
-        self.text_count += 1;
-        true
-    }
-}
-
-struct GuiState {
-    active: bool,
-    next_window_id: u32,
-    windows: [Window; MAX_WINDOWS],
-    z_order: [usize; MAX_WINDOWS],
-    focused: Option<u32>,
-    cursor: (i32, i32),
-    mouse_buttons: u8,
-    mouse_inverse: bool,
-    dragging: Option<(u32, i32, i32)>,
-    resizing: Option<(u32, i32, i32, usize, usize)>,
-    drag_surface: Option<DragSurface>,
-    terminal_batch_owner: Option<u64>,
-    terminal_batch_depth: usize,
-    events: [Option<(u64, GuiEvent)>; EVENT_CAPACITY],
-    event_head: usize,
-    event_length: usize,
-}
-
-struct DragSurface {
-    window_id: u32,
-    width: usize,
-    height: usize,
-    pixels: Vec<u8>,
-    background_width: usize,
-    background_height: usize,
-    background: Vec<u8>,
-}
-
-impl GuiState {
-    const fn new() -> Self {
-        Self {
-            active: false,
-            next_window_id: 1,
-            windows: [Window::empty(); MAX_WINDOWS],
-            z_order: [0, 1, 2, 3, 4, 5, 6, 7],
-            focused: None,
-            cursor: (640, 400),
-            mouse_buttons: 0,
-            mouse_inverse: false,
-            dragging: None,
-            resizing: None,
-            drag_surface: None,
-            terminal_batch_owner: None,
-            terminal_batch_depth: 0,
-            events: [None; EVENT_CAPACITY],
-            event_head: 0,
-            event_length: 0,
-        }
-    }
-
-    fn raise_window(&mut self, slot: usize) {
-        let Some(position) = self.z_order.iter().position(|&entry| entry == slot) else {
-            return;
-        };
-        for index in position..MAX_WINDOWS - 1 {
-            self.z_order[index] = self.z_order[index + 1];
-        }
-        self.z_order[MAX_WINDOWS - 1] = slot;
-    }
-
-    fn toggle_mouse_inverse(&mut self) -> bool {
-        self.mouse_inverse = !self.mouse_inverse;
-        self.mouse_inverse
-    }
-
-    fn scroll_delta(&self, delta: i32) -> i32 {
-        if self.mouse_inverse {
-            delta.saturating_neg()
-        } else {
-            delta
-        }
-    }
-
-    fn push_event(&mut self, owner: u64, event: GuiEvent) {
-        if self.event_length == EVENT_CAPACITY {
-            return;
-        }
-        let index = (self.event_head + self.event_length) % EVENT_CAPACITY;
-        self.events[index] = Some((owner, event));
-        self.event_length += 1;
-    }
-
-    fn focused_window_slot(&self) -> Option<usize> {
-        let id = self.focused?;
-        self.windows
-            .iter()
-            .position(|window| window.visible && window.id == id)
-    }
-
-    fn push_focused_key(&mut self, byte: u8) -> bool {
-        if !self.active {
-            return false;
-        }
-        let Some(slot) = self.focused_window_slot() else {
-            return true;
-        };
-        let owner = self.windows[slot].owner;
-        if self.windows[slot].terminal {
-            self.windows[slot].key_buffer.push(byte);
-        }
-        self.push_event(owner, GuiEvent::Key(byte));
-        true
-    }
-
-    fn pop_focused_terminal_key(&mut self, owner: u64) -> Option<u8> {
-        if !self.active
-            || !self.focused_window_slot().is_some_and(|slot| {
-                let window = &self.windows[slot];
-                window.terminal && window.owner == owner
-            })
-        {
-            return None;
-        }
-        self.windows
-            .iter_mut()
-            .find(|window| window.terminal && window.visible && window.owner == owner)?
-            .key_buffer
-            .pop()
-    }
-
-    fn pop_event(&mut self, owner: u64) -> Option<GuiEvent> {
-        if self.event_length == 0 {
-            return None;
-        }
-        for offset in 0..self.event_length {
-            let index = (self.event_head + offset) % EVENT_CAPACITY;
-            if self.events[index].is_some_and(|(event_owner, _)| event_owner == owner) {
-                let event = self.events[index].take().map(|(_, event)| event);
-                if offset == 0 {
-                    self.event_head = (self.event_head + 1) % EVENT_CAPACITY;
-                } else {
-                    let mut current = index;
-                    while current != self.event_head {
-                        let previous = (current + EVENT_CAPACITY - 1) % EVENT_CAPACITY;
-                        self.events[current] = self.events[previous].take();
-                        current = previous;
-                    }
-                    self.event_head = (self.event_head + 1) % EVENT_CAPACITY;
-                }
-                self.event_length -= 1;
-                return event;
-            }
-        }
-        None
-    }
-
-    fn remove_owner_events(&mut self, owner: u64) {
-        let mut retained = [None; EVENT_CAPACITY];
-        let mut retained_length = 0;
-        for offset in 0..self.event_length {
-            let index = (self.event_head + offset) % EVENT_CAPACITY;
-            if let Some(event) = self.events[index]
-                && event.0 != owner
-            {
-                retained[retained_length] = Some(event);
-                retained_length += 1;
-            }
-        }
-        self.events = retained;
-        self.event_head = 0;
-        self.event_length = retained_length;
-    }
-}
-
-static GUI: Once<Mutex<GuiState>> = Once::new();
-static CANVAS_LOCK: Mutex<()> = Mutex::new(());
-
-fn state() -> &'static Mutex<GuiState> {
-    GUI.call_once(|| Mutex::new(GuiState::new()))
-}
-
-fn focused_title(gui: &GuiState) -> ([u8; 32], usize) {
-    let mut title = [0; 32];
-    let title_length = gui
-        .focused_window_slot()
-        .map(|slot| {
-            let window = &gui.windows[slot];
-            title[..window.title_length].copy_from_slice(&window.title[..window.title_length]);
-            window.title_length
-        })
-        .unwrap_or_else(|| {
-            title[..7].copy_from_slice(b"Desktop");
-            7
-        });
-    (title, title_length)
-}
-
 pub fn initialize() {
     let _ = state();
+    renderer::initialize();
 }
 
 pub fn enable() {
@@ -646,18 +73,13 @@ pub fn leave() {
             return;
         }
         gui.active = false;
-        gui.event_head = 0;
-        gui.event_length = 0;
+        gui.clear_events();
         gui.mouse_buttons = 0;
         gui.dragging = None;
         gui.resizing = None;
         gui.cursor
     };
-    toggle_cursor(cursor);
-}
-
-pub fn push_key(byte: u8) -> bool {
-    state().lock().push_focused_key(byte)
+    remove_cursor(cursor);
 }
 
 fn bottom_dock_bounds(screen_width: usize, screen_height: usize) -> (usize, usize, usize, usize) {
@@ -682,385 +104,27 @@ fn dock_button_bounds(
     (x, y, button_width, button_height)
 }
 
-fn point_in_rect(x: i32, y: i32, rect: (usize, usize, usize, usize)) -> bool {
-    x >= 0
-        && y >= 0
-        && (x as usize) >= rect.0
-        && (y as usize) >= rect.1
-        && (x as usize) < rect.0.saturating_add(rect.2)
-        && (y as usize) < rect.1.saturating_add(rect.3)
+pub fn push_key(byte: u8) -> bool {
+    events::push_key(byte)
 }
 
-fn dock_action_at(x: i32, y: i32, screen_width: usize, screen_height: usize) -> Option<DockAction> {
-    let dock = bottom_dock_bounds(screen_width, screen_height);
-    [DockAction::Terminal, DockAction::Edit, DockAction::Info]
-        .into_iter()
-        .enumerate()
-        .find_map(|(index, action)| {
-            point_in_rect(x, y, dock_button_bounds(index, dock)).then_some(action)
-        })
-}
-
-pub fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
-    let (old_cursor, focus_changed, geometry_damage, drag_window_id, effective_wheel_delta);
-    let mut scroll_owner = None;
-    let mut close_terminal_owner = None;
-    let mut launch_terminal = false;
-    let mut dock_command_result = None;
-    let mut dock_command_missing_terminal = false;
-    {
-        let mut gui = state().lock();
-        if !gui.active {
-            return;
-        }
-        old_cursor = gui.cursor;
-        let old_focus = gui.focused;
-        let old_buttons = gui.mouse_buttons;
-        let screen = framebuffer::dimensions().unwrap_or((1280, 800));
-        let dock = bottom_dock_bounds(screen.0, screen.1);
-        let pointer_in_top_bar = (0..STATUS_BAR_HEIGHT as i32).contains(&y);
-        let pointer_in_dock = point_in_rect(x, y, dock);
-        let system_layer_pointer = pointer_in_top_bar || pointer_in_dock;
-        let click_started = buttons & 1 != 0 && old_buttons & 1 == 0;
-        let dock_action = if click_started && pointer_in_dock {
-            dock_action_at(x, y, screen.0, screen.1)
-        } else {
-            None
-        };
-        gui.cursor = (x, y);
-        gui.mouse_buttons = buttons;
-        effective_wheel_delta = gui.scroll_delta(wheel_delta);
-        let mut damage = None;
-        if click_started && system_layer_pointer {
-            gui.dragging = None;
-            gui.resizing = None;
-            gui.drag_surface = None;
-            match dock_action {
-                Some(DockAction::Terminal) => launch_terminal = true,
-                Some(action @ (DockAction::Edit | DockAction::Info)) => {
-                    let terminal_slot = gui
-                        .focused_window_slot()
-                        .filter(|&slot| gui.windows[slot].terminal)
-                        .or_else(|| {
-                            gui.z_order.iter().rev().copied().find(|&slot| {
-                                let window = &gui.windows[slot];
-                                window.visible && window.terminal
-                            })
-                        });
-                    if let Some(slot) = terminal_slot {
-                        let command: &[u8] = match action {
-                            DockAction::Edit => b"edit ",
-                            DockAction::Info => b"info\n",
-                            DockAction::Terminal => unreachable!(),
-                        };
-                        let id = gui.windows[slot].id;
-                        let owner = gui.windows[slot].owner;
-                        gui.focused = Some(id);
-                        gui.raise_window(slot);
-                        let queued = gui.windows[slot].key_buffer.push_bytes(command);
-                        dock_command_result = Some((owner, queued));
-                    } else {
-                        dock_command_missing_terminal = true;
-                    }
-                }
-                None => {}
-            }
-        } else if buttons & 1 == 0 {
-            gui.dragging = None;
-            gui.resizing = None;
-            gui.drag_surface = None;
-        } else if let Some((id, start_x, start_y, start_width, start_height)) = gui.resizing {
-            if let Some(window) = gui
-                .windows
-                .iter_mut()
-                .find(|window| window.visible && window.id == id)
-            {
-                let max_width = screen.0.saturating_sub(window.x).max(1);
-                let dock_top = bottom_dock_bounds(screen.0, screen.1).1;
-                let max_height = dock_top.saturating_sub(window.y).max(1);
-                let min_width = MIN_WINDOW_WIDTH.min(max_width);
-                let min_height = MIN_WINDOW_HEIGHT.min(max_height);
-                let width = (start_width as i64 + i64::from(x - start_x))
-                    .clamp(min_width as i64, max_width as i64) as usize;
-                let height = (start_height as i64 + i64::from(y - start_y))
-                    .clamp(min_height as i64, max_height as i64)
-                    as usize;
-                if window.width != width || window.height != height {
-                    let old_geometry = (window.x, window.y, window.width, window.height);
-                    window.width = width;
-                    window.height = height;
-                    damage = Some((old_geometry, (window.x, window.y, width, height)));
-                }
-            } else {
-                gui.resizing = None;
-            }
-        } else if let Some((id, offset_x, offset_y)) = gui.dragging {
-            if let Some(window) = gui
-                .windows
-                .iter_mut()
-                .find(|window| window.visible && window.id == id)
-            {
-                let max_x = screen.0.saturating_sub(window.width);
-                let dock_top = bottom_dock_bounds(screen.0, screen.1).1;
-                let max_y = dock_top
-                    .saturating_sub(window.height)
-                    .max(STATUS_BAR_HEIGHT);
-                let new_x =
-                    x.saturating_sub(offset_x)
-                        .clamp(0, max_x.min(i32::MAX as usize) as i32) as usize;
-                let new_y = y.saturating_sub(offset_y).clamp(
-                    STATUS_BAR_HEIGHT as i32,
-                    max_y.min(i32::MAX as usize) as i32,
-                ) as usize;
-                if window.x != new_x || window.y != new_y {
-                    let old_geometry = (window.x, window.y, window.width, window.height);
-                    window.x = new_x;
-                    window.y = new_y;
-                    damage = Some((old_geometry, (new_x, new_y, window.width, window.height)));
-                }
-            } else {
-                gui.dragging = None;
-            }
-        }
-
-        let hit_slot = (!system_layer_pointer)
-            .then(|| {
-                gui.z_order.iter().rev().copied().find(|&slot| {
-                    let window = &gui.windows[slot];
-                    window.visible
-                        && x >= window.x as i32
-                        && y >= window.y as i32
-                        && x < window.x.saturating_add(window.width) as i32
-                        && y < window.y.saturating_add(window.height) as i32
-                })
-            })
-            .flatten();
-        if effective_wheel_delta != 0 {
-            if let Some(slot) = hit_slot {
-                let window = &mut gui.windows[slot];
-                if window.terminal {
-                    let rows = window
-                        .height
-                        .saturating_sub(54)
-                        .checked_div(TERMINAL_LINE_STRIDE)
-                        .unwrap_or(0);
-                    let visible_rows = rows.min(TERMINAL_ROWS);
-                    if window
-                        .terminal_buffer
-                        .scroll(effective_wheel_delta, visible_rows)
-                    {
-                        scroll_owner = Some(window.owner);
-                    }
-                }
-            }
-        }
-
-        if click_started && !system_layer_pointer {
-            let hit = hit_slot.map(|slot| gui.windows[slot].id);
-            let close_id = hit.and_then(|id| {
-                gui.windows
-                    .iter()
-                    .find(|window| {
-                        window.id == id
-                            && window.width >= 24
-                            && x >= (window.x + window.width - 22) as i32
-                            && x < (window.x + window.width - 6) as i32
-                            && y >= (window.y + 8) as i32
-                            && y < (window.y + 24) as i32
-                    })
-                    .map(|window| window.id)
-            });
-            if let Some(id) = close_id {
-                let owner = gui
-                    .windows
-                    .iter()
-                    .find(|window| window.id == id)
-                    .map(|window| window.owner)
-                    .unwrap_or(0);
-                close_terminal_owner = gui
-                    .windows
-                    .iter()
-                    .find(|window| window.id == id && window.terminal)
-                    .map(|window| window.owner);
-                if let Some(window) = gui.windows.iter_mut().find(|window| window.id == id) {
-                    window.visible = false;
-                }
-                if gui.focused == Some(id) {
-                    gui.focused = None;
-                }
-                gui.remove_owner_events(owner);
-                gui.dragging = None;
-                gui.resizing = None;
-            } else {
-                gui.focused = hit;
-                if let Some(slot) = hit_slot {
-                    gui.raise_window(slot);
-                    let window = gui.windows[slot];
-                    if x >= window
-                        .x
-                        .saturating_add(window.width)
-                        .saturating_sub(RESIZE_GRIP_SIZE) as i32
-                        && y >= window
-                            .y
-                            .saturating_add(window.height)
-                            .saturating_sub(RESIZE_GRIP_SIZE) as i32
-                    {
-                        gui.drag_surface = None;
-                        gui.resizing = Some((window.id, x, y, window.width, window.height));
-                        gui.dragging = None;
-                    } else if y >= window.y as i32 && y < window.y.saturating_add(36) as i32 {
-                        gui.drag_surface = None;
-                        gui.dragging = Some((window.id, x - window.x as i32, y - window.y as i32));
-                        gui.resizing = None;
-                    } else {
-                        gui.dragging = None;
-                        gui.resizing = None;
-                    }
-                } else {
-                    gui.dragging = None;
-                    gui.resizing = None;
-                }
-            }
-        }
-        focus_changed = gui.focused != old_focus;
-        geometry_damage = damage;
-        let owner = gui
-            .focused
-            .and_then(|id| gui.windows.iter().find(|window| window.id == id))
-            .map(|window| window.owner)
-            .unwrap_or(0);
-        if !system_layer_pointer {
-            gui.push_event(
-                owner,
-                GuiEvent::Mouse {
-                    x,
-                    y,
-                    buttons,
-                    wheel_delta: effective_wheel_delta,
-                },
-            );
-        }
-        drag_window_id = gui.dragging.map(|(id, _, _)| id);
-    }
-    if focus_changed {
-        let _canvas = CANVAS_LOCK.lock();
-        render_desktop_locked();
-    } else if let Some((old_geometry, new_geometry)) = geometry_damage {
-        let _canvas = CANVAS_LOCK.lock();
-        toggle_cursor_locked(old_cursor);
-        let damage = (
-            old_geometry.0.min(new_geometry.0),
-            old_geometry.1.min(new_geometry.1),
-            old_geometry
-                .0
-                .saturating_add(old_geometry.2)
-                .max(new_geometry.0.saturating_add(new_geometry.2)),
-            old_geometry
-                .1
-                .saturating_add(old_geometry.3)
-                .max(new_geometry.1.saturating_add(new_geometry.3)),
-        );
-        framebuffer::begin_frame();
-        if let Some(window_id) = drag_window_id {
-            let needs_snapshot = state()
-                .lock()
-                .drag_surface
-                .as_ref()
-                .is_none_or(|surface| surface.window_id != window_id);
-            if needs_snapshot {
-                if let Some((width, height, pixels)) = framebuffer::snapshot_rect(
-                    old_geometry.0,
-                    old_geometry.1,
-                    old_geometry.2,
-                    old_geometry.3,
-                ) {
-                    if let Some((screen_width, screen_height)) = framebuffer::dimensions() {
-                        render_desktop_contents(Some(window_id), false);
-                        if let Some((background_width, background_height, background)) =
-                            framebuffer::snapshot_rect(0, 0, screen_width, screen_height)
-                        {
-                            state().lock().drag_surface = Some(DragSurface {
-                                window_id,
-                                width,
-                                height,
-                                pixels,
-                                background_width,
-                                background_height,
-                                background,
-                            });
-                        } else {
-                            render_desktop_contents(None, false);
-                        }
-                    }
-                }
-            }
-        }
-        render_drag_damage_locked(old_geometry, new_geometry, drag_window_id);
-        framebuffer::end_frame_with_rect(
-            damage.0,
-            damage.1,
-            damage.2.saturating_sub(damage.0),
-            damage.3.saturating_sub(damage.1),
-        );
-        toggle_cursor_locked((x, y));
-    } else if let Some(owner) = scroll_owner {
-        let _canvas = CANVAS_LOCK.lock();
-        toggle_cursor_locked(old_cursor);
-        render_terminal_rows_locked(owner, None);
-        toggle_cursor_locked((x, y));
-    } else {
-        let _canvas = CANVAS_LOCK.lock();
-        toggle_cursor_locked(old_cursor);
-        toggle_cursor_locked((x, y));
-    }
-    if dock_command_missing_terminal {
-        crate::serial_println!("[WARN] Dock shortcut requires an open terminal");
-    }
-    if let Some((owner, queued)) = dock_command_result
-        && !queued
-    {
-        crate::serial_println!(
-            "[WARN] Could not queue dock shortcut in terminal task {}: input buffer is full",
-            owner
-        );
-    }
-    if let Some(owner) = close_terminal_owner
-        && let Err(error) = crate::scheduler::request_terminate_task(
-            crate::scheduler::TaskId::from_raw(owner),
-            0,
-        )
-    {
-        crate::serial_println!(
-            "[WARN] Could not stop closed terminal task {}: {:?}",
-            owner,
-            error
-        );
-    }
-    if launch_terminal {
-        match crate::scheduler::spawn_detached(crate::shell::run_service_task) {
-            Ok(task) => {
-                crate::serial_println!(
-                    "[INFO] Started terminal shell task {} from the dock",
-                    task.get()
-                );
-            }
-            Err(error) => {
-                crate::serial_println!(
-                    "[WARN] Could not start a terminal shell from the dock: {:?}",
-                    error
-                );
-            }
-        }
+pub fn cycle_focus(reverse: bool) {
+    let changed = state().lock().cycle_focus(reverse);
+    if changed {
         render_desktop();
     }
 }
 
+pub fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
+    events::push_mouse(x, y, buttons, wheel_delta);
+}
+
 pub fn toggle_mouse_inverse() -> bool {
-    state().lock().toggle_mouse_inverse()
+    events::toggle_mouse_inverse()
 }
 
 pub fn poll_event(owner: u64) -> Option<GuiEvent> {
-    state().lock().pop_event(owner)
+    events::poll_event(owner)
 }
 
 pub fn create_window(
@@ -1072,7 +136,10 @@ pub fn create_window(
     title: &[u8],
 ) -> Option<u32> {
     let mut gui = state().lock();
-    let slot = gui.windows.iter().position(|window| !window.visible)?;
+    let slot = gui
+        .windows
+        .iter()
+        .position(|window| !window.visible && !window.minimized)?;
     let mut window = Window::empty();
     window.id = gui.next_window_id;
     window.owner = owner;
@@ -1084,6 +151,8 @@ pub fn create_window(
     window.title_length = title.len().min(window.title.len());
     window.title[..window.title_length].copy_from_slice(&title[..window.title_length]);
     window.visible = true;
+    window.minimized = false;
+    window.mark_dirty();
     gui.windows[slot] = window;
     gui.raise_window(slot);
     Some(window.id)
@@ -1119,10 +188,14 @@ pub fn open_terminal_window(owner: u64) -> Option<u32> {
             .find(|window| window.terminal && window.owner == owner)
         {
             window.visible = true;
+            window.mark_dirty();
             window.key_buffer = TerminalKeyBuffer::new();
             window.id
         } else {
-            let slot = gui.windows.iter().position(|window| !window.visible)?;
+            let slot = gui
+                .windows
+                .iter()
+                .position(|window| !window.visible && !window.minimized)?;
             let mut window = Window::empty();
             window.id = gui.next_window_id;
             window.owner = owner;
@@ -1134,7 +207,9 @@ pub fn open_terminal_window(owner: u64) -> Option<u32> {
             window.title[..8].copy_from_slice(b"Terminal");
             window.title_length = 8;
             window.visible = true;
+            window.minimized = false;
             window.terminal = true;
+            window.mark_dirty();
             gui.windows[slot] = window;
             gui.raise_window(slot);
             window.id
@@ -1181,6 +256,7 @@ pub fn set_terminal_color(owner: u64, color: (u8, u8, u8)) -> bool {
         return false;
     };
     window.terminal_buffer.set_foreground(color);
+    window.mark_dirty();
     true
 }
 
@@ -1198,6 +274,7 @@ pub fn write_terminal(owner: u64, bytes: &[u8]) -> bool {
         };
         let old_line_count = window.terminal_buffer.line_count;
         let (start_row, end_row, scrolled) = window.terminal_buffer.append(bytes);
+        window.mark_dirty();
         let visible_rows =
             (window.height.saturating_sub(54) / TERMINAL_LINE_STRIDE).min(TERMINAL_ROWS);
         let full_redraw = scrolled || (old_line_count >= visible_rows && end_row != start_row);
@@ -1276,10 +353,11 @@ pub fn clear_terminal(owner: u64) -> bool {
         let foreground = window.terminal_buffer.foreground;
         window.terminal_buffer = TerminalBuffer::new();
         window.terminal_buffer.set_foreground(foreground);
+        window.mark_dirty();
         active && window.visible
     };
     if redraw {
-        render_desktop();
+        render_terminal_rows(owner, None);
     }
     true
 }
@@ -1294,6 +372,7 @@ pub fn begin_terminal_input(owner: u64) -> bool {
         return false;
     };
     window.terminal_buffer.begin_input();
+    window.mark_dirty();
     true
 }
 
@@ -1309,10 +388,11 @@ pub fn redraw_terminal_input(owner: u64, bytes: &[u8], cursor: usize) -> bool {
             return false;
         };
         window.terminal_buffer.redraw_input(bytes, cursor.min(bytes.len()));
+        window.mark_dirty();
         active && window.visible
     };
     if redraw {
-        render_desktop();
+        render_terminal_rows(owner, None);
     }
     true
 }
@@ -1330,10 +410,11 @@ pub fn finish_terminal_input(owner: u64) -> bool {
         };
         window.terminal_buffer.input_anchor = None;
         window.terminal_buffer.input_cursor = None;
+        window.mark_dirty();
         active && window.visible
     };
     if redraw {
-        render_desktop();
+        render_terminal_rows(owner, None);
     }
     true
 }
@@ -1372,16 +453,42 @@ pub fn render_terminal_editor(
             buffer.mark_input_cursor();
         }
         buffer.append(b"\n^S save  Esc/Q quit");
+        window.mark_dirty();
         active && window.visible
     };
     if redraw {
-        render_desktop();
+        render_terminal_rows(owner, None);
     }
     true
 }
 
 pub fn close_window(id: u32) -> bool {
     close_window_owned(id, 0)
+}
+
+pub fn restore_window(id: u32) -> bool {
+    let restored = {
+        let mut gui = state().lock();
+        let Some(window) = gui
+            .windows
+            .iter_mut()
+            .find(|window| window.id == id && window.minimized)
+        else {
+            return false;
+        };
+        window.minimized = false;
+        window.visible = true;
+        let Some(slot) = gui.windows.iter().position(|window| window.id == id) else {
+            return false;
+        };
+        gui.focused = Some(id);
+        gui.raise_window(slot);
+        true
+    };
+    if restored {
+        render_desktop();
+    }
+    restored
 }
 
 pub fn close_window_owned(id: u32, owner: u64) -> bool {
@@ -1395,8 +502,8 @@ pub fn close_window_owned(id: u32, owner: u64) -> bool {
             return false;
         };
         window.visible = false;
+        window.minimized = false;
         let closed_id = window.id;
-        drop(window);
         if gui.focused == Some(closed_id) {
             gui.focused = None;
         }
@@ -1419,13 +526,17 @@ pub fn close_windows_owned(owner: u64) {
                 window.visible = false;
                 changed = true;
             }
+            if window.minimized && window.owner == owner {
+                window.minimized = false;
+                changed = true;
+            }
         }
         if focused.is_some_and(|id| {
             gui.windows
                 .iter()
                 .all(|window| !window.visible || window.id != id)
         }) {
-            gui.focused = None;
+            gui.focus_top_window();
         }
         if changed {
             gui.remove_owner_events(owner);
@@ -1446,7 +557,7 @@ pub fn draw_window_rect(
     height: usize,
     color: (u8, u8, u8),
 ) -> bool {
-    let draw = {
+    let redraw = {
         let mut gui = state().lock();
         let active = gui.active;
         let Some(window) = gui
@@ -1458,14 +569,11 @@ pub fn draw_window_rect(
         };
         if !window.add_rect(x, y, width, height, color) {
             return false;
-        };
-        active.then_some((window.x, window.y, gui.cursor))
+        }
+        active
     };
-    if let Some((window_x, window_y, cursor)) = draw {
-        let _canvas = CANVAS_LOCK.lock();
-        toggle_cursor_locked(cursor);
-        framebuffer::draw_rect(window_x + x, window_y + y, width, height, color);
-        toggle_cursor_locked(cursor);
+    if redraw {
+        render_window_area(owner, id, Rect::new(x, y, width, height));
     }
     true
 }
@@ -1478,15 +586,29 @@ pub fn draw_window_text(
     text: &[u8],
     color: (u8, u8, u8),
 ) -> bool {
-    let mut gui = state().lock();
-    let Some(window) = gui
-        .windows
-        .iter_mut()
-        .find(|window| window.visible && window.id == id && window.owner == owner)
-    else {
-        return false;
+    let redraw = {
+        let mut gui = state().lock();
+        let active = gui.active;
+        let Some(window) = gui
+            .windows
+            .iter_mut()
+            .find(|window| window.visible && window.id == id && window.owner == owner)
+        else {
+            return false;
+        };
+        if !window.add_text(x, y, text, color) {
+            return false;
+        }
+        active
     };
-    window.add_text(x, y, text, color)
+    if redraw {
+        render_window_area(
+            owner,
+            id,
+            Rect::new(x, y, text.len().saturating_mul(TERMINAL_CELL_WIDTH), 8),
+        );
+    }
+    true
 }
 
 pub fn show_desktop() {
@@ -1502,448 +624,75 @@ pub fn show_desktop() {
     render_desktop();
 }
 
-fn render_desktop() {
-    if !framebuffer::is_initialized() {
-        return;
-    }
-    let _canvas = CANVAS_LOCK.lock();
-    render_desktop_locked();
-}
-
-fn render_desktop_locked() {
-    state().lock().drag_surface = None;
-    framebuffer::begin_frame();
-    render_desktop_contents(None, true);
-    framebuffer::end_frame();
-}
-
-fn render_desktop_contents(excluded_window: Option<u32>, draw_cursor: bool) {
-    let (focused, cursor, focused_title, focused_title_length) = {
-        let gui = state().lock();
-        let (title, title_length) = focused_title(&gui);
-        (gui.focused, gui.cursor, title, title_length)
-    };
-    let (screen_width, screen_height) = framebuffer::dimensions().unwrap_or((1280, 800));
-
-    framebuffer::draw_rect(0, 0, usize::MAX, usize::MAX, DESKTOP);
-
-    let gui = state().lock();
-    for slot in gui.z_order {
-        let source = &gui.windows[slot];
-        if !source.visible || Some(source.id) == excluded_window {
-            continue;
-        }
-        let window = WindowSnapshot {
-            id: source.id,
-            x: source.x,
-            y: source.y,
-            width: source.width,
-            height: source.height,
-            title: source.title,
-            title_length: source.title_length,
-            rect_count: source.rect_count,
-        };
-        draw_window_surface(source, &window, focused == Some(window.id));
-    }
-    drop(gui);
-    draw_top_bar(screen_width, &focused_title[..focused_title_length]);
-    draw_bottom_dock(screen_width, screen_height);
-    if draw_cursor {
-        toggle_cursor_locked(cursor);
-    }
-}
-
-fn draw_top_bar(screen_width: usize, active_title: &[u8]) {
-    framebuffer::draw_rect(0, 0, screen_width, STATUS_BAR_HEIGHT, PANEL);
-    framebuffer::draw_rect(0, 0, screen_width, 1, ACCENT);
-    framebuffer::draw_text(12, 12, b"LeafOS", TEXT);
-    framebuffer::draw_text(80, 12, active_title, MUTED);
-
-    let mut clock = [0; 8];
-    format_clock(&mut clock, crate::timer::ticks());
-    framebuffer::draw_text(screen_width.saturating_sub(136), 12, &clock, TEXT);
-
-    for core in 0..3 {
-        let x = screen_width.saturating_sub(44) + core * 12;
-        framebuffer::draw_rect(x, 6, 8, 14, CARD);
-        let idle = crate::scheduler::cpu_is_idle(core).unwrap_or(true);
-        let load_height = if idle { 4 } else { 12 };
-        framebuffer::draw_rect(
-            x + 1,
-            19 - load_height,
-            6,
-            load_height,
-            if idle { MUTED } else { ACCENT },
-        );
-        framebuffer::draw_text(x, 22, &[b'0' + core as u8], MUTED);
-    }
-}
-
-fn format_clock(output: &mut [u8; 8], ticks: u64) {
-    let total_seconds = ticks / crate::timer::TICKS_PER_SECOND;
-    let hours = (total_seconds / 3_600) % 24;
-    let minutes = (total_seconds / 60) % 60;
-    let seconds = total_seconds % 60;
-    output[0] = b'0' + (hours / 10) as u8;
-    output[1] = b'0' + (hours % 10) as u8;
-    output[2] = b':';
-    output[3] = b'0' + (minutes / 10) as u8;
-    output[4] = b'0' + (minutes % 10) as u8;
-    output[5] = b':';
-    output[6] = b'0' + (seconds / 10) as u8;
-    output[7] = b'0' + (seconds % 10) as u8;
-}
-
-fn draw_bottom_dock(screen_width: usize, screen_height: usize) {
-    let dock = bottom_dock_bounds(screen_width, screen_height);
-    framebuffer::draw_rect(dock.0, dock.1, dock.2, dock.3, DOCK);
-    for (index, label) in [
-        b"[ TERM ]".as_slice(),
-        b"[ EDIT ]".as_slice(),
-        b"[ INFO ]".as_slice(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let button = dock_button_bounds(index, dock);
-        framebuffer::draw_rect(button.0, button.1, button.2, button.3, DOCK_BUTTON);
-        let text_width = label.len().saturating_mul(TERMINAL_CELL_WIDTH);
-        let text_x = button.0 + button.2.saturating_sub(text_width) / 2;
-        let text_y = button.1 + button.3.saturating_sub(8) / 2;
-        framebuffer::draw_text(text_x, text_y, label, TEXT);
-    }
-}
-
-pub fn refresh_top_bar_if_due() {
-    if !framebuffer::is_initialized() {
-        return;
-    }
-    let second = crate::timer::uptime_seconds();
-    let mut previous = LAST_TOP_BAR_SECOND.load(Ordering::Acquire);
-    loop {
-        if previous == second {
-            return;
-        }
-        match LAST_TOP_BAR_SECOND.compare_exchange_weak(
-            previous,
-            second,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(actual) => previous = actual,
-        }
-    }
-
-    if !is_active() {
-        return;
-    }
-
-    let _canvas = CANVAS_LOCK.lock();
-    let (active, cursor, title) = {
-        let gui = state().lock();
-        (gui.active, gui.cursor, focused_title(&gui))
-    };
-    if !active {
-        return;
-    }
-    let (screen_width, _) = framebuffer::dimensions().unwrap_or((1280, 800));
-    toggle_cursor_locked(cursor);
-    framebuffer::begin_frame();
-    draw_top_bar(screen_width, &title.0[..title.1]);
-    framebuffer::end_frame();
-    toggle_cursor_locked(cursor);
-}
-
-fn draw_terminal_contents(window: &Window) {
-    draw_terminal_rows_contents(window, None);
-}
-
-fn draw_terminal_rows_contents(window: &Window, dirty_rows: Option<(usize, usize)>) {
-    const TERMINAL_BACKGROUND: (u8, u8, u8) = (8, 14, 22);
-    let body_x = window.x.saturating_add(8);
-    let body_y = window.y.saturating_add(46);
-    let body_width = window.width.saturating_sub(16);
-    let body_height = window.height.saturating_sub(54);
-
-    let rows = (body_height / TERMINAL_LINE_STRIDE).min(TERMINAL_ROWS);
-    let columns = (body_width / TERMINAL_CELL_WIDTH).min(TERMINAL_COLUMNS);
-    let first_visible = window
-        .terminal_buffer
-        .line_count
-        .saturating_sub(rows.saturating_add(window.terminal_buffer.scrollback_offset));
-    if dirty_rows.is_none() {
-        framebuffer::draw_rect(body_x, body_y, body_width, body_height, TERMINAL_BACKGROUND);
-    }
-    let (start_row, end_row) =
-        dirty_rows.unwrap_or((first_visible, first_visible + rows.saturating_sub(1)));
-    for row in start_row.max(first_visible)..=end_row.min(first_visible + rows.saturating_sub(1)) {
-        if rows == 0 || start_row > end_row {
-            break;
-        }
-        let line_index = (window.terminal_buffer.first_line + row) % TERMINAL_ROWS;
-        let line = &window.terminal_buffer.lines[line_index];
-        let length = line.length.min(columns);
-        framebuffer::draw_rect(
-            body_x,
-            body_y + (row - first_visible) * TERMINAL_LINE_STRIDE,
-            body_width,
-            TERMINAL_LINE_STRIDE,
-            TERMINAL_BACKGROUND,
-        );
-        if length != 0 {
-            let color = (
-                ((line.color >> 16) & 0xff) as u8,
-                ((line.color >> 8) & 0xff) as u8,
-                (line.color & 0xff) as u8,
-            );
-            framebuffer::draw_text(
-                body_x,
-                body_y + (row - first_visible) * TERMINAL_LINE_STRIDE,
-                &line.bytes[..length],
-                color,
-            );
-        }
-    }
-    if let Some((cursor_line, cursor_column)) = window.terminal_buffer.input_cursor {
-        let cursor_buffer_row =
-            (cursor_line + TERMINAL_ROWS - window.terminal_buffer.first_line) % TERMINAL_ROWS;
-        if cursor_buffer_row >= first_visible
-            && cursor_buffer_row < first_visible + rows
-            && cursor_column < columns
-            && dirty_rows.is_none_or(|(start, end)| (start..=end).contains(&cursor_buffer_row))
-        {
-            framebuffer::draw_rect(
-                body_x + cursor_column * TERMINAL_CELL_WIDTH,
-                body_y + (cursor_buffer_row - first_visible) * TERMINAL_LINE_STRIDE + 6,
-                6,
-                2,
-                window.terminal_buffer.foreground,
-            );
-        }
-    }
-}
-
-fn render_terminal_rows(owner: u64, rows: Option<(usize, usize)>) {
-    if !framebuffer::is_initialized() {
-        return;
-    }
-    let _canvas = CANVAS_LOCK.lock();
-    let (active, cursor) = {
-        let gui = state().lock();
-        (gui.active, gui.cursor)
-    };
-    if active {
-        toggle_cursor_locked(cursor);
-    }
-    render_terminal_rows_locked(owner, rows);
-    if active {
-        toggle_cursor_locked(cursor);
-    }
-}
-
-fn render_terminal_rows_locked(owner: u64, rows: Option<(usize, usize)>) {
-    if !framebuffer::is_initialized() {
-        return;
-    }
-    state().lock().drag_surface = None;
-    framebuffer::begin_frame();
-    {
-        let gui = state().lock();
-        if let Some(window) = gui
-            .windows
-            .iter()
-            .find(|window| window.visible && window.terminal && window.owner == owner)
-        {
-            draw_terminal_rows_contents(window, rows);
-        }
-    }
-    framebuffer::end_frame();
-}
-
-fn draw_window_surface(source: &Window, window: &WindowSnapshot, focused: bool) {
-    let color = if focused { ACCENT } else { CARD };
-    framebuffer::draw_rect(window.x, window.y, window.width, window.height, color);
-    framebuffer::draw_rect(window.x, window.y, window.width, 4, ACCENT);
-    framebuffer::draw_text(
-        window.x + 24,
-        window.y + 28,
-        &window.title[..window.title_length],
-        TEXT,
-    );
-    if window.width >= 24 {
-        framebuffer::draw_rect(
-            window.x + window.width - 22,
-            window.y + 8,
-            16,
-            16,
-            (150, 70, 90),
-        );
-        framebuffer::draw_text(window.x + window.width - 18, window.y + 12, b"x", TEXT);
-    }
-    if window.width >= RESIZE_GRIP_SIZE && window.height >= RESIZE_GRIP_SIZE {
-        let grip_x = window.x + window.width - RESIZE_GRIP_SIZE;
-        let grip_y = window.y + window.height - RESIZE_GRIP_SIZE;
-        framebuffer::draw_rect(grip_x + 4, grip_y + 8, 4, 1, MUTED);
-        framebuffer::draw_rect(grip_x + 7, grip_y + 5, 1, 4, MUTED);
-        framebuffer::draw_rect(grip_x + 10, grip_y + 2, 1, 7, MUTED);
-    }
-
-    if source.terminal {
-        draw_terminal_contents(source);
-    } else {
-        framebuffer::draw_text(window.x + 24, window.y + 58, b"Window surface ready", MUTED);
-        for rect in source.rects[..window.rect_count].iter() {
-            framebuffer::draw_rect(
-                window.x + rect.x,
-                window.y + rect.y,
-                rect.width,
-                rect.height,
-                rect.color,
-            );
-        }
-        for text in source.texts[..source.text_count].iter() {
-            framebuffer::draw_text(
-                window.x + text.x,
-                window.y + text.y,
-                &text.bytes[..text.length],
-                text.color,
-            );
-        }
-    }
-}
-
-fn render_drag_damage_locked(
-    old_geometry: (usize, usize, usize, usize),
-    new_geometry: (usize, usize, usize, usize),
-    dragged_window_id: Option<u32>,
-) {
-    let damage = (
-        old_geometry.0.min(new_geometry.0),
-        old_geometry.1.min(new_geometry.1),
-        old_geometry
-            .0
-            .saturating_add(old_geometry.2)
-            .max(new_geometry.0.saturating_add(new_geometry.2)),
-        old_geometry
-            .1
-            .saturating_add(old_geometry.3)
-            .max(new_geometry.1.saturating_add(new_geometry.3)),
-    );
-    let gui = state().lock();
-    if let Some(window_id) = dragged_window_id
-        && let Some(window) = gui
-            .windows
-            .iter()
-            .find(|window| window.visible && window.id == window_id)
-        && let Some(surface) = gui
-            .drag_surface
-            .as_ref()
-            .filter(|surface| surface.window_id == window_id)
-    {
-        let (screen_width, screen_height) = framebuffer::dimensions().unwrap_or((1280, 800));
-        let start_x = damage.0.min(screen_width);
-        let start_y = damage.1.min(screen_height);
-        let end_x = damage.2.min(screen_width);
-        let end_y = damage.3.min(screen_height);
-        if start_x < end_x
-            && start_y < end_y
-            && framebuffer::blit_snapshot_rect(
-                start_x,
-                start_y,
-                start_x,
-                start_y,
-                end_x - start_x,
-                end_y - start_y,
-                surface.background_width,
-                surface.background_height,
-                &surface.background,
-            )
-        {
-            framebuffer::blit_rect(
-                window.x,
-                window.y,
-                surface.width,
-                surface.height,
-                &surface.pixels,
-            );
-            return;
-        }
-    }
-
-    framebuffer::draw_rect(
-        damage.0,
-        damage.1,
-        damage.2.saturating_sub(damage.0),
-        damage.3.saturating_sub(damage.1),
-        DESKTOP,
-    );
-    for slot in gui.z_order {
-        let source = &gui.windows[slot];
-        if !source.visible || Some(source.id) == dragged_window_id {
-            continue;
-        }
-        let window_end_x = source.x.saturating_add(source.width);
-        let window_end_y = source.y.saturating_add(source.height);
-        if source.x >= damage.2
-            || window_end_x <= damage.0
-            || source.y >= damage.3
-            || window_end_y <= damage.1
-        {
-            continue;
-        }
-        let window = WindowSnapshot {
-            id: source.id,
-            x: source.x,
-            y: source.y,
-            width: source.width,
-            height: source.height,
-            title: source.title,
-            title_length: source.title_length,
-            rect_count: source.rect_count,
-        };
-        draw_window_surface(source, &window, gui.focused == Some(source.id));
-    }
-    if let Some(window_id) = dragged_window_id
-        && let Some(window) = gui
-            .windows
-            .iter()
-            .find(|window| window.visible && window.id == window_id)
-    {
-        let snapshot = WindowSnapshot {
-            id: window.id,
-            x: window.x,
-            y: window.y,
-            width: window.width,
-            height: window.height,
-            title: window.title,
-            title_length: window.title_length,
-            rect_count: window.rect_count,
-        };
-        draw_window_surface(window, &snapshot, gui.focused == Some(window.id));
-    }
-    let (screen_width, screen_height) = framebuffer::dimensions().unwrap_or((1280, 800));
-    let (title, title_length) = focused_title(&gui);
-    draw_top_bar(screen_width, &title[..title_length]);
-    draw_bottom_dock(screen_width, screen_height);
-}
-
-fn toggle_cursor((x, y): (i32, i32)) {
-    let _canvas = CANVAS_LOCK.lock();
-    toggle_cursor_locked((x, y));
-}
-
-fn toggle_cursor_locked((x, y): (i32, i32)) {
-    if x < 0 || y < 0 {
-        return;
-    }
-    framebuffer::xor_rect(x as usize, y as usize, 10, 2, TEXT);
-    framebuffer::xor_rect(x as usize, y as usize, 2, 10, TEXT);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::window_manager::GuiState;
+
+    #[test_case]
+    fn mouse_cursor_updates_when_no_window_is_visible() {
+        let (
+            previous_active,
+            previous_cursor,
+            previous_buttons,
+            previous_focus,
+            previous_launcher_open,
+            previous_dragging,
+            previous_resizing,
+            previous_visibility,
+            previous_minimized,
+        ) = {
+            let mut gui = state().lock();
+            let previous_visibility: [bool; MAX_WINDOWS] =
+                core::array::from_fn(|index| gui.windows[index].visible);
+            let previous_minimized: [bool; MAX_WINDOWS] =
+                core::array::from_fn(|index| gui.windows[index].minimized);
+            let previous = (
+                gui.active,
+                gui.cursor,
+                gui.mouse_buttons,
+                gui.focused,
+                gui.launcher_open,
+                gui.dragging,
+                gui.resizing,
+                previous_visibility,
+                previous_minimized,
+            );
+            gui.active = true;
+            gui.mouse_buttons = 0;
+            gui.focused = None;
+            gui.launcher_open = false;
+            gui.dragging = None;
+            gui.resizing = None;
+            for window in &mut gui.windows {
+                window.visible = false;
+                window.minimized = false;
+            }
+            previous
+        };
+
+        events::push_mouse(10, 10, 0, 0);
+        assert_eq!(state().lock().cursor, (10, 10));
+        events::push_mouse(previous_cursor.0, previous_cursor.1, 0, 0);
+
+        {
+            let mut gui = state().lock();
+            gui.active = previous_active;
+            gui.cursor = previous_cursor;
+            gui.mouse_buttons = previous_buttons;
+            gui.focused = previous_focus;
+            gui.launcher_open = previous_launcher_open;
+            gui.dragging = previous_dragging;
+            gui.resizing = previous_resizing;
+            for index in 0..MAX_WINDOWS {
+                gui.windows[index].visible = previous_visibility[index];
+                gui.windows[index].minimized = previous_minimized[index];
+            }
+        }
+        if previous_active {
+            render_desktop();
+        }
+    }
 
     #[test_case]
     fn event_queue_is_fifo_and_bounded() {
@@ -1998,6 +747,7 @@ mod tests {
 
     #[test_case]
     fn dock_shortcut_hitboxes_match_the_centered_dock() {
+        use super::events::{dock_action_at, DockAction};
         let dock = bottom_dock_bounds(1920, 1080);
         assert_eq!(dock, (760, 1016, 400, 48));
         let actions = [DockAction::Terminal, DockAction::Edit, DockAction::Info];
@@ -2019,9 +769,9 @@ mod tests {
     #[test_case]
     fn live_clock_formats_ticks_as_twenty_four_hour_time() {
         let mut clock = [0; 8];
-        format_clock(&mut clock, 12_345);
+        renderer::format_clock(&mut clock, 12_345);
         assert_eq!(&clock, b"00:02:03");
-        format_clock(&mut clock, 24 * 60 * 60 * crate::timer::TICKS_PER_SECOND);
+        renderer::format_clock(&mut clock, 24 * 60 * 60 * crate::timer::TICKS_PER_SECOND);
         assert_eq!(&clock, b"00:00:00");
     }
 
@@ -2044,6 +794,84 @@ mod tests {
         assert_eq!(state.z_order, [0, 1, 3, 4, 5, 6, 7, 2]);
         state.raise_window(0);
         assert_eq!(state.z_order, [1, 3, 4, 5, 6, 7, 2, 0]);
+    }
+
+    #[test_case]
+    fn alt_tab_cycles_visible_windows_in_z_order() {
+        let mut state = GuiState::new();
+        for (slot, id) in [(0, 10), (1, 11), (2, 12)] {
+            let mut window = Window::empty();
+            window.id = id;
+            window.visible = true;
+            state.windows[slot] = window;
+        }
+        state.focused = Some(10);
+
+        assert!(state.cycle_focus(false));
+        assert_eq!(state.focused, Some(11));
+        assert!(state.cycle_focus(true));
+        assert_eq!(state.focused, Some(12));
+
+        state.windows[1].visible = false;
+        assert!(state.cycle_focus(false));
+        assert_eq!(state.focused, Some(10));
+    }
+
+    #[test_case]
+    fn window_minimize_and_maximize_preserve_restorable_state() {
+        let mut state = GuiState::new();
+        let mut window = Window::empty();
+        window.id = 10;
+        window.visible = true;
+        window.x = 40;
+        window.y = 50;
+        window.width = 300;
+        window.height = 200;
+        state.windows[0] = window;
+        state.focused = Some(10);
+
+        assert!(state.minimize_window(10));
+        assert!(!state.windows[0].visible);
+        assert!(state.windows[0].minimized);
+        assert_eq!(state.focused, None);
+
+        state.windows[0].visible = true;
+        state.windows[0].minimized = false;
+        assert_eq!(
+            state.toggle_maximized(10, 1280, 736),
+            Some(((40, 50, 300, 200), (8, 40, 1264, 688)))
+        );
+        assert!(state.windows[0].maximized);
+        assert_eq!(
+            state.toggle_maximized(10, 1280, 736),
+            Some(((8, 40, 1264, 688), (40, 50, 300, 200)))
+        );
+        assert!(!state.windows[0].maximized);
+    }
+
+    #[test_case]
+    fn taskbar_hitboxes_follow_visible_and_minimized_windows() {
+        let mut state = GuiState::new();
+        for (slot, id, minimized) in [(0, 10, false), (1, 11, true)] {
+            let mut window = Window::empty();
+            window.id = id;
+            window.visible = !minimized;
+            window.minimized = minimized;
+            state.windows[slot] = window;
+        }
+
+        assert_eq!(
+            window_manager::taskbar_window_at(&state, 190, 12, 1280),
+            Some(10)
+        );
+        assert_eq!(
+            window_manager::taskbar_window_at(&state, 290, 12, 1280),
+            Some(11)
+        );
+        assert_eq!(
+            window_manager::taskbar_window_at(&state, 278, 12, 1280),
+            None
+        );
     }
 
     #[test_case]

@@ -158,7 +158,14 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
     let mut keyboard = KEYBOARD.lock();
 
     if let Some(event) = keyboard.process_scancode(scancode) {
-        if event.state == KeyState::Pressed {
+        if event.state == KeyState::Pressed
+            && event.code == KeyCode::Tab
+            && keyboard.alt_pressed()
+        {
+            let reverse = keyboard.shift_pressed();
+            drop(keyboard);
+            crate::gui::cycle_focus(reverse);
+        } else if event.state == KeyState::Pressed {
             if let Some(byte) = event.ascii {
                 if matches!(byte, b'\n' | b'\t' | 0x08 | 0x03 | 0x11 | 0x13 | 0x1b)
                     || (0x20..=0x7e).contains(&byte)
@@ -216,9 +223,12 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
 }
 
 extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    crate::drivers::mouse::interrupt_byte();
+    let event_ready = crate::drivers::mouse::interrupt_byte();
     unsafe {
         signal_eoi(12);
+    }
+    if event_ready {
+        crate::tasking::scheduler::wake_all_blocked_tasks();
     }
 }
 

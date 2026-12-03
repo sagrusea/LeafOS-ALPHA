@@ -4,6 +4,64 @@ use x86_64::instructions::port::Port;
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;
 const COMMAND: u16 = 0x64;
+const EVENT_CAPACITY: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MouseEvent {
+    x: i32,
+    y: i32,
+    buttons: u8,
+    button_changed: bool,
+    wheel_delta: i32,
+}
+
+struct MouseEventQueue {
+    entries: [Option<MouseEvent>; EVENT_CAPACITY],
+    head: usize,
+    length: usize,
+}
+
+impl MouseEventQueue {
+    const fn new() -> Self {
+        Self {
+            entries: [None; EVENT_CAPACITY],
+            head: 0,
+            length: 0,
+        }
+    }
+
+    fn push(&mut self, event: MouseEvent) {
+        if self.length > 0 {
+            let last = (self.head + self.length - 1) % EVENT_CAPACITY;
+            if let Some(previous) = self.entries[last]
+                && previous.buttons == event.buttons
+                && !previous.button_changed
+                && !event.button_changed
+                && previous.wheel_delta == 0
+                && event.wheel_delta == 0
+            {
+                self.entries[last] = Some(event);
+                return;
+            }
+        }
+        if self.length == EVENT_CAPACITY {
+            return;
+        }
+        let tail = (self.head + self.length) % EVENT_CAPACITY;
+        self.entries[tail] = Some(event);
+        self.length += 1;
+    }
+
+    fn pop(&mut self) -> Option<MouseEvent> {
+        if self.length == 0 {
+            return None;
+        }
+        let event = self.entries[self.head].take();
+        self.head = (self.head + 1) % EVENT_CAPACITY;
+        self.length -= 1;
+        event
+    }
+}
 
 struct Mouse {
     packet: [u8; 4],
@@ -11,6 +69,7 @@ struct Mouse {
     packet_length: usize,
     x: i32,
     y: i32,
+    buttons: u8,
 }
 
 impl Mouse {
@@ -21,22 +80,26 @@ impl Mouse {
             packet_length: 3,
             x: 640,
             y: 400,
+            buttons: 0,
         }
     }
 
-    fn byte(&mut self, value: u8) {
+    fn byte(&mut self, value: u8) -> Option<MouseEvent> {
         if self.index == 0 && value & 0x08 == 0 {
-            return;
+            return None;
         }
         self.packet[self.index] = value;
         self.index += 1;
         if self.index != self.packet_length {
-            return;
+            return None;
         }
         self.index = 0;
         let flags = self.packet[0];
         let dx = i32::from(self.packet[1] as i8);
         let dy = i32::from(self.packet[2] as i8);
+        let buttons = flags & 0x07;
+        let button_changed = buttons != self.buttons;
+        self.buttons = buttons;
         let (width, height) = gui::screen_dimensions();
         self.x = (self.x + dx).clamp(0, width.saturating_sub(1) as i32);
         self.y = (self.y - dy).clamp(0, height.saturating_sub(1) as i32);
@@ -45,7 +108,13 @@ impl Mouse {
         } else {
             0
         };
-        gui::push_mouse(self.x, self.y, flags & 0x07, wheel_delta);
+        Some(MouseEvent {
+            x: self.x,
+            y: self.y,
+            buttons,
+            button_changed,
+            wheel_delta,
+        })
     }
 }
 
@@ -54,6 +123,8 @@ fn decode_wheel(byte: u8) -> i32 {
 }
 
 static MOUSE: crate::sync::Mutex<Mouse> = crate::sync::Mutex::new(Mouse::new());
+static EVENTS: crate::sync::Mutex<MouseEventQueue> =
+    crate::sync::Mutex::new(MouseEventQueue::new());
 
 fn send_mouse_byte(command: &mut Port<u8>, data: &mut Port<u8>, value: u8) -> bool {
     unsafe {
@@ -126,14 +197,105 @@ pub fn initialize() {
     }
 }
 
-pub fn interrupt_byte() {
+pub fn interrupt_byte() -> bool {
     let value = unsafe { Port::<u8>::new(DATA).read() };
-    MOUSE.lock().byte(value);
+    if let Some(event) = MOUSE.lock().byte(value) {
+        EVENTS.lock().push(event);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn process_pending() {
+    let mut pending: Option<MouseEvent> = None;
+    for _ in 0..EVENT_CAPACITY {
+        let event = EVENTS.lock().pop();
+        let Some(event) = event else {
+            break;
+        };
+        if let Some(previous) = pending
+            && previous.buttons == event.buttons
+            && !previous.button_changed
+            && !event.button_changed
+            && previous.wheel_delta == 0
+            && event.wheel_delta == 0
+        {
+            pending = Some(event);
+            continue;
+        }
+        if let Some(previous) = pending.replace(event) {
+            gui::push_mouse(
+                previous.x,
+                previous.y,
+                previous.buttons,
+                previous.wheel_delta,
+            );
+        }
+    }
+    if let Some(event) = pending {
+        gui::push_mouse(event.x, event.y, event.buttons, event.wheel_delta);
+    }
+}
+
+pub fn run_service_task() {
+    loop {
+        process_pending();
+        crate::time::timer::sleep_ticks(1);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn queued_motion_coalesces_without_losing_button_transitions() {
+        let mut events = MouseEventQueue::new();
+        events.push(MouseEvent {
+            x: 10,
+            y: 20,
+            buttons: 0,
+            button_changed: false,
+            wheel_delta: 0,
+        });
+        events.push(MouseEvent {
+            x: 12,
+            y: 22,
+            buttons: 0,
+            button_changed: false,
+            wheel_delta: 0,
+        });
+        events.push(MouseEvent {
+            x: 12,
+            y: 22,
+            buttons: 1,
+            button_changed: true,
+            wheel_delta: 0,
+        });
+
+        assert_eq!(
+            events.pop(),
+            Some(MouseEvent {
+                x: 12,
+                y: 22,
+                buttons: 0,
+                button_changed: false,
+                wheel_delta: 0,
+            })
+        );
+        assert_eq!(
+            events.pop(),
+            Some(MouseEvent {
+                x: 12,
+                y: 22,
+                buttons: 1,
+                button_changed: true,
+                wheel_delta: 0,
+            })
+        );
+        assert_eq!(events.pop(), None);
+    }
 
     #[test_case]
     fn wheel_data_is_sign_extended_and_up_is_positive() {

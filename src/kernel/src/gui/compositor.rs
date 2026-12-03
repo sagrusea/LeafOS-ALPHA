@@ -1,0 +1,584 @@
+//! Window-local pixel surfaces and damage-driven composition.
+//!
+//! Surfaces use a stable RGBA byte layout. The framebuffer driver is the only
+//! layer that converts this layout into the GOP's native pixel byte order.
+
+use alloc::vec::Vec;
+use crate::framebuffer::font::get_glyph;
+
+pub(super) const MAX_DAMAGE_RECTS: usize = 32;
+const PIXEL_BYTES: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Rect {
+    pub(super) x: usize,
+    pub(super) y: usize,
+    pub(super) width: usize,
+    pub(super) height: usize,
+}
+
+impl Rect {
+    pub(super) const fn new(x: usize, y: usize, width: usize, height: usize) -> Self {
+        Self { x, y, width, height }
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub(super) fn right(self) -> usize {
+        self.x.saturating_add(self.width)
+    }
+
+    pub(super) fn bottom(self) -> usize {
+        self.y.saturating_add(self.height)
+    }
+
+    pub(super) fn intersection(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        if x < right && y < bottom {
+            Some(Self::new(x, y, right - x, bottom - y))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Self::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+    }
+
+    fn touches(self, other: Self) -> bool {
+        self.x <= other.right()
+            && other.x <= self.right()
+            && self.y <= other.bottom()
+            && other.y <= self.bottom()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DamageBatch {
+    rects: [Option<Rect>; MAX_DAMAGE_RECTS],
+    length: usize,
+}
+
+impl DamageBatch {
+    pub(super) fn iter(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.rects[..self.length].iter().flatten().copied()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    pub(super) fn copy_rects(
+        &self,
+        output: &mut [(usize, usize, usize, usize)],
+    ) -> usize {
+        let mut copied = 0;
+        for rect in self.iter().take(output.len()) {
+            output[copied] = (rect.x, rect.y, rect.width, rect.height);
+            copied += 1;
+        }
+        copied
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DamageTracker {
+    rects: [Option<Rect>; MAX_DAMAGE_RECTS],
+    length: usize,
+}
+
+impl DamageTracker {
+    const fn new() -> Self {
+        Self {
+            rects: [None; MAX_DAMAGE_RECTS],
+            length: 0,
+        }
+    }
+
+    fn add(&mut self, rect: Rect, screen: Rect) {
+        let Some(mut merged) = rect.intersection(screen) else {
+            return;
+        };
+
+        // Coalesce overlapping or adjacent rectangles. Re-check from the start
+        // after each merge because the enlarged rectangle may touch an earlier
+        // entry that it did not touch before.
+        let mut index = 0;
+        while index < self.length {
+            let existing = self.rects[index].expect("occupied damage slot");
+            if merged.touches(existing) {
+                merged = merged.union(existing);
+                self.remove(index);
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+
+        if self.length < MAX_DAMAGE_RECTS {
+            self.rects[self.length] = Some(merged);
+            self.length += 1;
+            return;
+        }
+
+        // Bounded fallback: collapse the full set to one safe bounding region.
+        let mut all = merged;
+        for rect in self.rects.iter().take(self.length).flatten().copied() {
+            all = all.union(rect);
+        }
+        self.rects = [None; MAX_DAMAGE_RECTS];
+        self.rects[0] = Some(all);
+        self.length = 1;
+    }
+
+    fn remove(&mut self, index: usize) {
+        if index >= self.length {
+            return;
+        }
+        for cursor in index..self.length - 1 {
+            self.rects[cursor] = self.rects[cursor + 1];
+        }
+        self.length -= 1;
+        self.rects[self.length] = None;
+    }
+
+    fn take(&mut self) -> DamageBatch {
+        let batch = DamageBatch {
+            rects: self.rects,
+            length: self.length,
+        };
+        self.rects = [None; MAX_DAMAGE_RECTS];
+        self.length = 0;
+        batch
+    }
+}
+
+/// An independent, transparent RGBA backing surface for one window.
+pub(super) struct Surface {
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl Surface {
+    pub(super) fn new(width: usize, height: usize) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let byte_len = width.checked_mul(height)?.checked_mul(PIXEL_BYTES)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(byte_len).ok()?;
+        pixels.resize(byte_len, 0);
+        Some(Self { width, height, pixels })
+    }
+
+    fn resize(&mut self, width: usize, height: usize) -> bool {
+        if width == self.width && height == self.height {
+            return true;
+        }
+        let Some(byte_len) = width.checked_mul(height).and_then(|n| n.checked_mul(PIXEL_BYTES))
+        else {
+            return false;
+        };
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(byte_len).is_err() {
+            return false;
+        }
+        pixels.resize(byte_len, 0);
+        self.width = width;
+        self.height = height;
+        self.pixels = pixels;
+        true
+    }
+
+    pub(super) fn width(&self) -> usize {
+        self.width
+    }
+
+    pub(super) fn height(&self) -> usize {
+        self.height
+    }
+
+    pub(super) fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub(super) fn clear_transparent(&mut self) {
+        self.pixels.fill(0);
+    }
+
+    pub(super) fn fill_rect(&mut self, rect: Rect, color: (u8, u8, u8)) {
+        let bounds = Rect::new(0, 0, self.width, self.height);
+        let Some(rect) = rect.intersection(bounds) else {
+            return;
+        };
+        for y in rect.y..rect.bottom() {
+            let start = (y * self.width + rect.x) * PIXEL_BYTES;
+            let end = (y * self.width + rect.right()) * PIXEL_BYTES;
+            for pixel in self.pixels[start..end].chunks_exact_mut(PIXEL_BYTES) {
+                pixel[0] = color.0;
+                pixel[1] = color.1;
+                pixel[2] = color.2;
+                pixel[3] = 0xff;
+            }
+        }
+    }
+
+    pub(super) fn draw_text(&mut self, x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) {
+        for (index, byte) in text.iter().copied().enumerate() {
+            let Some(origin_x) = index.checked_mul(9).and_then(|offset| x.checked_add(offset))
+            else {
+                break;
+            };
+            let glyph = get_glyph(byte);
+            for (row, bits) in glyph.iter().copied().enumerate() {
+                for column in 0..8 {
+                    if (bits >> (7 - column)) & 1 != 0 {
+                        self.set_pixel(
+                            origin_x.saturating_add(column),
+                            y.saturating_add(row),
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8)) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let offset = (y * self.width + x) * PIXEL_BYTES;
+        self.pixels[offset] = color.0;
+        self.pixels[offset + 1] = color.1;
+        self.pixels[offset + 2] = color.2;
+        self.pixels[offset + 3] = 0xff;
+    }
+
+    /// Composite this surface at `(origin_x, origin_y)` into `destination`,
+    /// touching only pixels inside the supplied destination-space clip.
+    fn composite_into(&self, destination: &mut Surface, origin_x: usize, origin_y: usize, clip: Rect) {
+        let Some(target) = Rect::new(origin_x, origin_y, self.width, self.height)
+            .intersection(clip)
+            .and_then(|rect| rect.intersection(Rect::new(0, 0, destination.width, destination.height)))
+        else {
+            return;
+        };
+
+        let source_x = target.x - origin_x;
+        let source_y = target.y - origin_y;
+        for row in 0..target.height {
+            let source_row_start = ((source_y + row) * self.width + source_x) * PIXEL_BYTES;
+            let destination_row_start =
+                ((target.y + row) * destination.width + target.x) * PIXEL_BYTES;
+            let row_bytes = target.width * PIXEL_BYTES;
+            let source_row = &self.pixels[source_row_start..source_row_start + row_bytes];
+            let destination_row = &mut destination.pixels
+                [destination_row_start..destination_row_start + row_bytes];
+            let mut column = 0;
+            while column < target.width {
+                let offset = column * PIXEL_BYTES;
+                let alpha = self.pixels[source_row_start + offset + 3];
+                if alpha == 0 {
+                    column += 1;
+                    continue;
+                }
+                if alpha == 0xff {
+                    let run_start = column;
+                    column += 1;
+                    while column < target.width && source_row[column * PIXEL_BYTES + 3] == 0xff {
+                        column += 1;
+                    }
+                    let start = run_start * PIXEL_BYTES;
+                    let end = column * PIXEL_BYTES;
+                    destination_row[start..end].copy_from_slice(&source_row[start..end]);
+                    continue;
+                }
+                let inverse = 0xff - u16::from(alpha);
+                let alpha = u16::from(alpha);
+                for channel in 0..3 {
+                    let source = u16::from(source_row[offset + channel]);
+                    let dest = u16::from(destination_row[offset + channel]);
+                    destination_row[offset + channel] =
+                        ((source * alpha + dest * inverse) / 0xff) as u8;
+                }
+                destination_row[offset + 3] = 0xff;
+                column += 1;
+            }
+        }
+    }
+}
+
+struct WindowLayer {
+    id: u32,
+    bounds: Rect,
+    surface: Surface,
+    seen: bool,
+    revision: u64,
+    focused: bool,
+    z_rank: usize,
+}
+
+/// Damage-tracking compositor. Layers are kept in bottom-to-top z order.
+pub(super) struct Compositor {
+    screen: Rect,
+    output: Surface,
+    layers: Vec<WindowLayer>,
+    damage: DamageTracker,
+}
+
+impl Compositor {
+    pub(super) fn new(width: usize, height: usize) -> Option<Self> {
+        let output = Surface::new(width, height)?;
+        let mut layers = Vec::new();
+        layers.try_reserve_exact(super::MAX_WINDOWS).ok()?;
+        Some(Self {
+            screen: Rect::new(0, 0, width, height),
+            output,
+            layers,
+            damage: DamageTracker::new(),
+        })
+    }
+
+    pub(super) fn begin_scene_update(&mut self) {
+        for layer in &mut self.layers {
+            layer.seen = false;
+        }
+    }
+
+    /// Find or create a window surface and update its cached state. `z_rank`
+    /// assigns its bottom-to-top composition order during `finish_scene_update`.
+    pub(super) fn upsert_window(
+        &mut self,
+        id: u32,
+        bounds: Rect,
+        revision: u64,
+        focused: bool,
+        z_rank: usize,
+    ) -> Option<(&mut Surface, bool)> {
+        if bounds.is_empty() || bounds.intersection(self.screen).is_none() {
+            return None;
+        }
+
+        let (index, needs_redraw) = if let Some(index) = self.layers.iter().position(|layer| layer.id == id) {
+            let old_bounds = self.layers[index].bounds;
+            let dimensions_changed = old_bounds.width != bounds.width || old_bounds.height != bounds.height;
+            let state_changed = self.layers[index].revision != revision
+                || self.layers[index].focused != focused;
+
+            if old_bounds != bounds {
+                self.damage.add(old_bounds, self.screen);
+                self.damage.add(bounds, self.screen);
+            }
+            if dimensions_changed && !self.layers[index].surface.resize(bounds.width, bounds.height) {
+                return None;
+            }
+            self.layers[index].bounds = bounds;
+            self.layers[index].seen = true;
+            self.layers[index].revision = revision;
+            self.layers[index].focused = focused;
+            self.layers[index].z_rank = z_rank;
+            (index, dimensions_changed || state_changed)
+        } else {
+            if self.layers.len() >= super::MAX_WINDOWS {
+                return None;
+            }
+            let surface = Surface::new(bounds.width, bounds.height)?;
+            self.layers.push(WindowLayer {
+                id,
+                bounds,
+                surface,
+                seen: true,
+                revision,
+                focused,
+                z_rank,
+            });
+            self.damage.add(bounds, self.screen);
+            (self.layers.len() - 1, true)
+        };
+        let layer = &mut self.layers[index];
+        Some((&mut layer.surface, needs_redraw))
+    }
+
+    pub(super) fn finish_scene_update(&mut self) {
+        let mut index = 0;
+        while index < self.layers.len() {
+            if self.layers[index].seen {
+                index += 1;
+            } else {
+                let removed = self.layers.remove(index);
+                self.damage.add(removed.bounds, self.screen);
+            }
+        }
+
+        let before: [Option<u32>; super::MAX_WINDOWS] =
+            core::array::from_fn(|slot| self.layers.get(slot).map(|layer| layer.id));
+        self.layers.sort_unstable_by_key(|layer| layer.z_rank);
+        let after: [Option<u32>; super::MAX_WINDOWS] =
+            core::array::from_fn(|slot| self.layers.get(slot).map(|layer| layer.id));
+        if before != after {
+            // A z-order change can expose or cover any part of each affected
+            // window. Mark all layers; the damage tracker merges overlaps.
+            for layer in &self.layers {
+                self.damage.add(layer.bounds, self.screen);
+            }
+        }
+    }
+
+    pub(super) fn mark_damage(&mut self, rect: Rect) {
+        self.damage.add(rect, self.screen);
+    }
+
+    pub(super) fn mark_full_damage(&mut self) {
+        self.damage.add(self.screen, self.screen);
+    }
+
+    /// Rebuild only damaged output regions by clearing to the desktop color and
+    /// then compositing intersecting window surfaces in z order.
+    pub(super) fn compose(&mut self, background: (u8, u8, u8)) -> DamageBatch {
+        let batch = self.damage.take();
+        for damage in batch.iter() {
+            self.output.fill_rect(damage, background);
+            for layer in &self.layers {
+                layer.surface.composite_into(
+                    &mut self.output,
+                    layer.bounds.x,
+                    layer.bounds.y,
+                    damage,
+                );
+            }
+        }
+        batch
+    }
+
+    pub(super) fn output(&self) -> &Surface {
+        &self.output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn surface_clips_fills_to_its_own_bounds() {
+        let mut surface = Surface::new(4, 3).expect("surface allocation");
+        surface.fill_rect(Rect::new(2, 1, 8, 8), (10, 20, 30));
+        assert_eq!(&surface.pixels()[0..4], &[0, 0, 0, 0]);
+        let offset = (1 * 4 + 2) * 4;
+        assert_eq!(&surface.pixels()[offset..offset + 4], &[10, 20, 30, 255]);
+        assert_eq!(surface.pixels().len(), 4 * 3 * 4);
+    }
+
+    #[test_case]
+    fn damage_regions_merge_and_clip_to_screen() {
+        let screen = Rect::new(0, 0, 100, 80);
+        let mut damage = DamageTracker::new();
+        damage.add(Rect::new(2, 3, 10, 10), screen);
+        damage.add(Rect::new(11, 4, 5, 5), screen);
+        damage.add(Rect::new(200, 200, 10, 10), screen);
+        let batch = damage.take();
+        let rects: Vec<_> = batch.iter().collect();
+        assert_eq!(rects, [Rect::new(2, 3, 14, 10)]);
+    }
+
+    #[test_case]
+    fn compositor_repaints_uncovered_pixels_and_respects_z_order() {
+        let mut compositor = Compositor::new(8, 8).expect("compositor allocation");
+        compositor.begin_scene_update();
+        let lower = compositor.upsert_window(1, Rect::new(1, 1, 5, 5), 1, false, 0).expect("lower surface").0;
+        lower.fill_rect(Rect::new(0, 0, 5, 5), (255, 0, 0));
+        let upper = compositor.upsert_window(2, Rect::new(3, 3, 4, 4), 1, false, 1).expect("upper surface").0;
+        upper.fill_rect(Rect::new(0, 0, 4, 4), (0, 0, 255));
+        upper.pixels[..4].copy_from_slice(&[0, 255, 0, 128]);
+        compositor.finish_scene_update();
+        compositor.mark_full_damage();
+        let batch = compositor.compose((0, 0, 0));
+        assert_eq!(batch.iter().collect::<Vec<_>>(), [Rect::new(0, 0, 8, 8)]);
+        let pixel_at = |pixels: &[u8], x: usize, y: usize| {
+            let offset = (y * 8 + x) * 4;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]]
+        };
+        let pixels = compositor.output().pixels();
+        assert_eq!(pixel_at(pixels, 2, 2), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(pixels, 3, 3), [127, 128, 0, 255]);
+        assert_eq!(pixel_at(pixels, 4, 4), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(pixels, 0, 0), [0, 0, 0, 255]);
+
+        compositor.begin_scene_update();
+        assert!(!compositor
+            .upsert_window(1, Rect::new(1, 1, 5, 5), 1, false, 0)
+            .unwrap()
+            .1);
+        let upper = compositor.upsert_window(2, Rect::new(3, 3, 4, 4), 2, false, 1).unwrap().0;
+        upper.clear_transparent();
+        compositor.finish_scene_update();
+        compositor.mark_damage(Rect::new(3, 3, 4, 4));
+        compositor.compose((0, 0, 0));
+        assert_eq!(pixel_at(compositor.output().pixels(), 4, 4), [255, 0, 0, 255]);
+    }
+    #[test_case]
+    fn moving_a_window_reuses_its_surface_and_damages_old_and_new_bounds() {
+        let mut compositor = Compositor::new(40, 20).expect("compositor allocation");
+        compositor.begin_scene_update();
+        let (surface, needs_redraw) = compositor
+            .upsert_window(7, Rect::new(1, 2, 4, 4), 3, false, 0)
+            .expect("window surface");
+        assert!(needs_redraw);
+        surface.fill_rect(Rect::new(0, 0, 4, 4), (10, 20, 30));
+        compositor.finish_scene_update();
+        compositor.mark_full_damage();
+        compositor.compose((0, 0, 0));
+
+        compositor.begin_scene_update();
+        let (surface, needs_redraw) = compositor
+            .upsert_window(7, Rect::new(20, 2, 4, 4), 3, false, 0)
+            .expect("cached window surface");
+        assert!(!needs_redraw);
+        assert_eq!(surface.pixels()[..4], [10, 20, 30, 255]);
+        compositor.finish_scene_update();
+        let batch = compositor.compose((0, 0, 0));
+        let rects: Vec<_> = batch.iter().collect();
+        assert_eq!(rects, [Rect::new(1, 2, 4, 4), Rect::new(20, 2, 4, 4)]);
+
+        let pixels = compositor.output().pixels();
+        let pixel_at = |x: usize| {
+            let offset = (2 * 40 + x) * 4;
+            [pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]]
+        };
+        assert_eq!(pixel_at(2), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(21), [10, 20, 30, 255]);
+    }
+
+    #[test_case]
+    fn excessive_damage_collapses_to_a_bounded_full_region() {
+        let screen = Rect::new(0, 0, 100, 4);
+        let mut damage = DamageTracker::new();
+        for index in 0..MAX_DAMAGE_RECTS + 1 {
+            damage.add(Rect::new(index * 2, 0, 1, 1), screen);
+        }
+        let batch = damage.take();
+        let rects: Vec<_> = batch.iter().collect();
+        assert_eq!(rects, [Rect::new(0, 0, 65, 1)]);
+    }
+
+}

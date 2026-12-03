@@ -85,6 +85,19 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         }
     }
 
+    match kernel::drivers::gpu::virtio::initialize() {
+        Ok(true) => {}
+        Ok(false) => {
+            serial_println!("[INFO] No VirtIO GPU PCI device found; keeping framebuffer output");
+        }
+        Err(error) => {
+            serial_println!(
+                "[WARN] VirtIO GPU PCI discovery failed: {:?}; keeping framebuffer output",
+                error
+            );
+        }
+    }
+
     kernel::init();
     serial_println!("[OK] Essential kernel startup complete");
     serial_println!("[INFO] Starting shell as a scheduled kernel task");
@@ -96,6 +109,18 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
             kernel::hlt_loop();
         }
     };
+
+    if framebuffer::is_initialized() {
+        match kernel::scheduler::spawn_detached(kernel::drivers::mouse::run_service_task) {
+            Ok(task) => {
+                serial_println!("[INFO] Started persistent mouse service task {}", task.get());
+            }
+            Err(error) => {
+                serial_println!("[FATAL] Failed to schedule mouse service task: {:?}", error);
+                kernel::hlt_loop();
+            }
+        }
+    }
 
     let secondary_cpus = kernel::smp::start_secondaries();
     serial_println!(

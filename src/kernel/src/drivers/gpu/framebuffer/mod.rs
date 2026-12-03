@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ptr::NonNull;
 
-mod font;
+pub(crate) mod font;
 
 #[derive(Debug, Clone, Copy)]
 pub struct FramebufferBuffer {
@@ -1115,6 +1115,42 @@ pub fn xor_rect(x: usize, y: usize, width: usize, height: usize, color: (u8, u8,
     });
 }
 
+pub fn draw_bitmap(
+    x: usize,
+    y: usize,
+    width: usize,
+    rows: &[u16],
+    color: (u8, u8, u8),
+) {
+    if width == 0 || width > u16::BITS as usize || rows.is_empty() {
+        return;
+    }
+
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(writer) = WRITER.get() {
+            let mut writer = writer.lock();
+            let end_x = x.saturating_add(width).min(writer.info.width);
+            let end_y = y.saturating_add(rows.len()).min(writer.info.height);
+            let start_x = x.min(end_x);
+            let start_y = y.min(end_y);
+
+            for row in start_y..end_y {
+                let mask = rows[row - y];
+                for column in start_x..end_x {
+                    if mask & (1 << (width - 1 - (column - x))) == 0 {
+                        continue;
+                    }
+                    writer.write_pixel(column, row, color.0, color.1, color.2);
+                }
+            }
+
+            if !writer.defer_flush {
+                writer.flush_rect(x, y, width, rows.len());
+            }
+        }
+    });
+}
+
 pub fn draw_text(x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         if let Some(writer) = WRITER.get() {
@@ -1174,6 +1210,58 @@ pub fn snapshot_rect(
                 .copy_from_slice(&writer.back_buffer[source_offset..source_offset + row_bytes]);
         }
         Some((end_x - start_x, end_y - start_y, pixels))
+    })
+}
+
+pub fn copy_bgra_rect_to(
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    destination: &mut [u8],
+    destination_width: usize,
+) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let Some(writer) = WRITER.get() else {
+            return false;
+        };
+        let writer = writer.lock();
+        if writer.info.bytes_per_pixel != 4 {
+            return false;
+        }
+        let start_x = x.min(writer.info.width);
+        let start_y = y.min(writer.info.height);
+        let end_x = x.saturating_add(width).min(writer.info.width);
+        let end_y = y.saturating_add(height).min(writer.info.height);
+        if start_x >= end_x
+            || start_y >= end_y
+            || end_x > destination_width
+            || end_y
+                .checked_mul(destination_width)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .is_none_or(|required| required > destination.len())
+        {
+            return false;
+        }
+
+        let Some(row_bytes) = (end_x - start_x).checked_mul(4) else {
+            return false;
+        };
+        let bgr = writer.info.bgr;
+        for row in start_y..end_y {
+            let source = row * writer.info.stride + start_x * 4;
+            let target = (row * destination_width + start_x) * 4;
+            let source_row = &writer.back_buffer[source..source + row_bytes];
+            let destination_row = &mut destination[target..target + row_bytes];
+            destination_row.copy_from_slice(source_row);
+            for pixel in destination_row.chunks_exact_mut(4) {
+                if !bgr {
+                    pixel.swap(0, 2);
+                }
+                pixel[3] = 0xff;
+            }
+        }
+        true
     })
 }
 
@@ -1237,6 +1325,136 @@ pub fn blit_snapshot_rect(
     })
 }
 
+
+/// Copies an RGBA surface region into the framebuffer back buffer.
+///
+/// `source_x`/`source_y` address the region inside the source surface; the
+/// destination is clipped to the framebuffer. RGBA is deliberately the
+/// compositor's stable pixel format, independent of GOP RGB/BGR ordering.
+pub fn blit_rgba_snapshot_rect(
+    x: usize,
+    y: usize,
+    source_x: usize,
+    source_y: usize,
+    width: usize,
+    height: usize,
+    source_width: usize,
+    source_height: usize,
+    pixels: &[u8],
+) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let Some(writer) = WRITER.get() else {
+            return false;
+        };
+        let mut writer = writer.lock();
+        if writer.info.bytes_per_pixel != 4 {
+            return false;
+        }
+
+        let start_x = x.min(writer.info.width);
+        let start_y = y.min(writer.info.height);
+        let end_x = x.saturating_add(width).min(writer.info.width);
+        let end_y = y.saturating_add(height).min(writer.info.height);
+        if start_x >= end_x || start_y >= end_y {
+            return false;
+        }
+
+        let copied_width = end_x - start_x;
+        let copied_height = end_y - start_y;
+        if source_x.checked_add(copied_width).is_none_or(|end| end > source_width)
+            || source_y.checked_add(copied_height).is_none_or(|end| end > source_height)
+        {
+            return false;
+        }
+        let Some(source_stride) = source_width.checked_mul(4) else {
+            return false;
+        };
+        let Some(required_size) = source_stride.checked_mul(source_height) else {
+            return false;
+        };
+        if pixels.len() < required_size {
+            return false;
+        }
+
+        let bgr = writer.info.bgr;
+        for row in 0..copied_height {
+            let source_row_start = (source_y + row) * source_stride + source_x * 4;
+            let destination_row_start =
+                (start_y + row) * writer.info.stride + start_x * 4;
+            let source_row = &pixels[source_row_start..source_row_start + copied_width * 4];
+            let destination_row = &mut writer.back_buffer
+                [destination_row_start..destination_row_start + copied_width * 4];
+            let mut column = 0;
+            while column < copied_width {
+                let offset = column * 4;
+                let alpha = source_row[offset + 3];
+                if alpha == 0 {
+                    column += 1;
+                    continue;
+                }
+                if alpha == 0xff {
+                    let run_start = column;
+                    column += 1;
+                    while column < copied_width && source_row[column * 4 + 3] == 0xff {
+                        column += 1;
+                    }
+                    let start = run_start * 4;
+                    let end = column * 4;
+                    let opaque_source = &source_row[start..end];
+                    let opaque_destination = &mut destination_row[start..end];
+                    opaque_destination.copy_from_slice(opaque_source);
+                    if bgr {
+                        for pixel in opaque_destination.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                        }
+                    }
+                    continue;
+                }
+
+                let red = u16::from(source_row[offset]);
+                let green = u16::from(source_row[offset + 1]);
+                let blue = u16::from(source_row[offset + 2]);
+                let alpha = u16::from(alpha);
+                let inverse = 255 - alpha;
+                let destination = &mut destination_row[offset..offset + 4];
+                let (old_red, old_green, old_blue) = if bgr {
+                    (
+                        u16::from(destination[2]),
+                        u16::from(destination[1]),
+                        u16::from(destination[0]),
+                    )
+                } else {
+                    (
+                        u16::from(destination[0]),
+                        u16::from(destination[1]),
+                        u16::from(destination[2]),
+                    )
+                };
+                let out_red = ((red * alpha + old_red * inverse) / 255) as u8;
+                let out_green = ((green * alpha + old_green * inverse) / 255) as u8;
+                let out_blue = ((blue * alpha + old_blue * inverse) / 255) as u8;
+                if bgr {
+                    destination[0] = out_blue;
+                    destination[1] = out_green;
+                    destination[2] = out_red;
+                } else {
+                    destination[0] = out_red;
+                    destination[1] = out_green;
+                    destination[2] = out_blue;
+                }
+                destination[3] = 0xff;
+                column += 1;
+            }
+        }
+
+        writer.mark_dirty(start_x, start_y, copied_width, copied_height);
+        if !writer.defer_flush {
+            writer.flush_rect(start_x, start_y, copied_width, copied_height);
+        }
+        true
+    })
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -1276,6 +1494,23 @@ pub fn end_frame_with_rect(x: usize, y: usize, width: usize, height: usize) {
             writer.defer_flush = false;
             writer.dirty = None;
             writer.flush_rect(x, y, width, height);
+        }
+    });
+}
+
+/// Ends a deferred frame by flushing only the supplied damage rectangles.
+///
+/// This is intended for compositor updates where the changed regions may be
+/// disjoint; it avoids turning them into one large bounding rectangle.
+pub fn end_frame_with_rects(rects: &[(usize, usize, usize, usize)]) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(writer) = WRITER.get() {
+            let mut writer = writer.lock();
+            writer.defer_flush = false;
+            writer.dirty = None;
+            for &(x, y, width, height) in rects {
+                writer.flush_rect(x, y, width, height);
+            }
         }
     });
 }
@@ -1400,6 +1635,70 @@ mod tests {
             &writer.back_buffer[destination..destination + 2 * writer.info.bytes_per_pixel],
             &pixels[source..source + 2 * writer.info.bytes_per_pixel]
         );
+    }
+
+    #[test_case]
+    fn bgra_copy_preserves_pixel_channels_and_rejects_out_of_bounds_targets() {
+        init_test_framebuffer();
+        reset_writer();
+        draw_rect(10, 20, 2, 2, (0x12, 0x34, 0x56));
+        let mut destination = alloc::vec![0; 22 * TEST_WIDTH * 4];
+        assert!(copy_bgra_rect_to(
+            10,
+            20,
+            2,
+            2,
+            &mut destination,
+            TEST_WIDTH,
+        ));
+        let offset = (20 * TEST_WIDTH + 10) * 4;
+        assert_eq!(&destination[offset..offset + 4], &[0x56, 0x34, 0x12, 0xff]);
+        let next_row = offset + TEST_WIDTH * 4;
+        assert_eq!(
+            &destination[next_row..next_row + 4],
+            &[0x56, 0x34, 0x12, 0xff]
+        );
+        {
+            let mut writer = WRITER.get().unwrap().lock();
+            writer.info.bgr = true;
+            writer.write_pixel(12, 20, 0x12, 0x34, 0x56);
+        }
+        assert!(copy_bgra_rect_to(
+            12,
+            20,
+            1,
+            1,
+            &mut destination,
+            TEST_WIDTH,
+        ));
+        let bgr_offset = (20 * TEST_WIDTH + 12) * 4;
+        assert_eq!(
+            &destination[bgr_offset..bgr_offset + 4],
+            &[0x56, 0x34, 0x12, 0xff]
+        );
+        assert!(!copy_bgra_rect_to(
+            TEST_WIDTH,
+            0,
+            1,
+            1,
+            &mut destination,
+            TEST_WIDTH,
+        ));
+    }
+
+    #[test_case]
+    fn bitmap_draw_respects_mask_without_touching_transparent_pixels() {
+        init_test_framebuffer();
+        reset_writer();
+        let before = WRITER.get().unwrap().lock().back_buffer.clone();
+        let rows = [0b1000, 0b1100];
+        draw_bitmap(20, 30, 4, &rows, (255, 255, 255));
+
+        let after = WRITER.get().unwrap().lock().back_buffer.clone();
+        let pixel = |x: usize, y: usize| (y * TEST_STRIDE) + x * 4;
+        assert_ne!(after[pixel(20, 30)], before[pixel(20, 30)]);
+        assert_eq!(after[pixel(21, 30)], before[pixel(21, 30)]);
+        assert_ne!(after[pixel(21, 31)], before[pixel(21, 31)]);
     }
 
     #[test_case]
