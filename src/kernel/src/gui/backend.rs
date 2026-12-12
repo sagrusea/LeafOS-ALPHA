@@ -88,16 +88,20 @@ impl DisplayRenderer for RendererAdapter {
     }
 
     fn end_frame(&self) {
-        framebuffer_driver::end_frame();
         if self.virtio_output {
+            framebuffer_driver::discard_pending_flush();
             present_virtio(None);
+        } else {
+            framebuffer_driver::end_frame();
         }
     }
 
     fn end_frame_with_rects(&self, rects: &[(usize, usize, usize, usize)]) {
-        framebuffer_driver::end_frame_with_rects(rects);
         if self.virtio_output {
+            framebuffer_driver::discard_pending_flush();
             present_virtio(Some(rects));
+        } else {
+            framebuffer_driver::end_frame_with_rects(rects);
         }
     }
 }

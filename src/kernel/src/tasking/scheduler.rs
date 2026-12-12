@@ -12,8 +12,16 @@ use x86_64::VirtAddr;
 
 pub const PER_CORE_MAX_TASKS: usize = 8;
 pub const MAX_TASKS: usize = PER_CORE_MAX_TASKS * crate::arch::syscall::MAX_CPUS;
+pub const TASK_NAME_LENGTH: usize = 32;
 const KERNEL_STACK_SIZE: usize = 64 * 1024;
 const STACK_ALIGNMENT: usize = 16;
+
+fn task_name_from_bytes(name: &[u8]) -> [u8; TASK_NAME_LENGTH] {
+    let mut output = [0; TASK_NAME_LENGTH];
+    let length = name.len().min(TASK_NAME_LENGTH - 1);
+    output[..length].copy_from_slice(&name[..length]);
+    output
+}
 
 pub type KernelTaskEntry = fn();
 
@@ -53,6 +61,7 @@ pub struct TaskInfo {
     pub exit_code: Option<u64>,
     pub is_idle: bool,
     pub is_user: bool,
+    pub name: [u8; TASK_NAME_LENGTH],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +155,7 @@ const _: () = {
 
 struct Task {
     id: TaskId,
+    name: [u8; TASK_NAME_LENGTH],
     parent: Option<TaskId>,
     state: TaskState,
     exit_code: Option<u64>,
@@ -312,6 +322,7 @@ impl RunQueue {
         &mut self,
         address_space: &mut Option<AddressSpace>,
         context: UserContext,
+        name: [u8; TASK_NAME_LENGTH],
         parent: Option<TaskId>,
         parent_fds: Option<[Option<FileDescriptor>; MAX_FDS]>,
         fd_mappings: &[FdMapping],
@@ -333,6 +344,7 @@ impl RunQueue {
         self.next_id = next_id;
         self.tasks[slot] = Some(Task {
             id,
+            name,
             parent,
             state: TaskState::Ready,
             exit_code: None,
@@ -422,6 +434,7 @@ impl RunQueue {
     ) {
         self.tasks[slot] = Some(Task {
             id,
+            name: task_name_from_bytes(b"kernel task"),
             parent,
             state: TaskState::Ready,
             exit_code: None,
@@ -827,6 +840,7 @@ impl RunQueue {
                     exit_code: task.exit_code,
                     is_idle: task.is_idle,
                     is_user: task.user.is_some(),
+                    name: task.name,
                 });
             }
         }
@@ -869,6 +883,14 @@ impl RunQueue {
     fn task_mut(&mut self, index: usize) -> Result<&mut Task, SchedulerError> {
         self.tasks[index]
             .as_mut()
+            .ok_or(SchedulerError::UnknownTask)
+    }
+
+    fn task_mut_by_id(&mut self, id: TaskId) -> Result<&mut Task, SchedulerError> {
+        self.tasks
+            .iter_mut()
+            .flatten()
+            .find(|task| task.id == id)
             .ok_or(SchedulerError::UnknownTask)
     }
 }
@@ -1347,6 +1369,28 @@ pub fn spawn_user_with_arguments_and_fds(
     fd_mappings: &[FdMapping],
     fd_closes: &[usize],
 ) -> Result<TaskId, SchedulerError> {
+    spawn_user_with_name_and_arguments_and_fds(
+        task_name_from_bytes(b"user app"),
+        address_space,
+        entry,
+        stack,
+        argument_count,
+        argument_vector,
+        fd_mappings,
+        fd_closes,
+    )
+}
+
+pub fn spawn_user_with_name_and_arguments_and_fds(
+    name: [u8; TASK_NAME_LENGTH],
+    address_space: AddressSpace,
+    entry: VirtAddr,
+    stack: VirtAddr,
+    argument_count: u64,
+    argument_vector: VirtAddr,
+    fd_mappings: &[FdMapping],
+    fd_closes: &[usize],
+) -> Result<TaskId, SchedulerError> {
     let mut address_space = Some(address_space);
     let context = match UserContext::for_address_space_with_arguments(
         address_space.as_ref().expect("user address space missing"),
@@ -1374,6 +1418,7 @@ pub fn spawn_user_with_arguments_and_fds(
         Ok(index) => RUN_QUEUES[index].lock().create_user_task(
             &mut address_space,
             context,
+            name,
             parent,
             parent_fds,
             fd_mappings,
@@ -1457,6 +1502,10 @@ pub fn run_tasks() -> Result<(), SchedulerError> {
                 .as_mut()
                 .ok_or(SchedulerError::UnknownTask)?
                 .is_idle = true;
+            scheduler.tasks[index]
+                .as_mut()
+                .ok_or(SchedulerError::UnknownTask)?
+                .name = task_name_from_bytes(b"idle");
             scheduler.idle_index = Some(index);
         }
         scheduler.start()?;
@@ -1477,6 +1526,7 @@ pub fn run_tasks() -> Result<(), SchedulerError> {
 
 /// Run the CPU-local scheduler on a secondary processor.
 pub fn run_secondary(cpu_index: usize) -> ! {
+    crate::mm::configure_framebuffer_pat();
     {
         let mut queue = RUN_QUEUES[cpu_index].lock();
         if queue.idle_index.is_none() {
@@ -1492,6 +1542,10 @@ pub fn run_secondary(cpu_index: usize) -> ! {
                 .as_mut()
                 .expect("secondary idle slot is empty")
                 .is_idle = true;
+            queue.tasks[index]
+                .as_mut()
+                .expect("secondary idle slot is empty")
+                .name = task_name_from_bytes(b"idle");
             queue.idle_index = Some(index);
         }
     }
@@ -1779,6 +1833,7 @@ fn idle_task_entry() {
             yield_now().expect("idle task could not schedule a stolen task");
         }
         x86_64::instructions::interrupts::enable_and_hlt();
+        crate::gui::flush_pending_gui_frame();
     }
 }
 
@@ -1801,6 +1856,16 @@ pub fn wake_task(id: TaskId) -> Result<(), SchedulerError> {
         crate::smp::wake_secondaries();
     }
     result
+}
+
+/// Set the auto-reap flag for a task. When enabled, terminated tasks will be
+/// automatically reaped (cleaned up) without requiring an explicit wait/reap call.
+pub fn set_task_auto_reap(id: TaskId, auto_reap: bool) -> Result<(), SchedulerError> {
+    with_task_queue(id, |_, queue| {
+        let task = queue.task_mut_by_id(id)?;
+        task.auto_reap = auto_reap;
+        Ok(())
+    })
 }
 
 /// Terminate a non-running task from kernel control code.
@@ -2268,6 +2333,33 @@ pub fn task_exit_code(id: TaskId) -> Result<Option<u64>, SchedulerError> {
     with_task_queue(id, |_, queue| queue.task(id).map(|task| task.exit_code))
 }
 
+/// Count active (non-idle, non-terminated) tasks across all CPU run queues.
+pub fn active_task_count() -> usize {
+    let mut count = 0;
+    for runqueue in RUN_QUEUES.iter() {
+        let queue = runqueue.lock();
+        count += queue
+            .tasks
+            .iter()
+            .flatten()
+            .filter(|task| !task.is_idle && task.state != TaskState::Terminated)
+            .count();
+    }
+    count
+}
+
+/// Collect snapshots of all tasks into `output` without allocating a full
+/// `MAX_TASKS` array on the stack.
+pub fn collect_task_snapshot(output: &mut Vec<TaskInfo>) {
+    output.clear();
+    for runqueue in RUN_QUEUES.iter() {
+        let snapshot = runqueue.lock().task_snapshot();
+        for task in snapshot.into_iter().flatten() {
+            output.push(task);
+        }
+    }
+}
+
 pub fn task_snapshot() -> [Option<TaskInfo>; MAX_TASKS] {
     let mut snapshot = [None; MAX_TASKS];
     let mut next = 0;
@@ -2281,6 +2373,7 @@ pub fn task_snapshot() -> [Option<TaskInfo>; MAX_TASKS] {
                 exit_code: task.exit_code,
                 is_idle: task.is_idle,
                 is_user: task.user.is_some(),
+                name: task.name,
             });
             next += 1;
         }
@@ -2409,7 +2502,10 @@ fn process_deferred_cleanup() {
         }
         let (cleanup_tasks, reap_tasks) = {
             let mut scheduler = runqueue.lock();
-            let mut cleanup_tasks = [None; PER_CORE_MAX_TASKS];
+            let mut cleanup_tasks: [Option<(
+                TaskId,
+                [Option<FileDescriptor>; MAX_FDS],
+            )>; PER_CORE_MAX_TASKS] = core::array::from_fn(|_| None);
             let mut cleanup_count = 0;
             let mut reap_tasks = [None; PER_CORE_MAX_TASKS];
             let mut reap_count = 0;
@@ -2425,7 +2521,11 @@ fn process_deferred_cleanup() {
                         .as_mut()
                         .expect("cleanup task disappeared");
                     task.cleanup_pending = false;
-                    cleanup_tasks[cleanup_count] = Some(task.id);
+                    let descriptors = core::mem::replace(
+                        &mut task.fds,
+                        core::array::from_fn(|_| None),
+                    );
+                    cleanup_tasks[cleanup_count] = Some((task.id, descriptors));
                     cleanup_count += 1;
                 }
 
@@ -2447,8 +2547,11 @@ fn process_deferred_cleanup() {
             }
             (cleanup_tasks, reap_tasks)
         };
-        for task in cleanup_tasks.into_iter().flatten() {
+        for (task, mut descriptors) in cleanup_tasks.into_iter().flatten() {
             crate::gui::close_windows_owned(task.get());
+            if close_task_fds(&mut descriptors) {
+                wake_all_blocked_tasks();
+            }
         }
         for task in reap_tasks.into_iter().flatten() {
             if let Err(error) = reap_task_from_runqueue(queue_index, task, true) {
@@ -2460,6 +2563,20 @@ fn process_deferred_cleanup() {
             }
         }
     }
+}
+
+fn close_task_fds(fds: &mut [Option<FileDescriptor>; MAX_FDS]) -> bool {
+    let mut closed_pipe = false;
+    for descriptor in fds.iter_mut() {
+        if let Some(descriptor) = descriptor.take() {
+            closed_pipe |= matches!(
+                &descriptor,
+                FileDescriptor::PipeRead(_) | FileDescriptor::PipeWrite(_)
+            );
+            fd::close(descriptor);
+        }
+    }
+    closed_pipe
 }
 
 fn complete_cpu_switch(cpu_index: usize, allow_cleanup: bool) {
@@ -2606,6 +2723,7 @@ fn scheduler_task_snapshot_reports_current_states() {
             exit_code: None,
             is_idle: false,
             is_user: false,
+            name: task_name_from_bytes(b"kernel task"),
         })
     );
     assert_eq!(
@@ -2617,6 +2735,7 @@ fn scheduler_task_snapshot_reports_current_states() {
             exit_code: None,
             is_idle: false,
             is_user: false,
+            name: task_name_from_bytes(b"kernel task"),
         })
     );
     assert!(snapshot[2..].iter().all(Option::is_none));
@@ -3159,6 +3278,21 @@ fn fd_mappings_snapshot_sources_for_overlapping_permutations() {
     let points_to_pipe = |descriptor: &Option<FileDescriptor>, expected: &_| matches!(descriptor, Some(FileDescriptor::PipeRead(pipe)) if alloc::sync::Arc::ptr_eq(pipe, expected));
     assert!(points_to_pipe(&fds[3], &pipe_b));
     assert!(points_to_pipe(&fds[4], &pipe_a));
+}
+
+#[test_case]
+fn task_fd_cleanup_closes_pipe_writers_and_returns_eof() {
+    let (reader, writer) = fd::create_pipe().expect("create pipe");
+    let mut fds = fd::initial_table();
+    fds[3] = Some(writer);
+    let mut buffer = [0; 1];
+
+    assert_eq!(fd::read(&reader, &mut buffer), Err(fd::ReadError::WouldBlock));
+    assert_eq!(fd::write(fds[3].as_ref().unwrap(), b"x"), Ok(1));
+    assert!(close_task_fds(&mut fds));
+    assert_eq!(fd::read(&reader, &mut buffer), Ok(1));
+    assert_eq!(buffer[0], b'x');
+    assert_eq!(fd::read(&reader, &mut buffer), Ok(0));
 }
 
 #[test_case]

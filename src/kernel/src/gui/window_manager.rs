@@ -4,11 +4,17 @@ use super::{
     MAX_WINDOW_RECTS,
     MAX_WINDOW_TEXT,
     MAX_TEXT_BYTES,
+    TASKBAR_DOCK_GAP,
+    TASKBAR_ITEM_GAP,
+    TASKBAR_ITEM_HEIGHT,
+    TASKBAR_ITEM_WIDTH,
     TERMINAL_CELL_WIDTH,
+    bottom_dock_bounds,
 };
 use super::events::EventQueue;
 use super::widgets::{TerminalBuffer, TerminalKeyBuffer, WindowRect, WindowText};
 use crate::sync::Mutex;
+use core::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
@@ -37,6 +43,31 @@ pub struct Window {
 impl Window {
     pub(super) fn mark_dirty(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.id = 0;
+        self.owner = 0;
+        self.x = 0;
+        self.y = 0;
+        self.width = 0;
+        self.height = 0;
+        self.title.fill(0);
+        self.title_length = 0;
+        self.visible = false;
+        self.minimized = false;
+        self.maximized = false;
+        self.restore_bounds = None;
+        self.rects.fill(WindowRect::EMPTY);
+        self.rect_count = 0;
+        self.texts.fill(WindowText::EMPTY);
+        self.text_count = 0;
+        self.terminal = false;
+        self.terminal_buffer.reset();
+        self.key_buffer.bytes.fill(0);
+        self.key_buffer.head = 0;
+        self.key_buffer.length = 0;
+        self.revision = 1;
     }
 
     pub(super) const fn empty() -> Self {
@@ -69,17 +100,36 @@ impl Window {
             || height == 0
             || x.saturating_add(width) > self.width
             || y.saturating_add(height) > self.height
-            || self.rect_count == MAX_WINDOW_RECTS
         {
             return false;
         }
-        self.rects[self.rect_count] = WindowRect {
+        let rect = WindowRect {
             x,
             y,
             width,
             height,
             color,
         };
+        if let Some(index) = self.rects[..self.rect_count]
+            .iter()
+            .position(|existing| {
+                existing.x == x
+                    && existing.y == y
+                    && existing.width == width
+                    && existing.height == height
+            })
+        {
+            for next in index + 1..self.rect_count {
+                self.rects[next - 1] = self.rects[next];
+            }
+            self.rects[self.rect_count - 1] = rect;
+            self.mark_dirty();
+            return true;
+        }
+        if self.rect_count == MAX_WINDOW_RECTS {
+            return false;
+        }
+        self.rects[self.rect_count] = rect;
         self.rect_count += 1;
         self.mark_dirty();
         true
@@ -91,8 +141,20 @@ impl Window {
             || text.len() > MAX_TEXT_BYTES
             || x.saturating_add(pixel_width) > self.width
             || y.saturating_add(8) > self.height
-            || self.text_count == MAX_WINDOW_TEXT
         {
+            return false;
+        }
+        if let Some(command) = self.texts[..self.text_count]
+            .iter_mut()
+            .find(|command| command.x == x && command.y == y)
+        {
+            command.bytes[..text.len()].copy_from_slice(text);
+            command.length = text.len();
+            command.color = color;
+            self.mark_dirty();
+            return true;
+        }
+        if self.text_count == MAX_WINDOW_TEXT {
             return false;
         }
         let command = &mut self.texts[self.text_count];
@@ -106,6 +168,45 @@ impl Window {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn redrawing_a_rectangle_reuses_its_slot_and_preserves_draw_order() {
+        let mut window = Window::empty();
+        window.width = 100;
+        window.height = 100;
+
+        assert!(window.add_rect(10, 10, 20, 20, (1, 2, 3)));
+        assert!(window.add_rect(15, 15, 10, 10, (4, 5, 6)));
+        assert!(window.add_rect(10, 10, 20, 20, (7, 8, 9)));
+
+        assert_eq!(window.rect_count, 2);
+        assert_eq!(window.rects[0].color, (4, 5, 6));
+        assert_eq!(window.rects[1].color, (7, 8, 9));
+    }
+
+    #[test_case]
+    fn resetting_a_reused_window_clears_all_retained_state() {
+        let mut window = Window::empty();
+        window.id = 7;
+        window.owner = 3;
+        window.width = 100;
+        window.height = 100;
+        window.visible = true;
+        assert!(window.add_rect(10, 10, 20, 20, (1, 2, 3)));
+        assert!(window.add_text(4, 4, b"stale", (4, 5, 6)));
+        window.terminal_buffer.append(b"old terminal output");
+        window.key_buffer.push(b'x');
+
+        window.reset();
+
+        assert_eq!(window, Window::empty());
+    }
+}
+
 pub(super) struct GuiState {
     pub(super) active: bool,
     pub(super) next_window_id: u32,
@@ -118,6 +219,9 @@ pub(super) struct GuiState {
     pub(super) launcher_open: bool,
     pub(super) dragging: Option<(u32, i32, i32)>,
     pub(super) resizing: Option<(u32, i32, i32, usize, usize)>,
+    pub(super) pending_cursor_old: Option<(i32, i32)>,
+    pub(super) pending_full_redraw: bool,
+    pub(super) needs_frame: AtomicBool,
     pub(super) terminal_batch_owner: Option<u64>,
     pub(super) terminal_batch_depth: usize,
     pub(super) event_queue: EventQueue,
@@ -137,6 +241,9 @@ impl GuiState {
             launcher_open: false,
             dragging: None,
             resizing: None,
+            pending_cursor_old: None,
+            pending_full_redraw: false,
+            needs_frame: AtomicBool::new(false),
             terminal_batch_owner: None,
             terminal_batch_depth: 0,
             event_queue: EventQueue::new(),
@@ -247,6 +354,10 @@ impl GuiState {
         self.event_queue.push(owner, event);
     }
 
+    pub(super) fn push_click(&mut self, owner: u64, event: GuiEvent) {
+        self.event_queue.push_click(owner, event);
+    }
+
     pub(super) fn focused_window_slot(&self) -> Option<usize> {
         let id = self.focused?;
         self.windows
@@ -303,29 +414,58 @@ pub(super) fn taskbar_window_at(
     x: i32,
     y: i32,
     screen_width: usize,
+    screen_height: usize,
 ) -> Option<u32> {
-    const START_X: usize = 180;
-    const ITEM_WIDTH: usize = 96;
-    const ITEM_GAP: usize = 4;
-    if y < 4 || y >= 28 || x < START_X as i32 {
+    let (start_x, start_y, first_item, item_count) =
+        taskbar_layout(gui, screen_width, screen_height)?;
+    if x < start_x as i32
+        || y < start_y as i32
+        || y >= start_y.saturating_add(TASKBAR_ITEM_HEIGHT) as i32
+    {
         return None;
     }
-    let relative_x = x as usize - START_X;
-    let item_index = relative_x / (ITEM_WIDTH + ITEM_GAP);
-    if relative_x % (ITEM_WIDTH + ITEM_GAP) >= ITEM_WIDTH
-        || START_X
-            .saturating_add(item_index.saturating_mul(ITEM_WIDTH + ITEM_GAP))
-            .saturating_add(ITEM_WIDTH)
-            > screen_width.saturating_sub(160)
-    {
+    let relative_x = x as usize - start_x;
+    let stride = TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
+    let item_index = relative_x / stride;
+    if item_index >= item_count || relative_x % stride >= TASKBAR_ITEM_WIDTH {
         return None;
     }
     gui.z_order
         .iter()
         .map(|&slot| &gui.windows[slot])
         .filter(|window| window.visible || window.minimized)
-        .nth(item_index)
+        .nth(first_item + item_index)
         .map(|window| window.id)
+}
+
+pub(super) fn taskbar_layout(
+    gui: &GuiState,
+    screen_width: usize,
+    screen_height: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let window_count = gui
+        .z_order
+        .iter()
+        .filter(|&&slot| {
+            let window = &gui.windows[slot];
+            window.visible || window.minimized
+        })
+        .count();
+    let max_items = screen_width
+        .saturating_sub(16)
+        .saturating_add(TASKBAR_ITEM_GAP)
+        / (TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP);
+    let item_count = window_count.min(max_items);
+    if item_count == 0 {
+        return None;
+    }
+    let width = item_count * TASKBAR_ITEM_WIDTH + (item_count - 1) * TASKBAR_ITEM_GAP;
+    let start_x = screen_width.saturating_sub(width) / 2;
+    let dock = bottom_dock_bounds(screen_width, screen_height);
+    let start_y = dock
+        .1
+        .saturating_sub(TASKBAR_ITEM_HEIGHT + TASKBAR_DOCK_GAP);
+    Some((start_x, start_y, window_count - item_count, item_count))
 }
 
 

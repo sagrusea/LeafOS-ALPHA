@@ -47,6 +47,13 @@ leafos_wait:
 .global leafos_spawn_with_arguments
 .type leafos_spawn_with_arguments, @function
 leafos_spawn_with_arguments:
+    xor r8d, r8d
+    jmp leafos_spawn_with_arguments_common
+
+.global leafos_spawn_with_arguments_and_fd_closes
+.type leafos_spawn_with_arguments_and_fd_closes, @function
+leafos_spawn_with_arguments_and_fd_closes:
+leafos_spawn_with_arguments_common:
     mov r10, rcx
     mov eax, 10
     syscall
@@ -174,3 +181,52 @@ leafos_gui_draw_text:
     mov eax, 21
     syscall
     ret
+
+.global leafos_gui_draw_text_rows
+.type leafos_gui_draw_text_rows, @function
+leafos_gui_draw_text_rows:
+    mov eax, 27
+    syscall
+    ret
+
+.global leafos_task_list
+.type leafos_task_list, @function
+leafos_task_list:
+    mov eax, 28
+    syscall
+    ret
+
+.global leafos_mkdir
+.type leafos_mkdir, @function
+leafos_mkdir:
+    mov eax, 22
+    syscall
+    ret
+
+.global leafos_remove
+.type leafos_remove, @function
+leafos_remove:
+    mov eax, 23
+    syscall
+    ret
+
+.global leafos_kill
+.type leafos_kill, @function
+leafos_kill:
+    mov eax, 24
+    syscall
+    ret
+
+.global leafos_sysinfo
+.type leafos_sysinfo, @function
+leafos_sysinfo:
+    mov eax, 25
+    syscall
+    ret
+
+.global leafos_shutdown
+.type leafos_shutdown, @function
+leafos_shutdown:
+    mov eax, 26
+    syscall
+    ud2

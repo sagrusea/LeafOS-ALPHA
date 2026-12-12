@@ -4,7 +4,7 @@
 //! layer that converts this layout into the GOP's native pixel byte order.
 
 use alloc::vec::Vec;
-use crate::framebuffer::font::get_glyph;
+use crate::framebuffer::font::get_glyph_coverage;
 
 pub(super) const MAX_DAMAGE_RECTS: usize = 32;
 const PIXEL_BYTES: usize = 4;
@@ -248,19 +248,45 @@ impl Surface {
             else {
                 break;
             };
-            let glyph = get_glyph(byte);
-            for (row, bits) in glyph.iter().copied().enumerate() {
+            let glyph = get_glyph_coverage(byte);
+            for row in 0..8 {
                 for column in 0..8 {
-                    if (bits >> (7 - column)) & 1 != 0 {
-                        self.set_pixel(
+                    let coverage = glyph[row * 8 + column];
+                    if coverage != 0 {
+                        self.blend_pixel(
                             origin_x.saturating_add(column),
                             y.saturating_add(row),
                             color,
+                            coverage,
                         );
                     }
                 }
             }
         }
+    }
+
+    fn blend_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8), coverage: u8) {
+        if coverage == u8::MAX {
+            self.set_pixel(x, y, color);
+            return;
+        }
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let offset = (y * self.width + x) * PIXEL_BYTES;
+        let inverse = u16::from(u8::MAX - coverage);
+        let coverage = u16::from(coverage);
+        let pixels = &mut self.pixels[offset..offset + PIXEL_BYTES];
+        for (destination, source) in pixels[..3]
+            .iter_mut()
+            .zip([color.0, color.1, color.2])
+        {
+            *destination = ((u16::from(source) * coverage
+                + u16::from(*destination) * inverse
+                + 127)
+                / 255) as u8;
+        }
+        pixels[3] = 0xff;
     }
 
     fn set_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8)) {
@@ -419,6 +445,15 @@ impl Compositor {
         Some((&mut layer.surface, needs_redraw))
     }
 
+    pub(super) fn can_partial_update(&self, id: u32, bounds: Rect, focused: bool) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.id == id
+                && layer.bounds.width == bounds.width
+                && layer.bounds.height == bounds.height
+                && layer.focused == focused
+        })
+    }
+
     pub(super) fn finish_scene_update(&mut self) {
         let mut index = 0;
         while index < self.layers.len() {
@@ -567,6 +602,22 @@ mod tests {
         };
         assert_eq!(pixel_at(2), [0, 0, 0, 255]);
         assert_eq!(pixel_at(21), [10, 20, 30, 255]);
+    }
+
+    #[test_case]
+    fn partial_window_redraw_requires_stable_bounds_and_focus() {
+        let mut compositor = Compositor::new(40, 30).expect("compositor allocation");
+        let bounds = Rect::new(2, 3, 10, 12);
+        compositor.begin_scene_update();
+        compositor
+            .upsert_window(9, bounds, 1, true, 0)
+            .expect("window surface");
+        compositor.finish_scene_update();
+
+        assert!(compositor.can_partial_update(9, bounds, true));
+        assert!(!compositor.can_partial_update(9, Rect::new(2, 3, 11, 12), true));
+        assert!(!compositor.can_partial_update(9, bounds, false));
+        assert!(!compositor.can_partial_update(10, bounds, true));
     }
 
     #[test_case]

@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
-use x86_64::instructions::port::Port;
 use x86_64::VirtAddr;
+use x86_64::instructions::port::Port;
 
 const PCI_ADDRESS_PORT: u16 = 0x0cf8;
 const PCI_DATA_PORT: u16 = 0x0cfc;
@@ -33,7 +33,7 @@ const GPU_RESOURCE_ID: u32 = 1;
 const GPU_MAX_WIDTH: usize = 2560;
 const GPU_MAX_HEIGHT: usize = 1440;
 const GPU_COMMAND_BUFFER_SIZE: usize = 64 * 1024;
-const MAX_GPU_DAMAGE_RECTS: usize = 32;
+const GPU_COMMAND_SLOT_SIZE: usize = 64;
 const QUEUE_DESCRIPTOR_NEXT: u16 = 1;
 const QUEUE_DESCRIPTOR_WRITE: u16 = 2;
 
@@ -89,6 +89,23 @@ struct QueueDescriptor {
     length: u32,
     flags: u16,
     next: u16,
+}
+
+#[derive(Clone, Copy)]
+struct GpuCommand {
+    bytes: [u8; 56],
+    length: usize,
+    expected_response: u32,
+}
+
+impl GpuCommand {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; 56],
+            length: 0,
+            expected_response: GPU_RESP_OK_NODATA,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -439,6 +456,113 @@ fn submit_command(
     Ok(())
 }
 
+fn submit_command_batch(display: GpuDisplay, commands: &[GpuCommand]) -> Result<(), ProbeError> {
+    if commands.is_empty()
+        || commands.len() > QUEUE_SIZE / 2
+        || commands.iter().any(|command| {
+            command.length == 0
+                || command.length > GPU_COMMAND_SLOT_SIZE
+                || command.length > command.bytes.len()
+        })
+    {
+        return Err(ProbeError::InvalidResponse);
+    }
+
+    let _queue_guard = GPU_QUEUE_LOCK.lock();
+    let command = unsafe { core::ptr::addr_of_mut!(COMMAND_PAGE.0).cast::<u8>() };
+    let response = unsafe { core::ptr::addr_of_mut!(RESPONSE_PAGE.0).cast::<u8>() };
+    let descriptors =
+        unsafe { core::ptr::addr_of_mut!(QUEUE_DESCRIPTORS.0).cast::<QueueDescriptor>() };
+    let available = core::ptr::addr_of_mut!(QUEUE_AVAILABLE);
+    let used = core::ptr::addr_of_mut!(QUEUE_USED);
+    let previous_used = unsafe { read_u16(used.cast::<u8>(), 2) };
+    let available_index = unsafe { read_u16(available.cast::<u8>(), 2) };
+
+    unsafe {
+        core::ptr::write_bytes(command, 0, commands.len() * GPU_COMMAND_SLOT_SIZE);
+        core::ptr::write_bytes(response, 0, commands.len() * GPU_COMMAND_HEADER_SIZE);
+
+        for (index, request) in commands.iter().enumerate() {
+            let command_offset = index * GPU_COMMAND_SLOT_SIZE;
+            let response_offset = index * GPU_COMMAND_HEADER_SIZE;
+            core::ptr::copy_nonoverlapping(
+                request.bytes.as_ptr(),
+                command.add(command_offset),
+                request.length,
+            );
+
+            let command_descriptor = descriptors.add(index * 2);
+            let response_descriptor = descriptors.add(index * 2 + 1);
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*command_descriptor).address),
+                physical_address(command.add(command_offset))?,
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*command_descriptor).length),
+                request.length as u32,
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*command_descriptor).flags),
+                QUEUE_DESCRIPTOR_NEXT,
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*command_descriptor).next),
+                (index * 2 + 1) as u16,
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*response_descriptor).address),
+                physical_address(response.add(response_offset))?,
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*response_descriptor).length),
+                GPU_COMMAND_HEADER_SIZE as u32,
+            );
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*response_descriptor).flags),
+                QUEUE_DESCRIPTOR_WRITE,
+            );
+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*response_descriptor).next), 0);
+
+            let ring_slot =
+                usize::from(available_index.wrapping_add(index as u16) % QUEUE_SIZE as u16);
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*available).ring)
+                    .cast::<u16>()
+                    .add(ring_slot),
+                (index * 2) as u16,
+            );
+        }
+
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        write_u16(
+            available.cast::<u8>(),
+            2,
+            available_index.wrapping_add(commands.len() as u16),
+        );
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        core::ptr::write_volatile(display.notify.add(display.notify_offset).cast::<u16>(), 0);
+
+        let expected = commands.len() as u16;
+        let mut completed = false;
+        for _ in 0..10_000_000 {
+            if read_u16(used.cast::<u8>(), 2).wrapping_sub(previous_used) >= expected {
+                completed = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !completed {
+            return Err(ProbeError::RequestTimeout);
+        }
+        for (index, request) in commands.iter().enumerate() {
+            if read_u32(response, index * GPU_COMMAND_HEADER_SIZE) != request.expected_response {
+                return Err(ProbeError::InvalidResponse);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn send_display_info_request(display: GpuDisplay) -> Result<(usize, usize), ProbeError> {
     let mut command = [0; GPU_COMMAND_HEADER_SIZE];
     command[..4].copy_from_slice(&GPU_CMD_GET_DISPLAY_INFO.to_le_bytes());
@@ -455,11 +579,7 @@ fn send_display_info_request(display: GpuDisplay) -> Result<(usize, usize), Prob
         }
         let width = read_u32(response, 24 + 8) as usize;
         let height = read_u32(response, 24 + 12) as usize;
-        if width == 0
-            || height == 0
-            || width > GPU_MAX_WIDTH
-            || height > GPU_MAX_HEIGHT
-        {
+        if width == 0 || height == 0 || width > GPU_MAX_WIDTH || height > GPU_MAX_HEIGHT {
             return Err(ProbeError::InvalidResponse);
         }
         Ok((width, height))
@@ -541,6 +661,7 @@ fn create_gpu_resource(display: GpuDisplay) -> Result<(), ProbeError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn transfer_and_flush(
     display: GpuDisplay,
     x: usize,
@@ -604,89 +725,103 @@ fn union_rect(
 ) -> (usize, usize, usize, usize) {
     let x = left.0.min(right.0);
     let y = left.1.min(right.1);
-    let right_edge = left.0.saturating_add(left.2).max(right.0.saturating_add(right.2));
-    let bottom_edge = left.1.saturating_add(left.3).max(right.1.saturating_add(right.3));
+    let right_edge = left
+        .0
+        .saturating_add(left.2)
+        .max(right.0.saturating_add(right.2));
+    let bottom_edge = left
+        .1
+        .saturating_add(left.3)
+        .max(right.1.saturating_add(right.3));
     (x, y, right_edge - x, bottom_edge - y)
 }
 
-fn rects_touch(
-    left: (usize, usize, usize, usize),
-    right: (usize, usize, usize, usize),
-) -> bool {
-    left.0 <= right.0.saturating_add(right.2)
-        && right.0 <= left.0.saturating_add(left.2)
-        && left.1 <= right.1.saturating_add(right.3)
-        && right.1 <= left.1.saturating_add(left.3)
+fn coalesce_damage_rects(
+    damage: &[(usize, usize, usize, usize)],
+    width: usize,
+    height: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let mut bounds = None;
+    for &(x, y, rect_width, rect_height) in damage {
+        let x = x.min(width);
+        let y = y.min(height);
+        let right = x.saturating_add(rect_width).min(width);
+        let bottom = y.saturating_add(rect_height).min(height);
+        if x >= right || y >= bottom {
+            continue;
+        }
+        let rect = (x, y, right - x, bottom - y);
+        bounds = Some(bounds.map_or(rect, |existing| union_rect(existing, rect)));
+    }
+    bounds
 }
 
-pub fn present_frame(
-    damage: Option<&[(usize, usize, usize, usize)]>,
-) -> Result<(), ProbeError> {
+fn build_present_commands(
+    display: GpuDisplay,
+    rect: (usize, usize, usize, usize),
+    scanout_active: bool,
+) -> Result<([GpuCommand; 3], usize), ProbeError> {
+    let mut commands = [GpuCommand::empty(); 3];
+    let transfer = transfer_command(display, rect.0, rect.1, rect.2, rect.3)?;
+    commands[0].bytes.copy_from_slice(&transfer);
+    commands[0].length = transfer.len();
+
+    let mut flush = [0; 48];
+    write_command_u32(&mut flush, 0, GPU_CMD_RESOURCE_FLUSH);
+    write_command_u32(&mut flush, 24, rect.0 as u32);
+    write_command_u32(&mut flush, 28, rect.1 as u32);
+    write_command_u32(&mut flush, 32, rect.2 as u32);
+    write_command_u32(&mut flush, 36, rect.3 as u32);
+    write_command_u32(&mut flush, 40, GPU_RESOURCE_ID);
+    commands[1].bytes[..flush.len()].copy_from_slice(&flush);
+    commands[1].length = flush.len();
+
+    let mut count = 2;
+    if !scanout_active {
+        let mut set_scanout = [0; 48];
+        write_command_u32(&mut set_scanout, 0, GPU_CMD_SET_SCANOUT);
+        write_command_u32(&mut set_scanout, 32, display.width as u32);
+        write_command_u32(&mut set_scanout, 36, display.height as u32);
+        write_command_u32(&mut set_scanout, 40, 0);
+        write_command_u32(&mut set_scanout, 44, GPU_RESOURCE_ID);
+        commands[2].bytes[..set_scanout.len()].copy_from_slice(&set_scanout);
+        commands[2].length = set_scanout.len();
+        count += 1;
+    }
+    Ok((commands, count))
+}
+
+pub fn present_frame(damage: Option<&[(usize, usize, usize, usize)]>) -> Result<(), ProbeError> {
     let Some(display) = *GPU_DISPLAY.lock() else {
         return Ok(());
     };
     let _present_guard = GPU_PRESENT_LOCK.lock();
-    let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_GPU_DAMAGE_RECTS];
-    let mut count = 0usize;
     let full_damage = [(0, 0, display.width, display.height)];
     let incoming = damage.unwrap_or(&full_damage);
-    for &(x, y, width, height) in incoming {
-        let right = x.saturating_add(width).min(display.width);
-        let bottom = y.saturating_add(height).min(display.height);
-        let mut candidate = (
-            x.min(display.width),
-            y.min(display.height),
-            0usize,
-            0usize,
-        );
-        if width == 0 || height == 0 || candidate.0 >= right || candidate.1 >= bottom {
-            continue;
-        }
-        candidate.2 = right - candidate.0;
-        candidate.3 = bottom - candidate.1;
-
-        let mut index = 0usize;
-        while index < count {
-            if rects_touch(candidate, rects[index]) {
-                candidate = union_rect(candidate, rects[index]);
-                count -= 1;
-                rects[index] = rects[count];
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        if count == MAX_GPU_DAMAGE_RECTS {
-            for existing in rects.iter().copied() {
-                candidate = union_rect(candidate, existing);
-            }
-            count = 1;
-            rects[0] = candidate;
-        } else {
-            rects[count] = candidate;
-            count += 1;
-        }
-    }
-    if count == 0 {
+    let Some(bounds) = coalesce_damage_rects(incoming, display.width, display.height) else {
         return Ok(());
-    }
+    };
 
     let mut framebuffer = GPU_FRAMEBUFFER.lock();
     let Some(destination) = framebuffer.as_mut() else {
         return Err(ProbeError::MemoryUnavailable);
     };
-    for &(x, y, width, height) in &rects[..count] {
-        if !crate::framebuffer::copy_bgra_rect_to(
-            x,
-            y,
-            width,
-            height,
-            destination,
-            display.width,
-        ) {
-            return Err(ProbeError::MemoryUnavailable);
-        }
-        transfer_and_flush(display, x, y, width, height)?;
+    if !crate::framebuffer::copy_bgra_rect_to(
+        bounds.0,
+        bounds.1,
+        bounds.2,
+        bounds.3,
+        destination,
+        display.width,
+    ) {
+        return Err(ProbeError::MemoryUnavailable);
+    }
+
+    let scanout_active = GPU_SCANOUT_ACTIVE.load(core::sync::atomic::Ordering::Acquire);
+    let (commands, count) = build_present_commands(display, bounds, scanout_active)?;
+    submit_command_batch(display, &commands[..count])?;
+    if !scanout_active {
+        GPU_SCANOUT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
     }
     Ok(())
 }
@@ -942,6 +1077,48 @@ mod tests {
         assert_eq!(u32::from_le_bytes(command[28..32].try_into().unwrap()), 5);
         assert_eq!(u32::from_le_bytes(command[32..36].try_into().unwrap()), 7);
         assert_eq!(u32::from_le_bytes(command[36..40].try_into().unwrap()), 9);
+    }
+
+    #[test_case]
+    fn present_damage_batches_one_transfer_and_flush_for_coalesced_rectangles() {
+        let display = GpuDisplay {
+            notify: core::ptr::null_mut(),
+            notify_offset: 0,
+            width: 640,
+            height: 480,
+        };
+        let damage = [(3, 5, 7, 9), (40, 30, 2, 4), (700, 0, 5, 5)];
+        let bounds = coalesce_damage_rects(&damage, display.width, display.height)
+            .expect("visible damage should produce a bounding rectangle");
+        assert_eq!(bounds, (3, 5, 39, 29));
+
+        let (commands, count) =
+            build_present_commands(display, bounds, true).expect("present command batch");
+        assert_eq!(count, 2);
+        assert_eq!(
+            u32::from_le_bytes(commands[0].bytes[..4].try_into().unwrap()),
+            GPU_CMD_TRANSFER_TO_HOST_2D
+        );
+        assert_eq!(
+            u32::from_le_bytes(commands[1].bytes[..4].try_into().unwrap()),
+            GPU_CMD_RESOURCE_FLUSH
+        );
+        assert_eq!(
+            u32::from_le_bytes(commands[0].bytes[32..36].try_into().unwrap()),
+            bounds.2 as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(commands[1].bytes[36..40].try_into().unwrap()),
+            bounds.3 as u32
+        );
+
+        let (initial_commands, initial_count) =
+            build_present_commands(display, bounds, false).expect("first present command batch");
+        assert_eq!(initial_count, 3);
+        assert_eq!(
+            u32::from_le_bytes(initial_commands[2].bytes[..4].try_into().unwrap()),
+            GPU_CMD_SET_SCANOUT
+        );
     }
 
     #[test_case]

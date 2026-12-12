@@ -17,7 +17,7 @@ const APP_HEADER_SIZE: usize = 48;
 const APP_MAX_MEMORY_SIZE: usize = 64 * 1024;
 pub const MAX_PROGRAM_ARGUMENTS: usize = 16;
 pub const MAX_PROGRAM_ARGUMENT_BYTES: usize = 1024;
-pub const USER_STACK_SIZE: usize = 16 * 1024;
+pub const USER_STACK_SIZE: usize = 32 * 1024;
 pub const USER_STACK_TOP: u64 = USER_SPACE_START + 0x20_0000;
 const USER_STACK_ARGUMENT_RESERVE: u64 = 256;
 
@@ -39,6 +39,12 @@ pub enum ProgramError {
     Scheduler(SchedulerError),
 }
 
+impl From<SchedulerError> for ProgramError {
+    fn from(error: SchedulerError) -> Self {
+        ProgramError::Scheduler(error)
+    }
+}
+
 pub struct LoadedProgram {
     address_space: AddressSpace,
     entry: VirtAddr,
@@ -46,6 +52,7 @@ pub struct LoadedProgram {
     argument_count: u64,
     argument_vector: VirtAddr,
     data_start: Option<VirtAddr>,
+    name: [u8; scheduler::TASK_NAME_LENGTH],
 }
 
 impl LoadedProgram {
@@ -74,7 +81,8 @@ impl LoadedProgram {
         fd_mappings: &[scheduler::FdMapping],
         fd_closes: &[usize],
     ) -> Result<TaskId, ProgramError> {
-        scheduler::spawn_user_with_arguments_and_fds(
+        scheduler::spawn_user_with_name_and_arguments_and_fds(
+            self.name,
             self.address_space,
             self.entry,
             self.stack,
@@ -135,13 +143,23 @@ pub fn load_from_ext2_with_arguments(
 }
 
 fn load_image(path: &str, image: &[u8], arguments: &[&str]) -> Result<LoadedProgram, ProgramError> {
-    if path.ends_with(".bin") {
+    let mut program = if path.ends_with(".bin") {
         load_raw_image(image, path, arguments)
     } else if path.ends_with(".app") {
         load_app_image(image, path, arguments)
     } else {
-        Err(ProgramError::InvalidExtension)
-    }
+        return Err(ProgramError::InvalidExtension);
+    }?;
+    program.name = program_name(path);
+    Ok(program)
+}
+
+fn program_name(path: &str) -> [u8; scheduler::TASK_NAME_LENGTH] {
+    let basename = path.rsplit('/').next().unwrap_or(path).as_bytes();
+    let length = basename.len().min(scheduler::TASK_NAME_LENGTH - 1);
+    let mut name = [0; scheduler::TASK_NAME_LENGTH];
+    name[..length].copy_from_slice(&basename[..length]);
+    name
 }
 
 pub fn launch(path: &str) -> Result<TaskId, ProgramError> {
@@ -161,6 +179,24 @@ pub fn launch_from_ext2_with_arguments(
     arguments: &[&str],
 ) -> Result<TaskId, ProgramError> {
     load_from_ext2_with_arguments(path, arguments)?.spawn()
+}
+
+pub fn launch_from_ext2_with_arguments_and_fd_closes(
+    path: &str,
+    arguments: &[&str],
+    fd_closes: &[usize],
+) -> Result<TaskId, ProgramError> {
+    load_from_ext2_with_arguments(path, arguments)?
+        .spawn_with_fd_mappings_and_closes(&[], fd_closes)
+}
+
+/// Launch a program from ext2 as a detached task with auto-reap enabled.
+/// The task will be automatically cleaned up when it terminates without
+/// requiring an explicit wait/reap call.
+pub fn launch_detached_from_ext2(path: &str) -> Result<TaskId, ProgramError> {
+    let task = launch_from_ext2(path)?;
+    crate::scheduler::set_task_auto_reap(task, true)?;
+    Ok(task)
 }
 
 #[derive(Clone, Copy)]
@@ -497,6 +533,7 @@ fn load_segments(
             argument_count,
             argument_vector,
             data_start: (data_page_count != 0).then_some(VirtAddr::new(data_start)),
+            name: [0; scheduler::TASK_NAME_LENGTH],
         }),
         Err(error) => {
             address_space
@@ -554,6 +591,13 @@ fn copy_to_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn task_name_uses_the_program_basename() {
+        let name = program_name("/apps/calculator.app");
+        assert_eq!(&name[..14], b"calculator.app");
+        assert_eq!(name[14], 0);
+    }
 
     #[test_case]
     fn raw_image_bounds_reject_empty_and_oversized_images() {

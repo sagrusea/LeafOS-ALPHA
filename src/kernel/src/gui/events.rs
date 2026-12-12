@@ -1,10 +1,9 @@
+use super::renderer::queue_pending_gui_frame;
+use super::window_manager::GuiState;
 use super::{
-    bottom_dock_bounds, dock_button_bounds, framebuffer, state, EVENT_CAPACITY,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RESIZE_GRIP_SIZE,
-    STATUS_BAR_HEIGHT, TERMINAL_LINE_STRIDE, TERMINAL_ROWS,
-};
-use super::renderer::{
-    CANVAS_LOCK, render_desktop_locked, render_mouse_update_locked, render_terminal_rows_locked,
+    EVENT_CAPACITY, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RESIZE_GRIP_SIZE, STATUS_BAR_HEIGHT,
+    TERMINAL_LINE_STRIDE, TERMINAL_ROWS, bottom_dock_bounds, dock_button_bounds, framebuffer,
+    state,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +15,12 @@ pub enum GuiEvent {
         buttons: u8,
         wheel_delta: i32,
     },
+    Click {
+        x: i32,
+        y: i32,
+        button: u8,
+    },
+    Closed,
 }
 
 #[derive(Clone, Copy)]
@@ -35,12 +40,76 @@ impl EventQueue {
     }
 
     pub(super) fn push(&mut self, owner: u64, event: GuiEvent) {
+        if let GuiEvent::Mouse {
+            buttons,
+            wheel_delta: 0,
+            ..
+        } = event
+        {
+            for offset in (0..self.length).rev() {
+                let index = (self.head + offset) % EVENT_CAPACITY;
+                let Some((event_owner, previous)) = self.entries[index] else {
+                    continue;
+                };
+                if event_owner != owner {
+                    continue;
+                }
+                if let GuiEvent::Mouse {
+                    buttons: previous_buttons,
+                    wheel_delta: 0,
+                    ..
+                } = previous
+                    && previous_buttons == buttons
+                {
+                    self.entries[index] = Some((owner, event));
+                    return;
+                }
+                break;
+            }
+        }
         if self.length == EVENT_CAPACITY {
             return;
         }
         let index = (self.head + self.length) % EVENT_CAPACITY;
         self.entries[index] = Some((owner, event));
         self.length += 1;
+    }
+
+    pub(super) fn push_click(&mut self, owner: u64, event: GuiEvent) {
+        if self.length == EVENT_CAPACITY {
+            let offset = (0..self.length)
+                .find(|&offset| {
+                    let index = (self.head + offset) % EVENT_CAPACITY;
+                    self.entries[index].is_some_and(|(event_owner, event)| {
+                        event_owner == owner && matches!(event, GuiEvent::Mouse { .. })
+                    })
+                })
+                .or_else(|| {
+                    (0..self.length).find(|&offset| {
+                        let index = (self.head + offset) % EVENT_CAPACITY;
+                        self.entries[index]
+                            .is_some_and(|(_, event)| matches!(event, GuiEvent::Mouse { .. }))
+                    })
+                });
+            if let Some(offset) = offset {
+                self.remove_at(offset);
+            }
+        }
+        self.push(owner, event);
+    }
+
+    fn remove_at(&mut self, offset: usize) -> Option<(u64, GuiEvent)> {
+        let index = (self.head + offset) % EVENT_CAPACITY;
+        let removed = self.entries[index].take();
+        for current_offset in offset..self.length.saturating_sub(1) {
+            let current = (self.head + current_offset) % EVENT_CAPACITY;
+            let next = (self.head + current_offset + 1) % EVENT_CAPACITY;
+            self.entries[current] = self.entries[next].take();
+        }
+        let tail = (self.head + self.length - 1) % EVENT_CAPACITY;
+        self.entries[tail] = None;
+        self.length -= 1;
+        removed
     }
 
     pub(super) fn pop(&mut self, owner: u64) -> Option<GuiEvent> {
@@ -50,20 +119,7 @@ impl EventQueue {
         for offset in 0..self.length {
             let index = (self.head + offset) % EVENT_CAPACITY;
             if self.entries[index].is_some_and(|(event_owner, _)| event_owner == owner) {
-                let event = self.entries[index].take().map(|(_, event)| event);
-                if offset == 0 {
-                    self.head = (self.head + 1) % EVENT_CAPACITY;
-                } else {
-                    let mut current = index;
-                    while current != self.head {
-                        let previous = (current + EVENT_CAPACITY - 1) % EVENT_CAPACITY;
-                        self.entries[current] = self.entries[previous].take();
-                        current = previous;
-                    }
-                    self.head = (self.head + 1) % EVENT_CAPACITY;
-                }
-                self.length -= 1;
-                return event;
+                return self.remove_at(offset).map(|(_, event)| event);
             }
         }
         None
@@ -99,6 +155,7 @@ pub(super) enum DockAction {
     Terminal,
     Edit,
     Info,
+    Calculator,
 }
 
 fn point_in_rect(x: i32, y: i32, rect: (usize, usize, usize, usize)) -> bool {
@@ -110,9 +167,29 @@ fn point_in_rect(x: i32, y: i32, rect: (usize, usize, usize, usize)) -> bool {
         && (y as usize) < rect.1.saturating_add(rect.3)
 }
 
+fn point_in_window_control(window: &super::Window, x: i32, y: i32, index: usize) -> bool {
+    super::window_control_bounds(window.width, index).is_some_and(|control| {
+        point_in_rect(
+            x,
+            y,
+            (
+                window.x.saturating_add(control.0),
+                window.y.saturating_add(control.1),
+                control.2,
+                control.3,
+            ),
+        )
+    })
+}
+
 pub(super) fn dock_action_at(x: i32, y: i32, screen_width: usize, screen_height: usize) -> Option<DockAction> {
     let dock = bottom_dock_bounds(screen_width, screen_height);
-    [DockAction::Terminal, DockAction::Edit, DockAction::Info]
+    [
+        DockAction::Terminal,
+        DockAction::Edit,
+        DockAction::Info,
+        DockAction::Calculator,
+    ]
         .into_iter()
         .enumerate()
         .find_map(|(index, action)| {
@@ -120,9 +197,82 @@ pub(super) fn dock_action_at(x: i32, y: i32, screen_width: usize, screen_height:
         })
 }
 
+fn local_mouse_coordinates(gui: &GuiState, owner: u64, x: i32, y: i32) -> (i32, i32) {
+    let window_at_pointer = gui
+        .z_order
+        .iter()
+        .rev()
+        .map(|&slot| &gui.windows[slot])
+        .find(|window| {
+            window.visible
+                && window.owner == owner
+                && point_in_rect(
+                    x,
+                    y,
+                    (window.x, window.y, window.width, window.height),
+                )
+        });
+    let Some(window) = window_at_pointer.or_else(|| {
+        gui.focused
+            .and_then(|id| gui.windows.iter().find(|window| window.visible && window.id == id))
+            .filter(|window| window.owner == owner)
+    })
+    else {
+        return (x, y);
+    };
+    (
+        x.saturating_sub(window.x.min(i32::MAX as usize) as i32),
+        y.saturating_sub(window.y.min(i32::MAX as usize) as i32),
+    )
+}
+
+fn pointer_event_owner(gui: &GuiState, hit_slot: Option<usize>, wheel_delta: i32) -> u64 {
+    if wheel_delta != 0
+        && let Some(slot) = hit_slot
+    {
+        return gui.windows[slot].owner;
+    }
+    gui.focused
+        .and_then(|id| gui.windows.iter().find(|window| window.id == id))
+        .map(|window| window.owner)
+        .unwrap_or(0)
+}
 
 pub(super) fn push_key(byte: u8) -> bool {
     state().lock().push_focused_key(byte)
+}
+
+fn enqueue_pointer_events(
+    gui: &mut GuiState,
+    owner: u64,
+    x: i32,
+    y: i32,
+    buttons: u8,
+    previous_buttons: u8,
+    wheel_delta: i32,
+) {
+    let (event_x, event_y) = local_mouse_coordinates(gui, owner, x, y);
+    gui.push_event(
+        owner,
+        GuiEvent::Mouse {
+            x: event_x,
+            y: event_y,
+            buttons,
+            wheel_delta,
+        },
+    );
+    for button in [1, 2, 4] {
+        if buttons & !previous_buttons & button != 0 {
+            gui.push_click(
+                owner,
+                GuiEvent::Click {
+                    x: event_x,
+                    y: event_y,
+                    button,
+                },
+            );
+        }
+    }
 }
 
 pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
@@ -130,10 +280,9 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
     let mut drag_ended = false;
     let mut scroll_owner = None;
     let mut close_terminal_owner = None;
-    let mut launch_terminal = false;
-    let mut dock_command_result = None;
-    let mut dock_command_missing_terminal = false;
+    let mut launch_action = None;
     let mut launcher_changed = false;
+    let mut taskbar_changed = false;
     {
         let mut gui = state().lock();
         if !gui.active {
@@ -146,11 +295,23 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         let dock = bottom_dock_bounds(screen.0, screen.1);
         let pointer_in_top_bar = (0..STATUS_BAR_HEIGHT as i32).contains(&y);
         let pointer_in_dock = point_in_rect(x, y, dock);
+        let pointer_in_taskbar = super::running_taskbar_bounds(&gui, screen.0, screen.1)
+            .is_some_and(|bounds| point_in_rect(x, y, bounds));
         let pointer_in_launcher_menu = gui.launcher_open
-            && point_in_rect(x, y, (8, STATUS_BAR_HEIGHT, 176, 56));
-        let system_layer_pointer =
-            pointer_in_top_bar || pointer_in_dock || pointer_in_launcher_menu;
+            && point_in_rect(x, y, (8, STATUS_BAR_HEIGHT, 192, 88));
+        let system_layer_pointer = pointer_in_top_bar
+            || pointer_in_dock
+            || pointer_in_taskbar
+            || pointer_in_launcher_menu;
         let click_started = buttons & 1 != 0 && old_buttons & 1 == 0;
+        if click_started
+            && !pointer_in_launcher_menu
+            && gui.launcher_open
+            && !(pointer_in_top_bar && (0..72).contains(&x))
+        {
+            gui.launcher_open = false;
+            launcher_changed = true;
+        }
         let dock_action = if click_started && pointer_in_dock {
             dock_action_at(x, y, screen.0, screen.1)
         } else {
@@ -165,7 +326,9 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             gui.resizing = None;
             if pointer_in_launcher_menu {
                 if y < (STATUS_BAR_HEIGHT + 28) as i32 {
-                    launch_terminal = true;
+                    launch_action = Some(DockAction::Calculator);
+                } else if y < (STATUS_BAR_HEIGHT + 56) as i32 {
+                    launch_action = Some(DockAction::Terminal);
                 } else {
                     gui.toggle_mouse_inverse();
                 }
@@ -175,53 +338,24 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                 gui.launcher_open = !gui.launcher_open;
                 launcher_changed = true;
             } else {
-                if gui.launcher_open {
-                    gui.launcher_open = false;
-                    launcher_changed = true;
-                }
                 match dock_action {
-                Some(DockAction::Terminal) => launch_terminal = true,
-                Some(action @ (DockAction::Edit | DockAction::Info)) => {
-                    let terminal_slot = gui
-                        .focused_window_slot()
-                        .filter(|&slot| gui.windows[slot].terminal)
-                        .or_else(|| {
-                            gui.z_order.iter().rev().copied().find(|&slot| {
-                                let window = &gui.windows[slot];
-                                window.visible && window.terminal
-                            })
-                        });
-                    if let Some(slot) = terminal_slot {
-                        let command: &[u8] = match action {
-                            DockAction::Edit => b"edit ",
-                            DockAction::Info => b"info\n",
-                            DockAction::Terminal => unreachable!(),
-                        };
-                        let id = gui.windows[slot].id;
-                        let owner = gui.windows[slot].owner;
-                        gui.focused = Some(id);
-                        gui.raise_window(slot);
-                        let queued = gui.windows[slot].key_buffer.push_bytes(command);
-                        dock_command_result = Some((owner, queued));
-                    } else {
-                        dock_command_missing_terminal = true;
-                    }
-                }
-                None => {
-                    if let Some(id) =
-                        super::window_manager::taskbar_window_at(&gui, x, y, screen.0)
-                    {
-                        if let Some(window) =
-                            gui.windows.iter_mut().find(|window| window.id == id)
+                    Some(action) => launch_action = Some(action),
+                    None => {
+                        if let Some(id) =
+                            super::window_manager::taskbar_window_at(&gui, x, y, screen.0, screen.1)
                         {
-                            window.visible = true;
-                            window.minimized = false;
-                            gui.focused = Some(id);
+                            taskbar_changed = true;
+                            if let Some(window) =
+                                gui.windows.iter_mut().find(|window| window.id == id)
+                            {
+                                window.visible = true;
+                                window.minimized = false;
+                                gui.focused = Some(id);
+                            }
+                            if let Some(slot) = gui.windows.iter().position(|window| window.id == id) {
+                                gui.raise_window(slot);
+                            }
                         }
-                        if let Some(slot) = gui.windows.iter().position(|window| window.id == id) {
-                            gui.raise_window(slot);
-                        }
-                    }
                     }
                 }
             }
@@ -324,11 +458,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     .iter()
                     .find(|window| {
                         window.id == id
-                            && window.width >= 24
-                            && x >= (window.x + window.width - 22) as i32
-                            && x < (window.x + window.width - 6) as i32
-                            && y >= (window.y + 8) as i32
-                            && y < (window.y + 24) as i32
+                            && point_in_window_control(window, x, y, 2)
                     })
                     .map(|window| window.id)
             });
@@ -336,12 +466,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                 gui.windows
                     .iter()
                     .find(|window| {
-                        window.id == id
-                            && window.width >= 60
-                            && x >= (window.x + window.width - 58) as i32
-                            && x < (window.x + window.width - 42) as i32
-                            && y >= (window.y + 8) as i32
-                            && y < (window.y + 24) as i32
+                        window.id == id && point_in_window_control(window, x, y, 0)
                     })
                     .map(|window| window.id)
             });
@@ -349,27 +474,19 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                 gui.windows
                     .iter()
                     .find(|window| {
-                        window.id == id
-                            && window.width >= 60
-                            && x >= (window.x + window.width - 40) as i32
-                            && x < (window.x + window.width - 24) as i32
-                            && y >= (window.y + 8) as i32
-                            && y < (window.y + 24) as i32
+                        window.id == id && point_in_window_control(window, x, y, 1)
                     })
                     .map(|window| window.id)
             });
             if let Some(id) = close_id {
-                let owner = gui
+                taskbar_changed = true;
+                let (owner, terminal) = gui
                     .windows
                     .iter()
                     .find(|window| window.id == id)
-                    .map(|window| window.owner)
-                    .unwrap_or(0);
-                close_terminal_owner = gui
-                    .windows
-                    .iter()
-                    .find(|window| window.id == id && window.terminal)
-                    .map(|window| window.owner);
+                    .map(|window| (window.owner, window.terminal))
+                    .unwrap_or((0, false));
+                close_terminal_owner = terminal.then_some(owner);
                 if let Some(window) = gui.windows.iter_mut().find(|window| window.id == id) {
                     // A non-focused window can close without changing focus. Still
                     // invalidate its old bounds so the compositor removes it.
@@ -382,9 +499,13 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     gui.focus_top_window();
                 }
                 gui.remove_owner_events(owner);
+                if owner != 0 && !terminal {
+                    gui.push_event(owner, GuiEvent::Closed);
+                }
                 gui.dragging = None;
                 gui.resizing = None;
             } else if let Some(id) = minimize_id {
+                taskbar_changed = true;
                 if let Some(window) = gui.windows.iter().find(|window| window.id == id) {
                     let bounds = (window.x, window.y, window.width, window.height);
                     damage = Some((bounds, bounds));
@@ -438,53 +559,33 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         }
         focus_changed = gui.focused != old_focus;
         geometry_damage = damage;
-        let owner = gui
-            .focused
-            .and_then(|id| gui.windows.iter().find(|window| window.id == id))
-            .map(|window| window.owner)
-            .unwrap_or(0);
+        let owner = pointer_event_owner(&gui, hit_slot, effective_wheel_delta);
         if !system_layer_pointer {
-            gui.push_event(
+            enqueue_pointer_events(
+                &mut gui,
                 owner,
-                GuiEvent::Mouse {
-                    x,
-                    y,
-                    buttons,
-                    wheel_delta: effective_wheel_delta,
-                },
+                x,
+                y,
+                buttons,
+                old_buttons,
+                effective_wheel_delta,
             );
         }
-    }
-    if launcher_changed {
-        let _canvas = CANVAS_LOCK.lock();
-        render_desktop_locked();
-    } else if focus_changed {
-        let _canvas = CANVAS_LOCK.lock();
-        render_desktop_locked();
-    } else if geometry_damage.is_some() {
-        let _canvas = CANVAS_LOCK.lock();
-        render_mouse_update_locked(old_cursor, (x, y));
-    } else if drag_ended {
-        let _canvas = CANVAS_LOCK.lock();
-        render_mouse_update_locked(old_cursor, (x, y));
-    } else if let Some(owner) = scroll_owner {
-        let _canvas = CANVAS_LOCK.lock();
-        render_terminal_rows_locked(owner, None);
-        render_mouse_update_locked(old_cursor, (x, y));
-    } else {
-        let _canvas = CANVAS_LOCK.lock();
-        render_mouse_update_locked(old_cursor, (x, y));
-    }
-    if dock_command_missing_terminal {
-        crate::serial_println!("[WARN] Dock shortcut requires an open terminal");
-    }
-    if let Some((owner, queued)) = dock_command_result
-        && !queued
-    {
-        crate::serial_println!(
-            "[WARN] Could not queue dock shortcut in terminal task {}: input buffer is full",
-            owner
-        );
+        let needs_render = gui.cursor != old_cursor
+            || focus_changed
+            || geometry_damage.is_some()
+            || drag_ended
+            || scroll_owner.is_some()
+            || launcher_changed
+            || taskbar_changed
+            || launch_action.is_some();
+        if needs_render {
+            queue_pending_gui_frame(
+                &mut gui,
+                old_cursor,
+                focus_changed || launcher_changed || taskbar_changed,
+            );
+        }
     }
     if let Some(owner) = close_terminal_owner
         && let Err(error) = crate::scheduler::request_terminate_task(
@@ -498,22 +599,45 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             error
         );
     }
-    if launch_terminal {
-        match crate::scheduler::spawn_detached(crate::shell::run_service_task) {
+    if let Some(action) = launch_action {
+        let path = match action {
+            DockAction::Terminal => "/apps/shell.app",
+            DockAction::Edit => "/apps/textedit.app",
+            DockAction::Info => "/apps/info.app",
+            DockAction::Calculator => "/apps/calculator.app",
+        };
+        match crate::user_program::launch_detached_from_ext2(path) {
             Ok(task) => {
                 crate::serial_println!(
-                    "[INFO] Started terminal shell task {} from the dock",
+                    "[INFO] Launched {} (task {}) from the desktop",
+                    path,
                     task.get()
                 );
             }
             Err(error) => {
                 crate::serial_println!(
-                    "[WARN] Could not start a terminal shell from the dock: {:?}",
+                    "[WARN] Could not launch {} from the desktop: {:?}",
+                    path,
                     error
                 );
+                if matches!(action, DockAction::Terminal) {
+                    match crate::scheduler::spawn_detached(crate::shell::run_primary_shell_task) {
+                        Ok(task) => {
+                            crate::serial_println!(
+                                "[INFO] Started terminal shell task {} from the desktop",
+                                task.get()
+                            );
+                        }
+                        Err(fallback_error) => {
+                            crate::serial_println!(
+                                "[WARN] Could not start a terminal shell from the desktop: {:?}",
+                                fallback_error
+                            );
+                        }
+                    }
+                }
             }
         }
-        super::render_desktop();
     }
 }
 
@@ -524,4 +648,248 @@ pub(super) fn toggle_mouse_inverse() -> bool {
 
 pub(super) fn poll_event(owner: u64) -> Option<GuiEvent> {
     state().lock().pop_event(owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::window_manager::{Window, state};
+    use super::*;
+
+    #[test_case]
+    fn app_mouse_coordinates_follow_the_window_when_it_moves() {
+        let mut gui = GuiState::new();
+        let mut window = Window::empty();
+        window.id = 7;
+        window.owner = 3;
+        window.visible = true;
+        window.x = 100;
+        window.y = 50;
+        gui.windows[0] = window;
+        gui.focused = Some(window.id);
+
+        assert_eq!(local_mouse_coordinates(&gui, 3, 110, 65), (10, 15));
+        gui.windows[0].x = 160;
+        gui.windows[0].y = 90;
+        assert_eq!(local_mouse_coordinates(&gui, 3, 170, 105), (10, 15));
+        assert_eq!(local_mouse_coordinates(&gui, 4, 170, 105), (170, 105));
+    }
+
+    #[test_case]
+    fn mouse_press_generates_local_click_event_and_release_does_not_repeat_it() {
+        let mut gui = GuiState::new();
+        let mut window = Window::empty();
+        window.id = 7;
+        window.owner = 3;
+        window.visible = true;
+        window.x = 100;
+        window.y = 50;
+        gui.windows[0] = window;
+        gui.focused = Some(window.id);
+
+        enqueue_pointer_events(&mut gui, 3, 123, 166, 1, 0, 0);
+        assert_eq!(
+            gui.pop_event(3),
+            Some(GuiEvent::Mouse {
+                x: 23,
+                y: 116,
+                buttons: 1,
+                wheel_delta: 0,
+            })
+        );
+        assert_eq!(
+            gui.pop_event(3),
+            Some(GuiEvent::Click {
+                x: 23,
+                y: 116,
+                button: 1,
+            })
+        );
+
+        enqueue_pointer_events(&mut gui, 3, 123, 166, 0, 1, 0);
+        assert!(matches!(
+            gui.pop_event(3),
+            Some(GuiEvent::Mouse { buttons: 0, .. })
+        ));
+        assert_eq!(gui.pop_event(3), None);
+    }
+
+    #[test_case]
+    fn wheel_events_are_delivered_to_the_window_under_the_pointer() {
+        let mut gui = GuiState::new();
+        let mut focused = Window::empty();
+        focused.id = 7;
+        focused.owner = 3;
+        focused.visible = true;
+        gui.windows[0] = focused;
+        let mut hovered = Window::empty();
+        hovered.id = 8;
+        hovered.owner = 4;
+        hovered.visible = true;
+        gui.windows[1] = hovered;
+        gui.focused = Some(focused.id);
+
+        assert_eq!(pointer_event_owner(&gui, Some(1), 1), hovered.owner);
+        assert_eq!(pointer_event_owner(&gui, Some(1), 0), focused.owner);
+    }
+
+    #[test_case]
+    fn push_mouse_coalesces_motion_until_the_frame_tick() {
+        let saved = {
+            let mut gui = state().lock();
+            let saved = (
+                gui.active,
+                gui.cursor,
+                gui.mouse_buttons,
+                gui.dragging,
+                gui.resizing,
+                gui.pending_cursor_old,
+                gui.pending_full_redraw,
+                gui.event_queue,
+                gui.needs_frame
+                    .swap(false, core::sync::atomic::Ordering::AcqRel),
+            );
+            gui.active = true;
+            gui.cursor = (10, 20);
+            gui.mouse_buttons = 0;
+            gui.dragging = None;
+            gui.resizing = None;
+            gui.pending_cursor_old = None;
+            gui.pending_full_redraw = false;
+            saved
+        };
+
+        push_mouse(-50, -60, 0, 0);
+        push_mouse(-40, -30, 0, 0);
+
+        {
+            let mut gui = state().lock();
+            assert_eq!(gui.cursor, (-40, -30));
+            assert_eq!(gui.pending_cursor_old, Some((10, 20)));
+            assert!(
+                gui.needs_frame
+                    .swap(false, core::sync::atomic::Ordering::AcqRel)
+            );
+
+            gui.active = saved.0;
+            gui.cursor = saved.1;
+            gui.mouse_buttons = saved.2;
+            gui.dragging = saved.3;
+            gui.resizing = saved.4;
+            gui.pending_cursor_old = saved.5;
+            gui.pending_full_redraw = saved.6;
+            gui.event_queue = saved.7;
+            gui.needs_frame
+                .store(saved.8, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[test_case]
+    fn clicking_a_window_closes_the_launcher_and_queues_full_redraw() {
+        let saved = {
+            let mut gui = state().lock();
+            let saved = (
+                gui.active,
+                gui.windows,
+                gui.z_order,
+                gui.focused,
+                gui.cursor,
+                gui.mouse_buttons,
+                gui.launcher_open,
+                gui.dragging,
+                gui.resizing,
+                gui.pending_cursor_old,
+                gui.pending_full_redraw,
+                gui.event_queue,
+                gui.needs_frame
+                    .swap(false, core::sync::atomic::Ordering::AcqRel),
+            );
+            gui.active = true;
+            gui.windows = [Window::empty(); super::super::MAX_WINDOWS];
+            let mut window = Window::empty();
+            window.id = 42;
+            window.owner = 7;
+            window.x = 100;
+            window.y = 100;
+            window.width = 240;
+            window.height = 180;
+            window.visible = true;
+            gui.windows[0] = window;
+            gui.z_order = [1, 2, 3, 4, 5, 6, 7, 0];
+            gui.focused = Some(window.id);
+            gui.cursor = (90, 90);
+            gui.mouse_buttons = 0;
+            gui.launcher_open = true;
+            gui.dragging = None;
+            gui.resizing = None;
+            gui.pending_cursor_old = None;
+            gui.pending_full_redraw = false;
+            gui.event_queue = EventQueue::new();
+            saved
+        };
+
+        push_mouse(120, 130, 1, 0);
+
+        {
+            let mut gui = state().lock();
+            assert!(!gui.launcher_open);
+            assert!(gui.pending_full_redraw);
+            assert!(gui.needs_frame.load(core::sync::atomic::Ordering::Acquire));
+
+            gui.active = saved.0;
+            gui.windows = saved.1;
+            gui.z_order = saved.2;
+            gui.focused = saved.3;
+            gui.cursor = saved.4;
+            gui.mouse_buttons = saved.5;
+            gui.launcher_open = saved.6;
+            gui.dragging = saved.7;
+            gui.resizing = saved.8;
+            gui.pending_cursor_old = saved.9;
+            gui.pending_full_redraw = saved.10;
+            gui.event_queue = saved.11;
+            gui.needs_frame
+                .store(saved.12, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[test_case]
+    fn click_events_displace_queued_mouse_motion_when_the_queue_is_full() {
+        let mut events = EventQueue::new();
+        for key in 0..30 {
+            events.push(3, GuiEvent::Key(key));
+        }
+        events.push(
+            3,
+            GuiEvent::Mouse {
+                x: 10,
+                y: 20,
+                buttons: 0,
+                wheel_delta: 0,
+            },
+        );
+        for key in 30..EVENT_CAPACITY as u8 - 1 {
+            events.push(3, GuiEvent::Key(key));
+        }
+        events.push_click(
+            3,
+            GuiEvent::Click {
+                x: 15,
+                y: 25,
+                button: 1,
+            },
+        );
+
+        for key in 0..EVENT_CAPACITY as u8 - 1 {
+            assert_eq!(events.pop(3), Some(GuiEvent::Key(key)));
+        }
+        assert_eq!(
+            events.pop(3),
+            Some(GuiEvent::Click {
+                x: 15,
+                y: 25,
+                button: 1,
+            })
+        );
+        assert_eq!(events.pop(3), None);
+    }
 }

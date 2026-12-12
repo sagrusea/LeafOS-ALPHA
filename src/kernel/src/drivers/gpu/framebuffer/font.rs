@@ -106,7 +106,45 @@ pub fn get_glyph(c: u8) -> [u8; 8] {
     }
 }
 
+pub fn get_glyph_coverage(c: u8) -> [u8; 64] {
+    let glyph = get_glyph(c);
+    let mut coverage = [0; 64];
+    for row in 0usize..8 {
+        for column in 0usize..8 {
+            let center = glyph[row] & (1 << (7 - column)) != 0;
+            let mut weight = if center { 4 } else { 0 };
+            for (neighbor_row, neighbor_column) in [
+                (row.wrapping_sub(1), column),
+                (row + 1, column),
+                (row, column.wrapping_sub(1)),
+                (row, column + 1),
+            ] {
+                if neighbor_row < 8
+                    && neighbor_column < 8
+                    && glyph[neighbor_row] & (1 << (7 - neighbor_column)) != 0
+                {
+                    weight += 1;
+                }
+            }
+            coverage[row * 8 + column] = (weight * 255 / 8) as u8;
+        }
+    }
+    coverage
+}
+
 #[inline]
 pub const fn is_printable_ascii(c: u8) -> bool {
     c >= b' ' && c <= b'~'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn antialias_coverage_softens_bitmap_glyph_edges() {
+        let coverage = get_glyph_coverage(b'A');
+        assert_eq!(coverage[3 * 8 + 3], 191);
+        assert!(coverage.iter().any(|pixel| *pixel > 0 && *pixel < 255));
+    }
 }

@@ -60,6 +60,8 @@ The repository contains the core operating system components and supporting test
 - [wiki/Home.md](./wiki/Home.md)
 - [wiki/Getting-Started.md](./wiki/Getting-Started.md)
 - [wiki/Kernel-Architecture.md](./wiki/Kernel-Architecture.md)
+- [wiki/Creating-Apps.md](./wiki/Creating-Apps.md)
+- [wiki/App-Format.md](./wiki/App-Format.md)
 
 ## Notes
 

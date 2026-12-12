@@ -91,6 +91,19 @@ impl TerminalBuffer {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        self.lines.fill(TerminalLine::EMPTY);
+        self.first_line = 0;
+        self.line_count = 1;
+        self.cursor_column = 0;
+        self.scrollback_offset = 0;
+        self.input_anchor = None;
+        self.input_cursor = None;
+        self.pending_rows = None;
+        self.pending_full_redraw = false;
+        self.foreground = DEFAULT_TERMINAL_TEXT;
+    }
+
     pub(super) fn set_foreground(&mut self, color: (u8, u8, u8)) {
         self.foreground = color;
     }

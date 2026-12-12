@@ -83,20 +83,20 @@ from `tests/fixtures/smoke_app.S` during normal and test image builds.
 See [App-Format.md](./App-Format.md) for the v1 header and packaging tool.
 Apps are not started automatically at boot. The initrd remains available for
 recovery and bootstrap apps.
-`ps` (or `processes`) lists scheduled tasks, including user apps, with their IDs
-and states. Bare `info` shows a summary
+`ps` (or `processes`) lists scheduled tasks, including user apps, with PID,
+parent PID, state, exit status, task type, and program name. Bare `info` shows a summary
 including the kernel version, CPU, uptime, mapped heap, scheduler capacity,
 timer rate, and available filesystems. `info -os`, `info -hw`, and `info -sw`
 show expanded operating-system, hardware, and software details.
 
-The shell keeps the latest eight commands, skipping consecutive duplicates:
+The Ring 3 shell keeps the latest eight commands, skipping consecutive duplicates:
 use Up/Down to browse,
 Left/Right to move within the current command, Home/End to jump to its
 boundaries, and Delete/Backspace to edit it. PageUp/PageDown scroll the
-terminal's bounded 256-line output history by half a screen at a time; press
-Esc or any other key to return to the live prompt. `clear` also clears
-scrollback. Mouse wheel scrolling is not available because the kernel does not
-yet have a mouse driver. `edit <path>` opens or creates a UTF-8 file on the
+bounded 224-line output history by one visible page; Esc or any other key
+returns to the live prompt. The mouse wheel scrolls output while the pointer is
+over the shell; `set mouse inverse` reverses its direction. `clear` also clears
+scrollback. `edit <path>` opens or creates a UTF-8 file on the
 ext2 disk, including paths such as `edit test/test.txt`.
 The parent directory must already exist; if it does not, the shell reports the
 missing path and suggests the corresponding `mkdir` command. Use the arrow keys to move, Enter to

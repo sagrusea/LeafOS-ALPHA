@@ -27,23 +27,65 @@ typedef long long leafos_result_t;
 #define LEAFOS_SYS_GUI_CLOSE_WINDOW 19
 #define LEAFOS_SYS_GUI_DRAW_RECT 20
 #define LEAFOS_SYS_GUI_DRAW_TEXT 21
+#define LEAFOS_SYS_MKDIR 22
+#define LEAFOS_SYS_REMOVE 23
+#define LEAFOS_SYS_KILL 24
+#define LEAFOS_SYS_SYSINFO 25
+#define LEAFOS_SYS_SHUTDOWN 26
+#define LEAFOS_SYS_GUI_DRAW_TEXT_ROWS 27
+#define LEAFOS_SYS_TASK_LIST 28
 
 #define LEAFOS_MAX_SYSCALL_BUFFER 4096
 #define LEAFOS_MAX_SYSCALL_PATH 255
 #define LEAFOS_TICKS_PER_SECOND 100
 #define LEAFOS_MAX_SYSCALL_SLEEP_TICKS 360000
+#define LEAFOS_MAX_TASKS 64
+#define LEAFOS_GUI_TEXT_ROW_CAPACITY 32
+#define LEAFOS_GUI_CENTER ((leafos_size_t)-1)
 #define LEAFOS_MAX_SLEEP_SECONDS \
     (LEAFOS_MAX_SYSCALL_SLEEP_TICKS / LEAFOS_TICKS_PER_SECOND)
+#define LEAFOS_GUI_EVENT_KEY 1
+#define LEAFOS_GUI_EVENT_MOUSE 2
+#define LEAFOS_GUI_EVENT_CLOSED 3
+#define LEAFOS_GUI_EVENT_CLICK 4
+#define LEAFOS_MOUSE_BUTTON_LEFT 1
+#define LEAFOS_MOUSE_BUTTON_RIGHT 2
+#define LEAFOS_MOUSE_BUTTON_MIDDLE 4
 #define LEAFOS_STDIN 0
 #define LEAFOS_STDOUT 1
 #define LEAFOS_STDERR 2
+#define LEAFOS_MAX_FDS 16
+#define LEAFOS_CLOEXEC_ALL_NONSTANDARD_FDS 0x000000000000fff8ULL
 
+/*
+ * GUI events: 1=key, 2=window-local mouse state, 3=window closed,
+ * 4=window-local button press. Mouse wheel_delta is a signed little-endian i32.
+ */
 typedef struct {
     leafos_u64 kind;
     leafos_u64 x_or_key;
     leafos_u64 y;
-    leafos_u64 buttons;
+    unsigned char buttons;
+    unsigned char wheel_delta[4];
+    unsigned char reserved[3];
 } leafos_gui_event_t;
+
+typedef struct {
+    leafos_u64 x;
+    leafos_u64 y;
+    leafos_u64 color;
+    leafos_u64 length;
+    unsigned char text[64];
+} leafos_gui_text_row_t;
+
+typedef struct {
+    leafos_u64 id;
+    leafos_u64 parent_id;
+    leafos_u64 exit_code;
+    leafos_u64 state;
+    leafos_u64 flags;
+    unsigned char name[32];
+} leafos_task_info_t;
 
 #define LEAFOS_E2BIG (-7LL)
 #define LEAFOS_EIO (-5LL)
@@ -52,7 +94,17 @@ typedef struct {
 #define LEAFOS_EFAULT (-14LL)
 #define LEAFOS_EINVAL (-22LL)
 #define LEAFOS_ENOENT (-2LL)
+#define LEAFOS_EEXIST (-17LL)
+#define LEAFOS_ENOTEMPTY (-39LL)
 #define LEAFOS_ENOSYS (-38LL)
+
+typedef struct {
+    leafos_u64 uptime_ticks;
+    leafos_u64 heap_mapped_bytes;
+    leafos_u64 active_task_count;
+    leafos_u64 max_task_count;
+    leafos_u64 cpu_count;
+} leafos_sysinfo_t;
 
 leafos_u64 leafos_get_ticks(void);
 void leafos_exit(leafos_u64 status) __attribute__((noreturn));
@@ -64,6 +116,13 @@ leafos_result_t leafos_spawn_with_arguments(
     leafos_size_t path_length,
     const char *const *arguments,
     leafos_size_t argument_count
+);
+leafos_result_t leafos_spawn_with_arguments_and_fd_closes(
+    const void *path,
+    leafos_size_t path_length,
+    const char *const *arguments,
+    leafos_size_t argument_count,
+    leafos_u64 close_mask
 );
 leafos_result_t leafos_wait(leafos_u64 child_task, leafos_u64 *exit_status);
 leafos_result_t leafos_fd_read(
@@ -107,6 +166,7 @@ leafos_result_t leafos_list_dir(
     void *buffer,
     leafos_size_t capacity
 );
+/* Pass LEAFOS_GUI_CENTER for x or y to center the window in that axis. */
 leafos_result_t leafos_gui_create_window(
     leafos_size_t x,
     leafos_size_t y,
@@ -133,5 +193,20 @@ leafos_result_t leafos_gui_draw_text(
     leafos_size_t length,
     leafos_u64 rgb
 );
+leafos_result_t leafos_gui_draw_text_rows(
+    leafos_u64 window_id,
+    const leafos_gui_text_row_t *rows,
+    leafos_size_t count
+);
+leafos_result_t leafos_task_list(leafos_task_info_t *tasks, leafos_size_t buffer_length);
+leafos_result_t leafos_mkdir(const void *path, leafos_size_t path_length);
+leafos_result_t leafos_remove(
+    const void *path,
+    leafos_size_t path_length,
+    leafos_u64 kind
+);
+leafos_result_t leafos_kill(leafos_u64 task_id);
+leafos_result_t leafos_sysinfo(leafos_sysinfo_t *info, leafos_size_t buffer_length);
+void leafos_shutdown(void) __attribute__((noreturn));
 
 #endif

@@ -100,9 +100,9 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
 
     kernel::init();
     serial_println!("[OK] Essential kernel startup complete");
-    serial_println!("[INFO] Starting shell as a scheduled kernel task");
+    serial_println!("[INFO] Starting Ring 3 shell supervisor with rescue fallback");
 
-    let shell_task = match kernel::scheduler::spawn(kernel::shell::run_service_task) {
+    let shell_task = match kernel::scheduler::spawn(kernel::shell::run_primary_shell_task) {
         Ok(task) => task,
         Err(error) => {
             serial_println!("[FATAL] Failed to schedule shell task: {:?}", error);

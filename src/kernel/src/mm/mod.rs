@@ -9,6 +9,7 @@ use x86_64::{
         mapper::CleanUp,
         mapper::{MapToError, UnmapError},
         page::PageRangeInclusive,
+        page_table::PageTableEntry,
     },
 };
 
@@ -20,6 +21,11 @@ pub mod heap;
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
 const PAGE_SIZE: u64 = 4096;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
+const IA32_PAT: u32 = 0x277;
+const WC_PAT_INDEX: u32 = 7;
+const WC_MEMORY_TYPE: u64 = 1;
+static FRAMEBUFFER_WC_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 const EFI_DESCRIPTOR_MIN_SIZE: usize = 40;
 const RECLAIMED_FRAME_CAPACITY: usize = 260;
 // One unmapped leaf frame plus up to three now-empty lower-level page tables.
@@ -675,6 +681,128 @@ impl MemoryManager<'_> {
         self.mapper.phys_offset()
     }
 
+    fn framebuffer_page_entry(
+        &mut self,
+        virtual_address: u64,
+        physical_address: u64,
+    ) -> Option<*mut PageTableEntry> {
+        let address = VirtAddr::try_new(virtual_address).ok()?;
+        let page = Page::<Size4KiB>::containing_address(address);
+        let physical_offset = self.mapper.phys_offset().as_u64();
+        let level_4 = self.mapper.level_4_table_mut() as *mut PageTable;
+        unsafe {
+            let level_4 = &mut *level_4;
+            let level_4_entry = &mut level_4[page.p4_index()];
+            if !level_4_entry.flags().contains(PageTableFlags::PRESENT) {
+                return None;
+            }
+            let level_3_address = physical_offset.checked_add(level_4_entry.addr().as_u64())?;
+            let level_3 = VirtAddr::try_new(level_3_address)
+                .ok()?
+                .as_mut_ptr::<PageTable>();
+            let level_3 = &mut *level_3;
+            let level_3_entry = &mut level_3[page.p3_index()];
+            if !level_3_entry.flags().contains(PageTableFlags::PRESENT)
+                || level_3_entry.flags().contains(PageTableFlags::HUGE_PAGE)
+            {
+                return None;
+            }
+            let level_2_address = physical_offset.checked_add(level_3_entry.addr().as_u64())?;
+            let level_2 = VirtAddr::try_new(level_2_address)
+                .ok()?
+                .as_mut_ptr::<PageTable>();
+            let level_2 = &mut *level_2;
+            let level_2_entry = &mut level_2[page.p2_index()];
+            if !level_2_entry.flags().contains(PageTableFlags::PRESENT)
+                || level_2_entry.flags().contains(PageTableFlags::HUGE_PAGE)
+            {
+                return None;
+            }
+            let level_1_address = physical_offset.checked_add(level_2_entry.addr().as_u64())?;
+            let level_1 = VirtAddr::try_new(level_1_address)
+                .ok()?
+                .as_mut_ptr::<PageTable>();
+            let level_1 = &mut *level_1;
+            let page_entry = &mut level_1[page.p1_index()];
+            (page_entry.flags().contains(PageTableFlags::PRESENT)
+                && page_entry.addr().as_u64() == physical_address)
+                .then_some(page_entry as *mut PageTableEntry)
+        }
+    }
+
+    fn map_framebuffer_write_combining(
+        &mut self,
+        physical_address: u64,
+        size: usize,
+    ) -> Result<bool, MemoryError> {
+        if size == 0 {
+            return Ok(false);
+        }
+        let end = physical_address
+            .checked_add(u64::try_from(size).map_err(|_| MemoryError::InvalidBootInfo)?)
+            .ok_or(MemoryError::InvalidBootInfo)?;
+        let start_page = physical_address & !PAGE_MASK;
+        let end_page = end
+            .checked_add(PAGE_MASK)
+            .ok_or(MemoryError::InvalidBootInfo)?
+            & !PAGE_MASK;
+        if end_page > self.physical_limit {
+            return Ok(false);
+        }
+
+        let mut page_address = start_page;
+        while page_address < end_page {
+            if self
+                .framebuffer_page_entry(page_address, page_address)
+                .is_none()
+            {
+                return Ok(false);
+            }
+            if let Some(alias_address) = self
+                .mapper
+                .phys_offset()
+                .as_u64()
+                .checked_add(page_address)
+                .and_then(|address| VirtAddr::try_new(address).ok())
+                && alias_address.as_u64() != page_address
+                && self
+                    .mapper
+                    .translate_addr(alias_address)
+                    .is_some_and(|mapped| mapped.as_u64() == page_address)
+            {
+                return Ok(false);
+            }
+            page_address += PAGE_SIZE;
+        }
+
+        if !configure_framebuffer_pat() {
+            return Ok(false);
+        }
+
+        // Bit 7 is the PAT selector on a 4 KiB leaf (the crate names it HUGE_PAGE).
+        let pat_mask = PageTableFlags::from_bits_retain(1 << 7);
+        let wc_flags = PageTableFlags::WRITE_THROUGH | PageTableFlags::NO_CACHE | pat_mask;
+        let cache_mask = wc_flags;
+        page_address = start_page;
+        while page_address < end_page {
+            let entry = self
+                .framebuffer_page_entry(page_address, page_address)
+                .ok_or(MemoryError::MmioMappingFailed)?;
+            unsafe {
+                let flags = (*entry).flags();
+                (*entry).set_flags((flags & !cache_mask) | wc_flags);
+            }
+            page_address += PAGE_SIZE;
+        }
+
+        unsafe {
+            core::arch::asm!("wbinvd", options(nostack, preserves_flags));
+        }
+        x86_64::instructions::tlb::flush_all();
+        FRAMEBUFFER_WC_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+        Ok(true)
+    }
+
     fn map_mmio_page(&mut self, physical: u64) -> Result<VirtAddr, MemoryError> {
         let physical =
             PhysAddr::try_new(physical).map_err(|_| MemoryError::PhysicalAddressOutOfRange)?;
@@ -1058,6 +1186,29 @@ impl MemoryManager<'_> {
     }
 }
 
+/// Configure PAT on the current CPU before it accesses a WC framebuffer mapping.
+pub fn configure_framebuffer_pat() -> bool {
+    if !FRAMEBUFFER_WC_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let features = core::arch::x86_64::__cpuid(1);
+    if features.edx & (1 << 16) == 0 {
+        return false;
+    }
+
+    let shift = WC_PAT_INDEX * 8;
+    let mask = 0xffu64 << shift;
+    let pat = unsafe { x86::msr::rdmsr(IA32_PAT) };
+    if (pat & mask) >> shift != WC_MEMORY_TYPE {
+        let updated = (pat & !mask) | (WC_MEMORY_TYPE << shift);
+        unsafe { x86::msr::wrmsr(IA32_PAT, updated) };
+        unsafe {
+            core::arch::asm!("wbinvd", options(nostack, preserves_flags));
+        }
+    }
+    true
+}
+
 /// Returns exclusive access to the active level-4 page table.
 ///
 /// # Safety
@@ -1181,6 +1332,13 @@ pub fn with_manager<R>(
 
 pub fn map_mmio_page(physical: u64) -> Result<VirtAddr, MemoryError> {
     with_manager(|manager| manager.map_mmio_page(physical))?
+}
+
+pub fn map_framebuffer_write_combining(
+    physical_address: u64,
+    size: usize,
+) -> Result<bool, MemoryError> {
+    with_manager(|manager| manager.map_framebuffer_write_combining(physical_address, size))?
 }
 
 pub fn map_physical_page_at(virtual_address: u64, physical: u64) -> Result<(), MemoryError> {

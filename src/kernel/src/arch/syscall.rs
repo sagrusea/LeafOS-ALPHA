@@ -57,6 +57,22 @@ pub const SYS_GUI_CLOSE_WINDOW: u64 = 19;
 pub const SYS_GUI_DRAW_RECT: u64 = 20;
 /// Draw retained text in an owned window.
 pub const SYS_GUI_DRAW_TEXT: u64 = 21;
+/// Create an ext2 directory: `rdi=path`, `rsi=path length`.
+pub const SYS_MKDIR: u64 = 22;
+/// Remove an ext2 file or empty directory: `rdi=path`, `rsi=length`, `rdx=kind`.
+pub const SYS_REMOVE: u64 = 23;
+/// Terminate a non-running task: `rdi=task ID`.
+pub const SYS_KILL: u64 = 24;
+/// Copy a `SysInfo` record to a writable user buffer: `rdi=buffer`, `rsi=length`.
+pub const SYS_SYSINFO: u64 = 25;
+/// Request ACPI S5 shutdown.
+pub const SYS_SHUTDOWN: u64 = 26;
+/// Draw multiple retained text rows with one composition and presentation.
+pub const SYS_GUI_DRAW_TEXT_ROWS: u64 = 27;
+/// Copy as many scheduler task records as fit in a writable user buffer:
+/// `rdi=records`, `rsi=buffer bytes`; returns the number of records copied.
+pub const SYS_TASK_LIST: u64 = 28;
+pub const MAX_USER_TASK_RECORDS: usize = 8 * MAX_CPUS;
 
 pub const MAX_SYSCALL_BUFFER: usize = 4096;
 pub const MAX_SYSCALL_PATH: usize = 255;
@@ -71,7 +87,19 @@ pub const SYS_ERR_EAGAIN: u64 = (-11i64) as u64;
 pub const SYS_ERR_EFAULT: u64 = (-14i64) as u64;
 pub const SYS_ERR_EINVAL: u64 = (-22i64) as u64;
 pub const SYS_ERR_ENOENT: u64 = (-2i64) as u64;
+pub const SYS_ERR_EEXIST: u64 = (-17i64) as u64;
+pub const SYS_ERR_ENOTEMPTY: u64 = (-39i64) as u64;
 pub const SYSCALL_NOT_IMPLEMENTED: u64 = (-38i64) as u64;
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SysInfo {
+    pub uptime_ticks: u64,
+    pub heap_mapped_bytes: u64,
+    pub active_task_count: u64,
+    pub max_task_count: u64,
+    pub cpu_count: u64,
+}
 
 fn append_decimal(output: &mut [u8], position: &mut usize, value: u64) -> bool {
     let mut digits = [0; 20];
@@ -269,10 +297,136 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_GUI_CLOSE_WINDOW => sys_gui_close_window(frame),
         SYS_GUI_DRAW_RECT => sys_gui_draw_rect(frame),
         SYS_GUI_DRAW_TEXT => sys_gui_draw_text(frame),
+        SYS_GUI_DRAW_TEXT_ROWS => sys_gui_draw_text_rows(frame),
+        SYS_MKDIR => sys_mkdir(frame),
+        SYS_REMOVE => sys_remove(frame),
+        SYS_KILL => sys_kill(frame),
+        SYS_SYSINFO => sys_sysinfo(frame),
+        SYS_TASK_LIST => sys_task_list(frame),
+        SYS_SHUTDOWN => crate::shutdown(),
         _ => SYSCALL_NOT_IMPLEMENTED,
     }
 }
 
+fn copy_user_path<'a>(
+    address: u64,
+    length: u64,
+    buffer: &'a mut [u8; MAX_SYSCALL_PATH],
+) -> Result<&'a str, u64> {
+    if length == 0 {
+        return Err(SYS_ERR_EINVAL);
+    }
+    if length > MAX_SYSCALL_PATH as u64 {
+        return Err(SYS_ERR_E2BIG);
+    }
+    let length = length as usize;
+    if crate::tasking::scheduler::copy_from_current_user(address, &mut buffer[..length]).is_err() {
+        return Err(SYS_ERR_EFAULT);
+    }
+    let path_bytes = &buffer[..length];
+    if path_bytes.contains(&0) {
+        return Err(SYS_ERR_EINVAL);
+    }
+    core::str::from_utf8(path_bytes)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .ok_or(SYS_ERR_EINVAL)
+}
+
+#[inline(never)]
+fn sys_mkdir(frame: &SyscallFrame) -> u64 {
+    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match crate::fs::ext2::create_directory(path) {
+        Ok(()) => 0,
+        Err(crate::fs::ext2::Ext2Error::AlreadyExists) => SYS_ERR_EEXIST,
+        Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
+        Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_remove(frame: &SyscallFrame) -> u64 {
+    if frame.rdx > 1 {
+        return SYS_ERR_EINVAL;
+    }
+    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let result = if frame.rdx == 0 {
+        crate::fs::ext2::remove_file(path)
+    } else {
+        crate::fs::ext2::remove_empty_directory(path)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
+        Err(crate::fs::ext2::Ext2Error::NotEmpty) => SYS_ERR_ENOTEMPTY,
+        Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_kill(frame: &SyscallFrame) -> u64 {
+    if frame.rdi == 0 {
+        return SYS_ERR_EINVAL;
+    }
+    match crate::tasking::scheduler::terminate_task(
+        crate::tasking::scheduler::TaskId::from_raw(frame.rdi),
+        137,
+    ) {
+        Ok(()) => 0,
+        Err(crate::tasking::scheduler::SchedulerError::UnknownTask) => SYS_ERR_ENOENT,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
+    let required = core::mem::size_of::<SysInfo>();
+    if frame.rsi < required as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    if crate::tasking::scheduler::validate_current_user_range(frame.rdi, required, true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    let active_task_count = crate::tasking::scheduler::active_task_count();
+    let cpu_count = (0..crate::arch::syscall::MAX_CPUS)
+        .filter(|&cpu| crate::smp::cpu_is_online(cpu))
+        .count();
+    let info = SysInfo {
+        uptime_ticks: crate::timer::ticks(),
+        heap_mapped_bytes: crate::mm::heap::mapped_bytes() as u64,
+        active_task_count: active_task_count as u64,
+        max_task_count: crate::tasking::scheduler::MAX_TASKS as u64,
+        cpu_count: cpu_count as u64,
+    };
+    let fields = [
+        info.uptime_ticks,
+        info.heap_mapped_bytes,
+        info.active_task_count,
+        info.max_task_count,
+        info.cpu_count,
+    ];
+    let mut output = [0u8; core::mem::size_of::<SysInfo>()];
+    for (index, field) in fields.into_iter().enumerate() {
+        output[index * 8..index * 8 + 8].copy_from_slice(&field.to_le_bytes());
+    }
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, &output).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    0
+}
+
+#[inline(never)]
 fn sys_gui_create_window(frame: &SyscallFrame) -> u64 {
         const MAX_TITLE: usize = 32;
         if frame.rdi > usize::MAX as u64
@@ -297,18 +451,32 @@ fn sys_gui_create_window(frame: &SyscallFrame) -> u64 {
         let owner = crate::tasking::scheduler::current_task_id()
             .map(|task| task.get())
             .unwrap_or(0);
+        let width = frame.rdx as usize;
+        let height = frame.r10 as usize;
+        let centered = crate::gui::centered_window_origin(width, height);
+        let x = if frame.rdi == u64::MAX {
+            centered.0
+        } else {
+            frame.rdi as usize
+        };
+        let y = if frame.rsi == u64::MAX {
+            centered.1
+        } else {
+            frame.rsi as usize
+        };
         crate::gui::open_window(
             owner,
-            frame.rdi as usize,
-            frame.rsi as usize,
-            frame.rdx as usize,
-            frame.r10 as usize,
+            x,
+            y,
+            width,
+            height,
             &title[..title_length],
         )
         .map(u64::from)
         .unwrap_or(SYS_ERR_EAGAIN)
 }
 
+#[inline(never)]
 fn sys_gui_poll_event(frame: &SyscallFrame) -> u64 {
         const EVENT_SIZE: usize = 32;
         if frame.rsi < EVENT_SIZE as u64 {
@@ -325,30 +493,45 @@ fn sys_gui_poll_event(frame: &SyscallFrame) -> u64 {
         let Some(event) = crate::gui::poll_event(owner) else {
             return SYS_ERR_EAGAIN;
         };
-        let mut output = [0u8; EVENT_SIZE];
-        match event {
-            crate::gui::GuiEvent::Key(byte) => {
-                output[0] = 1;
-                output[8] = byte;
-            }
-            crate::gui::GuiEvent::Mouse {
-                x,
-                y,
-                buttons,
-                wheel_delta,
-            } => {
-                output[0] = 2;
-                output[8..16].copy_from_slice(&i64::from(x).to_le_bytes());
-                output[16..24].copy_from_slice(&i64::from(y).to_le_bytes());
-                output[24] = buttons;
-                output[25..29].copy_from_slice(&wheel_delta.to_le_bytes());
-            }
-        }
+        let output = encode_gui_event(event);
         crate::tasking::scheduler::copy_to_current_user(frame.rdi, &output)
             .map(|_| 0)
             .unwrap_or(SYS_ERR_EFAULT)
 }
 
+fn encode_gui_event(event: crate::gui::GuiEvent) -> [u8; 32] {
+    let mut output = [0u8; 32];
+    match event {
+        crate::gui::GuiEvent::Key(byte) => {
+            output[0] = 1;
+            output[8] = byte;
+        }
+        crate::gui::GuiEvent::Mouse {
+            x,
+            y,
+            buttons,
+            wheel_delta,
+        } => {
+            output[0] = 2;
+            output[8..16].copy_from_slice(&i64::from(x).to_le_bytes());
+            output[16..24].copy_from_slice(&i64::from(y).to_le_bytes());
+            output[24] = buttons;
+            output[25..29].copy_from_slice(&wheel_delta.to_le_bytes());
+        }
+        crate::gui::GuiEvent::Click { x, y, button } => {
+            output[0] = 4;
+            output[8..16].copy_from_slice(&i64::from(x).to_le_bytes());
+            output[16..24].copy_from_slice(&i64::from(y).to_le_bytes());
+            output[24] = button;
+        }
+        crate::gui::GuiEvent::Closed => {
+            output[0] = 3;
+        }
+    }
+    output
+}
+
+#[inline(never)]
 fn sys_gui_close_window(frame: &SyscallFrame) -> u64 {
     let owner = crate::tasking::scheduler::current_task_id()
         .map(|task| task.get())
@@ -360,6 +543,7 @@ fn sys_gui_close_window(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_gui_draw_rect(frame: &SyscallFrame) -> u64 {
     if frame.rdi > u32::MAX as u64
         || frame.rsi > usize::MAX as u64
@@ -395,18 +579,21 @@ fn sys_gui_draw_rect(frame: &SyscallFrame) -> u64 {
 
 }
 
+#[inline(never)]
 fn sys_gui_draw_text(frame: &SyscallFrame) -> u64 {
     const MAX_TEXT: usize = 64;
+    const MAX_TEXT_BLOCK: usize = 32 * (MAX_TEXT + 1);
     if frame.rdi > u32::MAX as u64
         || frame.rsi > usize::MAX as u64
         || frame.rdx > usize::MAX as u64
-        || frame.r8 > MAX_TEXT as u64
+        || frame.r8 > MAX_TEXT_BLOCK as u64
         || frame.r9 > 0x00ff_ffff
     {
         return SYS_ERR_EINVAL;
     }
+
     let length = frame.r8 as usize;
-    let mut text = [0u8; MAX_TEXT];
+    let mut text = [0u8; MAX_TEXT_BLOCK];
     if length > 0
         && crate::tasking::scheduler::copy_from_current_user(frame.r10, &mut text[..length])
             .is_err()
@@ -421,20 +608,127 @@ fn sys_gui_draw_text(frame: &SyscallFrame) -> u64 {
         ((frame.r9 >> 8) & 0xff) as u8,
         (frame.r9 & 0xff) as u8,
     );
-    if crate::gui::draw_window_text(
-        owner,
-        frame.rdi as u32,
-        frame.rsi as usize,
-        frame.rdx as usize,
-        &text[..length],
-        color,
-    ) {
+    let text = &text[..length];
+    let drawn = if text.contains(&b'\n') {
+        crate::gui::draw_window_text_block(
+            owner,
+            frame.rdi as u32,
+            frame.rsi as usize,
+            frame.rdx as usize,
+            text,
+            color,
+        )
+    } else if length <= MAX_TEXT {
+        crate::gui::draw_window_text(
+            owner,
+            frame.rdi as u32,
+            frame.rsi as usize,
+            frame.rdx as usize,
+            text,
+            color,
+        )
+    } else {
+        false
+    };
+    if drawn {
         0
     } else {
         SYS_ERR_EINVAL
     }
 }
 
+#[inline(never)]
+fn sys_gui_draw_text_rows(frame: &SyscallFrame) -> u64 {
+    if frame.rdi > u32::MAX as u64
+        || frame.rdx == 0
+        || frame.rdx > crate::gui::MAX_WINDOW_TEXT as u64
+    {
+        return SYS_ERR_EINVAL;
+    }
+    let count = frame.rdx as usize;
+    let byte_length = count * core::mem::size_of::<crate::gui::GuiTextRow>();
+    let mut rows = [crate::gui::GuiTextRow::EMPTY; crate::gui::MAX_WINDOW_TEXT];
+    if crate::tasking::scheduler::copy_from_current_user(frame.rsi, unsafe {
+        core::slice::from_raw_parts_mut(rows.as_mut_ptr().cast::<u8>(), byte_length)
+    })
+    .is_err()
+    {
+        return SYS_ERR_EFAULT;
+    }
+    let owner = crate::tasking::scheduler::current_task_id()
+        .map(|task| task.get())
+        .unwrap_or(0);
+    if crate::gui::draw_window_text_rows(owner, frame.rdi as u32, &rows[..count]) {
+        0
+    } else {
+        SYS_ERR_EINVAL
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UserTaskInfo {
+    id: u64,
+    parent_id: u64,
+    exit_code: u64,
+    state: u64,
+    flags: u64,
+    name: [u8; crate::tasking::scheduler::TASK_NAME_LENGTH],
+}
+
+#[inline(never)]
+fn sys_task_list(frame: &SyscallFrame) -> u64 {
+    let record_size = core::mem::size_of::<UserTaskInfo>();
+    if frame.rsi < record_size as u64 || frame.rsi > usize::MAX as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    let capacity = ((frame.rsi as usize) / record_size).min(MAX_USER_TASK_RECORDS);
+    let writable_length = capacity * record_size;
+    if crate::tasking::scheduler::validate_current_user_range(
+        frame.rdi,
+        writable_length,
+        true,
+    )
+    .is_err()
+    {
+        return SYS_ERR_EFAULT;
+    }
+
+    let mut tasks = alloc::vec::Vec::new();
+    crate::tasking::scheduler::collect_task_snapshot(&mut tasks);
+    let mut records = alloc::vec![UserTaskInfo::default(); capacity.min(tasks.len())];
+    let mut count = 0;
+    for task in tasks.into_iter() {
+        if count == capacity {
+            break;
+        }
+        let state = match task.state {
+            crate::tasking::scheduler::TaskState::Ready => 0,
+            crate::tasking::scheduler::TaskState::Running => 1,
+            crate::tasking::scheduler::TaskState::Blocked => 2,
+            crate::tasking::scheduler::TaskState::Sleeping => 3,
+            crate::tasking::scheduler::TaskState::Terminated => 4,
+        };
+        records[count] = UserTaskInfo {
+            id: task.id.get(),
+            parent_id: task.parent.map_or(0, |parent| parent.get()),
+            exit_code: task.exit_code.unwrap_or(u64::MAX),
+            state,
+            flags: u64::from(task.is_idle) | (u64::from(task.is_user) << 1),
+            name: task.name,
+        };
+        count += 1;
+    }
+    let bytes =
+        unsafe { core::slice::from_raw_parts(records.as_ptr().cast::<u8>(), count * record_size) };
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, bytes).is_err() {
+        SYS_ERR_EFAULT
+    } else {
+        count as u64
+    }
+}
+
+#[inline(never)]
 fn sys_fd_read(frame: &SyscallFrame) -> u64 {
     if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 || frame.rdx > MAX_SYSCALL_BUFFER as u64 {
         return SYS_ERR_EINVAL;
@@ -472,6 +766,7 @@ fn sys_fd_read(frame: &SyscallFrame) -> u64 {
     count as u64
 }
 
+#[inline(never)]
 fn sys_fd_write(frame: &SyscallFrame) -> u64 {
     if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 || frame.rdx > MAX_SYSCALL_BUFFER as u64 {
         return SYS_ERR_EINVAL;
@@ -503,6 +798,7 @@ fn sys_fd_write(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_pipe(frame: &SyscallFrame) -> u64 {
     if crate::tasking::scheduler::validate_current_user_range(frame.rdi, 8, true).is_err()
         || crate::tasking::scheduler::validate_current_user_range(frame.rsi, 8, true).is_err()
@@ -515,6 +811,7 @@ fn sys_pipe(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_close(frame: &SyscallFrame) -> u64 {
     if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 {
         return SYS_ERR_EINVAL;
@@ -529,6 +826,7 @@ fn sys_close(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_dup2(frame: &SyscallFrame) -> u64 {
     if frame.rdi >= crate::tasking::fd::MAX_FDS as u64
         || frame.rsi >= crate::tasking::fd::MAX_FDS as u64
@@ -542,6 +840,7 @@ fn sys_dup2(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_yield() -> u64 {
     match crate::tasking::scheduler::yield_now() {
         Ok(()) => 0,
@@ -550,6 +849,7 @@ fn sys_yield() -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_sleep(ticks: u64) -> u64 {
     if ticks > MAX_SYSCALL_SLEEP_TICKS {
         return SYS_ERR_E2BIG;
@@ -560,6 +860,7 @@ fn sys_sleep(ticks: u64) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_spawn(frame: &SyscallFrame) -> u64 {
     if frame.rsi == 0 {
         return SYS_ERR_EINVAL;
@@ -596,7 +897,16 @@ fn sys_spawn(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
+    let fd_mask = frame.r8;
+    let valid_fd_mask = (1u64 << crate::tasking::fd::MAX_FDS) - 1;
+    let standard_fd_mask = (1u64 << crate::tasking::fd::STDIN)
+        | (1u64 << crate::tasking::fd::STDOUT)
+        | (1u64 << crate::tasking::fd::STDERR);
+    if fd_mask & !valid_fd_mask != 0 || fd_mask & standard_fd_mask != 0 {
+        return SYS_ERR_EINVAL;
+    }
     if frame.r10 > crate::user_program::MAX_PROGRAM_ARGUMENTS as u64 {
         return SYS_ERR_E2BIG;
     }
@@ -690,10 +1000,27 @@ fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
             core::str::from_utf8(&argument_storage[index][..argument_lengths[index]])
                 .expect("validated UTF-8 argument");
     }
-    match crate::user_program::launch_from_ext2_with_arguments(
-        path,
-        &arguments[..frame.r10 as usize],
-    ) {
+    let mut fd_closes = [0usize; crate::tasking::fd::MAX_FDS];
+    let mut fd_close_count = 0;
+    for descriptor in 0..crate::tasking::fd::MAX_FDS {
+        if fd_mask & (1u64 << descriptor) != 0 {
+            fd_closes[fd_close_count] = descriptor;
+            fd_close_count += 1;
+        }
+    }
+    let launch = if fd_close_count == 0 {
+        crate::user_program::launch_from_ext2_with_arguments(
+            path,
+            &arguments[..frame.r10 as usize],
+        )
+    } else {
+        crate::user_program::launch_from_ext2_with_arguments_and_fd_closes(
+            path,
+            &arguments[..frame.r10 as usize],
+            &fd_closes[..fd_close_count],
+        )
+    };
+    match launch {
         Ok(task) => task.get(),
         Err(crate::user_program::ProgramError::FileNotFound) => SYS_ERR_ENOENT,
         Err(crate::user_program::ProgramError::InvalidExtension)
@@ -705,6 +1032,7 @@ fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_wait(frame: &SyscallFrame) -> u64 {
     if crate::tasking::scheduler::validate_current_user_range(frame.rsi, 8, true).is_err() {
         return SYS_ERR_EFAULT;
@@ -732,6 +1060,7 @@ fn sys_wait(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_write(frame: &SyscallFrame) -> u64 {
     if frame.rsi > MAX_SYSCALL_BUFFER as u64 {
         return SYS_ERR_E2BIG;
@@ -752,6 +1081,7 @@ fn sys_write(frame: &SyscallFrame) -> u64 {
     length as u64
 }
 
+#[inline(never)]
 fn sys_read(frame: &SyscallFrame) -> u64 {
     if frame.rsi > MAX_SYSCALL_BUFFER as u64 {
         return SYS_ERR_E2BIG;
@@ -775,6 +1105,7 @@ fn sys_read(frame: &SyscallFrame) -> u64 {
     count as u64
 }
 
+#[inline(never)]
 fn sys_read_file(frame: &SyscallFrame) -> u64 {
     if frame.rsi == 0 {
         return SYS_ERR_EINVAL;
@@ -826,6 +1157,7 @@ fn sys_read_file(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_write_file(frame: &SyscallFrame) -> u64 {
     if frame.rsi == 0 {
         return SYS_ERR_EINVAL;
@@ -872,6 +1204,7 @@ fn sys_write_file(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
 fn sys_list_dir(frame: &SyscallFrame) -> u64 {
     if frame.rsi > MAX_SYSCALL_PATH as u64 || frame.r10 > MAX_SYSCALL_BUFFER as u64 {
         return SYS_ERR_E2BIG;
@@ -1026,6 +1359,25 @@ mod tests {
     use super::*;
 
     #[test_case]
+    fn gui_click_event_encoding_preserves_signed_local_coordinates() {
+        let output = encode_gui_event(crate::gui::GuiEvent::Click {
+            x: -4,
+            y: 19,
+            button: 1,
+        });
+        assert_eq!(output[0], 4);
+        assert_eq!(
+            i64::from_le_bytes(output[8..16].try_into().unwrap()),
+            -4
+        );
+        assert_eq!(
+            i64::from_le_bytes(output[16..24].try_into().unwrap()),
+            19
+        );
+        assert_eq!(output[24], 1);
+    }
+
+    #[test_case]
     fn syscall_dispatch_returns_ticks_and_rejects_unknown_numbers() {
         let get_ticks = SyscallFrame {
             rax: SYS_GET_TICKS,
@@ -1042,6 +1394,88 @@ mod tests {
         assert_eq!(
             syscall_dispatch(&unknown as *const SyscallFrame as *mut SyscallFrame),
             SYSCALL_NOT_IMPLEMENTED
+        );
+    }
+
+    #[test_case]
+    fn shell_syscall_numbers_are_registered_and_reject_invalid_arguments() {
+        assert_eq!(
+            [
+                SYS_MKDIR,
+                SYS_REMOVE,
+                SYS_KILL,
+                SYS_SYSINFO,
+                SYS_SHUTDOWN,
+            ],
+            [22, 23, 24, 25, 26]
+        );
+        let mkdir = SyscallFrame {
+            rax: SYS_MKDIR,
+            rdi: 0,
+            rsi: 0,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&mkdir as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+        let remove = SyscallFrame {
+            rax: SYS_REMOVE,
+            rdx: 2,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&remove as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+        let kill = SyscallFrame {
+            rax: SYS_KILL,
+            rdi: 0,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&kill as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+        let sysinfo = SyscallFrame {
+            rax: SYS_SYSINFO,
+            rsi: (core::mem::size_of::<SysInfo>() - 1) as u64,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&sysinfo as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+    }
+
+    #[test_case]
+    fn batched_gui_and_task_syscalls_have_stable_abi_and_reject_empty_requests() {
+        assert_eq!(
+            [SYS_GUI_DRAW_TEXT_ROWS, SYS_TASK_LIST],
+            [27, 28]
+        );
+        assert_eq!(core::mem::size_of::<crate::gui::GuiTextRow>(), 96);
+        assert_eq!(core::mem::size_of::<UserTaskInfo>(), 72);
+
+        let empty_rows = SyscallFrame {
+            rax: SYS_GUI_DRAW_TEXT_ROWS,
+            rdi: 1,
+            rdx: 0,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&empty_rows as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        let short_task_buffer = SyscallFrame {
+            rax: SYS_TASK_LIST,
+            rsi: 0,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&short_task_buffer as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
         );
     }
 

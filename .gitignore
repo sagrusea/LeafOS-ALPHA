@@ -16,5 +16,12 @@ test
 
 src/kernel/target
 tests/fixtures
+!tests/fixtures/
+tests/fixtures/*
 !tests/fixtures/gui_demo_app.c
+!src/kernel/make.ps1
 !tools/build-gui-demo-app.ps1
+!tools/build-calculator-app.ps1
+!tools/build-interactive-apps.ps1
+!userland/app.ld
+!userland/calculator-app.ld

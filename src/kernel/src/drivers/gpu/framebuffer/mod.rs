@@ -1,6 +1,6 @@
 use crate::boot_info::{self, BootInfo};
 use crate::sync::{Mutex, Once};
-use font::get_glyph;
+use font::{get_glyph, get_glyph_coverage};
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -84,6 +84,23 @@ impl FramebufferInfo {
         let height = boot_info.framebuffer_height as usize;
         let stride = boot_info.framebuffer_pixels_per_scan_line as usize * bytes_per_pixel;
         let size = stride * height;
+
+        match crate::mm::map_framebuffer_write_combining(boot_info.framebuffer_base, size) {
+            Ok(true) => {
+                crate::serial_println!("[OK] GOP framebuffer mapped as write-combining");
+            }
+            Ok(false) => {
+                crate::serial_println!(
+                    "[INFO] GOP framebuffer retains its firmware cache mapping"
+                );
+            }
+            Err(error) => {
+                crate::serial_println!(
+                    "[WARN] GOP framebuffer write-combining mapping unavailable: {:?}",
+                    error
+                );
+            }
+        }
 
         let buffer =
             unsafe { FramebufferBuffer::new(boot_info.framebuffer_base as *mut u8, size)? };
@@ -573,6 +590,45 @@ impl FramebufferWriter {
         self.mark_dirty(x, y, 1, 1);
     }
 
+    fn blend_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8), coverage: u8) {
+        if coverage == u8::MAX {
+            self.write_pixel(x, y, color.0, color.1, color.2);
+            return;
+        }
+        if x >= self.info.width || y >= self.info.height || coverage == 0 {
+            return;
+        }
+        let offset = y * self.info.stride + x * self.info.bytes_per_pixel;
+        let destination = if self.info.bgr {
+            (
+                self.back_buffer[offset + 2],
+                self.back_buffer[offset + 1],
+                self.back_buffer[offset],
+            )
+        } else {
+            (
+                self.back_buffer[offset],
+                self.back_buffer[offset + 1],
+                self.back_buffer[offset + 2],
+            )
+        };
+        let coverage = u16::from(coverage);
+        let inverse = u16::from(u8::MAX) - coverage;
+        let blend = |foreground: u8, background: u8| {
+            ((u16::from(foreground) * coverage
+                + u16::from(background) * inverse
+                + 127)
+                / 255) as u8
+        };
+        self.write_pixel(
+            x,
+            y,
+            blend(color.0, destination.0),
+            blend(color.1, destination.1),
+            blend(color.2, destination.2),
+        );
+    }
+
     pub fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) {
         let start_x = x.min(self.info.width);
         let start_y = y.min(self.info.height);
@@ -682,13 +738,13 @@ impl FramebufferWriter {
         let color =
             (u32::from(self.fg.0) << 16) | (u32::from(self.fg.1) << 8) | u32::from(self.fg.2);
         self.set_history_cell(self.current_line_id, column, c, color);
-        let glyph = get_glyph(c);
+        let glyph = get_glyph_coverage(c);
         let (r, g, b) = self.fg;
         for row in 0..8 {
-            let row_data = glyph[row];
             for col in 0..GLYPH_WIDTH {
-                if (row_data >> (7 - col)) & 1 == 1 {
-                    self.write_pixel(self.x + col, self.y + row, r, g, b);
+                let coverage = glyph[row * 8 + col];
+                if coverage != 0 {
+                    self.blend_pixel(self.x + col, self.y + row, (r, g, b), coverage);
                 }
             }
         }
@@ -1156,17 +1212,17 @@ pub fn draw_text(x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) {
         if let Some(writer) = WRITER.get() {
             let mut writer = writer.lock();
             for (index, byte) in text.iter().copied().enumerate() {
-                let glyph = get_glyph(byte);
+                let glyph = get_glyph_coverage(byte);
                 let origin_x = x.saturating_add(index.saturating_mul(CHAR_WIDTH));
                 for row in 0..8 {
                     for column in 0..GLYPH_WIDTH {
-                        if (glyph[row] >> (7 - column)) & 1 == 1 {
-                            writer.write_pixel(
+                        let coverage = glyph[row * 8 + column];
+                        if coverage != 0 {
+                            writer.blend_pixel(
                                 origin_x + column,
                                 y + row,
-                                color.0,
-                                color.1,
-                                color.2,
+                                color,
+                                coverage,
                             );
                         }
                     }
@@ -1487,6 +1543,20 @@ pub fn end_frame() {
     });
 }
 
+/// Ends a deferred frame without copying the back buffer to GOP memory.
+///
+/// VirtIO presentation reads the back buffer directly, so the GOP mapping
+/// should not be flushed when VirtIO is the active output.
+pub fn discard_pending_flush() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(writer) = WRITER.get() {
+            let mut writer = writer.lock();
+            writer.defer_flush = false;
+            writer.dirty = None;
+        }
+    });
+}
+
 pub fn end_frame_with_rect(x: usize, y: usize, width: usize, height: usize) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         if let Some(writer) = WRITER.get() {
@@ -1792,10 +1862,10 @@ mod tests {
             assert_eq!(writer.y, MARGIN + LINE_HEIGHT);
 
             for (char_index, byte) in text.bytes().enumerate() {
-                let glyph = get_glyph(byte);
-                for (row, glyph_row) in glyph.iter().enumerate() {
+                let glyph = get_glyph_coverage(byte);
+                for row in 0..8 {
                     for col in 0..GLYPH_WIDTH {
-                        let expected_green = (glyph_row >> (7 - col)) & 1 == 1;
+                        let expected_green = glyph[row * 8 + col];
                         let pixel_offset = (MARGIN + row) * writer.info.stride
                             + (MARGIN + char_index * CHAR_WIDTH + col)
                                 * writer.info.bytes_per_pixel;
@@ -1809,7 +1879,7 @@ mod tests {
                                 .read_volatile()
                         };
 
-                        assert_eq!(green == DEFAULT_FG.1, expected_green);
+                        assert_eq!(green, expected_green);
                     }
                 }
             }

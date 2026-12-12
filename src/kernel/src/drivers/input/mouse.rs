@@ -241,6 +241,7 @@ pub fn process_pending() {
 pub fn run_service_task() {
     loop {
         process_pending();
+        crate::gui::flush_pending_gui_frame();
         crate::time::timer::sleep_ticks(1);
     }
 }

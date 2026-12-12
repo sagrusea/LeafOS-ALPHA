@@ -173,8 +173,9 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
                     if user_task_running && byte == 0x03 {
                         drop(keyboard);
                         unsafe {
-                            signal_eoi(InterruptIndex::Keyboard.as_u8() - PIC_1_OFFSET);
+                            core::arch::asm!("swapgs", options(nostack, preserves_flags));
                         }
+                        signal_eoi(InterruptIndex::Keyboard.as_u8() - PIC_1_OFFSET);
 
                         crate::tasking::scheduler::exit_current_group_with_code(130);
                     } else if user_task_running {

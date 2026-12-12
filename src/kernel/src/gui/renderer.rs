@@ -4,13 +4,14 @@
 //! rebuilds only damaged screen regions in z order and submits those regions
 //! to the framebuffer driver.
 
-use super::*;
-use super::window_manager::{focused_title, GuiState};
 use super::backend as framebuffer;
+use super::window_manager::{GuiState, focused_title};
+use super::*;
 use crate::sync::{Mutex, Once};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static LAST_TOP_BAR_SECOND: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_GUI_FRAME_SLOT: AtomicU64 = AtomicU64::new(u64::MAX);
 pub(super) static CANVAS_LOCK: Mutex<()> = Mutex::new(());
 static COMPOSITOR: Once<Option<Mutex<Compositor>>> = Once::new();
 
@@ -33,6 +34,109 @@ const POINTER_ROWS: [u16; 16] = [
     0b111110000111,
     0b111000000011,
 ];
+
+const fn scale_icon_mask(rows: [u8; 8]) -> [u16; 16] {
+    let mut scaled = [0u16; 16];
+    let mut y = 0;
+    while y < 8 {
+        let mut row = 0u16;
+        let mut x = 0;
+        while x < 8 {
+            if rows[y] & (1 << (7 - x)) != 0 {
+                row |= 3 << (14 - x * 2);
+            }
+            x += 1;
+        }
+        scaled[y * 2] = row;
+        scaled[y * 2 + 1] = row;
+        y += 1;
+    }
+    scaled
+}
+
+#[derive(Clone, Copy)]
+struct AppIcon {
+    base: [u16; 16],
+    detail: [u16; 16],
+    base_argb: u32,
+    detail_argb: u32,
+}
+
+const APP_ICONS: [AppIcon; 4] = [
+    AppIcon {
+        base: scale_icon_mask([0x7e, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7e]),
+        detail: scale_icon_mask([0x00, 0x00, 0x30, 0x18, 0x0c, 0x18, 0x18, 0x00]),
+        base_argb: 0xff263b54,
+        detail_argb: 0xff60d8b0,
+    },
+    AppIcon {
+        base: scale_icon_mask([0x3c, 0x24, 0x24, 0x24, 0x24, 0x24, 0x3c, 0x00]),
+        detail: scale_icon_mask([0x00, 0x00, 0x18, 0x18, 0x18, 0x18, 0x00, 0x00]),
+        base_argb: 0xff345274,
+        detail_argb: 0xffb7d8f6,
+    },
+    AppIcon {
+        base: scale_icon_mask([0x3c, 0x42, 0x81, 0x81, 0x81, 0x81, 0x42, 0x3c]),
+        detail: scale_icon_mask([0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00]),
+        base_argb: 0xff34516b,
+        detail_argb: 0xffffd27a,
+    },
+    AppIcon {
+        base: scale_icon_mask([0x7e, 0x42, 0x5a, 0x5a, 0x42, 0x42, 0x42, 0x7e]),
+        detail: scale_icon_mask([0x00, 0x00, 0x24, 0x24, 0x00, 0x24, 0x24, 0x00]),
+        base_argb: 0xff264f4a,
+        detail_argb: 0xff67dfb2,
+    },
+];
+
+const MINIMIZE_GLYPH: [u8; 8] = [0, 0, 0, 0, 0x3c, 0, 0, 0];
+const MAXIMIZE_GLYPH: [u8; 8] = [0x7e, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7e, 0];
+const RESTORE_GLYPH: [u8; 8] = [0x1e, 0x12, 0x12, 0x7e, 0x60, 0x60, 0x7e, 0];
+const CLOSE_GLYPH: [u8; 8] = [0x42, 0x24, 0x18, 0x18, 0x18, 0x24, 0x42, 0];
+
+fn argb_rgb(color: u32) -> (u8, u8, u8) {
+    (
+        ((color >> 16) & 0xff) as u8,
+        ((color >> 8) & 0xff) as u8,
+        (color & 0xff) as u8,
+    )
+}
+
+fn icon_for_title(title: &[u8]) -> usize {
+    if title.eq_ignore_ascii_case(b"Terminal") || title.eq_ignore_ascii_case(b"Shell") {
+        0
+    } else if title.eq_ignore_ascii_case(b"Edit")
+        || title.eq_ignore_ascii_case(b"Editor")
+        || title.eq_ignore_ascii_case(b"Text editor")
+    {
+        1
+    } else if title.eq_ignore_ascii_case(b"Calculator") {
+        3
+    } else {
+        2
+    }
+}
+
+fn draw_app_icon(x: usize, y: usize, icon: &AppIcon) {
+    framebuffer::draw_bitmap(x, y, 16, &icon.base, argb_rgb(icon.base_argb));
+    framebuffer::draw_bitmap(x, y, 16, &icon.detail, argb_rgb(icon.detail_argb));
+}
+
+fn draw_surface_bitmap(
+    surface: &mut Surface,
+    x: usize,
+    y: usize,
+    rows: &[u8; 8],
+    color: (u8, u8, u8),
+) {
+    for (row_index, row) in rows.iter().copied().enumerate() {
+        for column in 0..8 {
+            if row & (1 << (7 - column)) != 0 {
+                surface.fill_rect(Rect::new(x + column, y + row_index, 1, 1), color);
+            }
+        }
+    }
+}
 
 fn compositor() -> Option<&'static Mutex<Compositor>> {
     if !framebuffer::is_initialized() {
@@ -60,7 +164,68 @@ pub(super) fn render_desktop_locked() {
     render_desktop_contents(true);
 }
 
+pub(super) fn queue_pending_gui_frame(
+    gui: &mut GuiState,
+    old_cursor: (i32, i32),
+    full_redraw: bool,
+) {
+    gui.pending_cursor_old.get_or_insert(old_cursor);
+    gui.pending_full_redraw |= full_redraw;
+    gui.needs_frame.store(true, Ordering::Release);
+}
+
+/// Presents one coalesced GUI update from the scheduler's non-interrupt path.
+pub fn flush_pending_gui_frame() {
+    let tick = crate::time::timer::ticks();
+    let frame_slot = tick.saturating_mul(60) / crate::time::timer::TICKS_PER_SECOND;
+    let gui = state();
+    if !gui.lock().needs_frame.load(Ordering::Acquire) {
+        return;
+    }
+
+    let previous_slot = LAST_GUI_FRAME_SLOT.load(Ordering::Acquire);
+    if previous_slot == frame_slot
+        || LAST_GUI_FRAME_SLOT
+            .compare_exchange(
+                previous_slot,
+                frame_slot,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+    {
+        return;
+    }
+
+    if !gui.lock().needs_frame.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let _canvas = CANVAS_LOCK.lock();
+    let (active, old_cursor, full_redraw, cursor) = {
+        let mut gui = gui.lock();
+        let old_cursor = gui.pending_cursor_old.take().unwrap_or(gui.cursor);
+        let full_redraw = core::mem::replace(&mut gui.pending_full_redraw, false);
+        (gui.active, old_cursor, full_redraw, gui.cursor)
+    };
+    if !active {
+        return;
+    }
+    if full_redraw {
+        render_desktop_locked();
+    } else {
+        render_mouse_update_locked(old_cursor, cursor);
+    }
+}
+
 fn refresh_compositor_layers(compositor: &mut Compositor, gui: &GuiState) {
+    refresh_compositor_layers_with_damage(compositor, gui, None);
+}
+
+fn refresh_compositor_layers_with_damage(
+    compositor: &mut Compositor,
+    gui: &GuiState,
+    partial_damage: Option<(u32, Rect)>,
+) {
     compositor.begin_scene_update();
     for (z_rank, slot) in gui.z_order.iter().copied().enumerate() {
         let window = &gui.windows[slot];
@@ -69,6 +234,13 @@ fn refresh_compositor_layers(compositor: &mut Compositor, gui: &GuiState) {
         }
         let bounds = Rect::new(window.x, window.y, window.width, window.height);
         let is_focused = gui.focused == Some(window.id);
+        let can_redraw_partially = partial_damage.is_some_and(|(damage_id, damage)| {
+            damage_id == window.id
+                && !window.terminal
+                && damage.y >= 40
+                && damage.bottom() <= window.height
+                && compositor.can_partial_update(window.id, bounds, is_focused)
+        });
         let Some((surface, needs_redraw)) = compositor.upsert_window(
             window.id,
             bounds,
@@ -79,7 +251,12 @@ fn refresh_compositor_layers(compositor: &mut Compositor, gui: &GuiState) {
             continue;
         };
         if needs_redraw {
-            render_window_surface(window, surface, is_focused);
+            if can_redraw_partially {
+                let (_, damage) = partial_damage.expect("partial damage was checked");
+                render_window_surface_region(window, surface, damage);
+            } else {
+                render_window_surface(window, surface, is_focused);
+            }
         }
     }
     compositor.finish_scene_update();
@@ -107,13 +284,26 @@ fn restore_system_overlays(compositor_damage: DamageBatch) {
     let top_bar = Rect::new(0, 0, screen_width, STATUS_BAR_HEIGHT);
     let dock_bounds = bottom_dock_bounds(screen_width, screen_height);
     let dock = Rect::new(dock_bounds.0, dock_bounds.1, dock_bounds.2, dock_bounds.3);
+    let (taskbar_bounds, launcher_open) = {
+        let gui = state().lock();
+        (
+            running_taskbar_bounds(&gui, screen_width, screen_height)
+                .map(|(x, y, width, height)| Rect::new(x, y, width, height)),
+            gui.launcher_open,
+        )
+    };
+    let launcher_menu = Rect::new(8, STATUS_BAR_HEIGHT, 192, 88);
     let mut redraw_top_bar = false;
     let mut redraw_dock = false;
+    let mut redraw_taskbar = false;
+    let mut redraw_launcher = false;
     for rect in compositor_damage.iter() {
         redraw_top_bar |= rect.intersection(top_bar).is_some();
         redraw_dock |= rect.intersection(dock).is_some();
+        redraw_taskbar |= taskbar_bounds.is_some_and(|bounds| rect.intersection(bounds).is_some());
+        redraw_launcher |= launcher_open && rect.intersection(launcher_menu).is_some();
     }
-    if !redraw_top_bar && !redraw_dock {
+    if !redraw_top_bar && !redraw_dock && !redraw_taskbar && !redraw_launcher {
         return;
     }
     let title = {
@@ -125,6 +315,12 @@ fn restore_system_overlays(compositor_damage: DamageBatch) {
     }
     if redraw_dock {
         draw_bottom_dock(screen_width, screen_height);
+    }
+    if redraw_taskbar {
+        draw_running_taskbar(screen_width, screen_height);
+    }
+    if redraw_launcher {
+        draw_launcher_menu();
     }
 }
 
@@ -150,6 +346,7 @@ fn render_desktop_contents(draw_cursor: bool) {
     framebuffer::begin_frame();
     present_damage(&compositor, batch);
     draw_top_bar(screen_width, &title[..title_length]);
+    draw_running_taskbar(screen_width, screen_height);
     draw_bottom_dock(screen_width, screen_height);
     draw_launcher_menu();
     if draw_cursor {
@@ -166,44 +363,97 @@ fn draw_launcher_menu() {
         }
         gui.mouse_inverse
     };
-    framebuffer::draw_rect(8, STATUS_BAR_HEIGHT, 176, 56, PANEL);
-    framebuffer::draw_rect(8, STATUS_BAR_HEIGHT, 176, 2, ACCENT);
-    framebuffer::draw_text(16, STATUS_BAR_HEIGHT + 10, b"Open terminal", TEXT);
-    framebuffer::draw_text(
-        16,
-        STATUS_BAR_HEIGHT + 38,
-        if mouse_inverse {
-            b"Wheel: inverted"
-        } else {
-            b"Wheel: normal  "
-        },
-        MUTED,
-    );
+    framebuffer::draw_rect(8, STATUS_BAR_HEIGHT, 192, 88, PANEL);
+    framebuffer::draw_rect(8, STATUS_BAR_HEIGHT, 192, 2, ACCENT);
+    for row in 1..3 {
+        framebuffer::draw_rect(
+            16,
+            STATUS_BAR_HEIGHT + row * 28,
+            176,
+            1,
+            WINDOW_BORDER,
+        );
+    }
+    for (row, label, icon, color) in [
+        (0, b"Calculator".as_slice(), 3, ACCENT),
+        (1, b"Open terminal".as_slice(), 0, TEXT),
+        (
+            2,
+            if mouse_inverse {
+                b"Wheel: inverted".as_slice()
+            } else {
+                b"Wheel: normal".as_slice()
+            },
+            2,
+            MUTED,
+        ),
+    ] {
+        let y = STATUS_BAR_HEIGHT + row * 28 + 6;
+        draw_app_icon(18, y, &APP_ICONS[icon]);
+        framebuffer::draw_text(42, y + 4, label, color);
+    }
 }
 
 fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) {
     surface.clear_transparent();
-    let color = if focused { ACCENT } else { CARD };
-    surface.fill_rect(Rect::new(0, 0, window.width, window.height), color);
-    surface.fill_rect(Rect::new(0, 0, window.width, 4), ACCENT);
+    surface.fill_rect(
+        Rect::new(0, 0, window.width, window.height),
+        WINDOW_BODY,
+    );
+    surface.fill_rect(
+        Rect::new(0, 0, window.width, 40.min(window.height)),
+        if focused {
+            WINDOW_HEADER_FOCUSED
+        } else {
+            WINDOW_HEADER
+        },
+    );
+    surface.fill_rect(
+        Rect::new(0, 0, window.width, 3.min(window.height)),
+        if focused { ACCENT } else { WINDOW_BORDER },
+    );
+    surface.fill_rect(
+        Rect::new(0, 39, window.width, 1),
+        WINDOW_BORDER,
+    );
+    surface.fill_rect(Rect::new(0, 0, 1, window.height), WINDOW_BORDER);
+    if window.width > 1 {
+        surface.fill_rect(
+            Rect::new(window.width - 1, 0, 1, window.height),
+            WINDOW_BORDER,
+        );
+    }
+    if window.height > 1 {
+        surface.fill_rect(
+            Rect::new(0, window.height - 1, window.width, 1),
+            WINDOW_BORDER,
+        );
+    }
     surface.draw_text(24, 28, &window.title[..window.title_length], TEXT);
 
-    if window.width >= 60 {
-        surface.fill_rect(Rect::new(window.width - 58, 8, 16, 16), (90, 100, 120));
-        surface.draw_text(window.width - 54, 12, b"_", TEXT);
-        surface.fill_rect(
-            Rect::new(window.width - 40, 8, 16, 16),
-            (90, 100, 120),
-        );
-        if window.maximized {
-            surface.draw_text(window.width - 34, 12, b"o", TEXT);
+    for index in 0..3 {
+        let Some((x, y, width, height)) = window_control_bounds(window.width, index) else {
+            continue;
+        };
+        let is_close = index == 2;
+        let background = if is_close {
+            (112, 52, 65)
         } else {
-            surface.draw_text(window.width - 37, 12, b"[]", TEXT);
-        }
-    }
-    if window.width >= 24 {
-        surface.fill_rect(Rect::new(window.width - 22, 8, 16, 16), (150, 70, 90));
-        surface.draw_text(window.width - 18, 12, b"x", TEXT);
+            (43, 58, 75)
+        };
+        surface.fill_rect(Rect::new(x, y, width, height), WINDOW_BORDER);
+        surface.fill_rect(
+            Rect::new(x + 1, y + 1, width - 2, height - 2),
+            background,
+        );
+        surface.fill_rect(Rect::new(x + 1, y + 1, width - 2, 1), CONTROL);
+        let glyph = match index {
+            0 => &MINIMIZE_GLYPH,
+            1 if window.maximized => &RESTORE_GLYPH,
+            1 => &MAXIMIZE_GLYPH,
+            _ => &CLOSE_GLYPH,
+        };
+        draw_surface_bitmap(surface, x + 5, y + 5, glyph, TEXT);
     }
     if window.width >= RESIZE_GRIP_SIZE && window.height >= RESIZE_GRIP_SIZE {
         let grip_x = window.width - RESIZE_GRIP_SIZE;
@@ -224,6 +474,66 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
             );
         }
         for text in window.texts[..window.text_count].iter() {
+            surface.draw_text(text.x, text.y, &text.bytes[..text.length], text.color);
+        }
+    }
+}
+
+fn render_window_surface_region(window: &Window, surface: &mut Surface, damage: Rect) {
+    let Some(region) = damage.intersection(Rect::new(0, 40, window.width, window.height - 40))
+    else {
+        return;
+    };
+    surface.fill_rect(region, WINDOW_BODY);
+
+    for border in [
+        Rect::new(0, 40, 1, window.height - 40),
+        Rect::new(window.width.saturating_sub(1), 40, 1, window.height - 40),
+        Rect::new(0, window.height.saturating_sub(1), window.width, 1),
+    ] {
+        if let Some(border) = border.intersection(region) {
+            surface.fill_rect(border, WINDOW_BORDER);
+        }
+    }
+
+    let label_damage = Rect::new(
+        24,
+        58,
+        b"Window surface ready".len() * TERMINAL_CELL_WIDTH,
+        8,
+    );
+    if label_damage.intersection(region).is_some() && !window.terminal {
+        surface.draw_text(24, 58, b"Window surface ready", MUTED);
+    }
+
+    if window.width >= RESIZE_GRIP_SIZE && window.height >= RESIZE_GRIP_SIZE {
+        let grip_x = window.width - RESIZE_GRIP_SIZE;
+        let grip_y = window.height - RESIZE_GRIP_SIZE;
+        for mark in [
+            Rect::new(grip_x + 4, grip_y + 8, 4, 1),
+            Rect::new(grip_x + 7, grip_y + 5, 1, 4),
+            Rect::new(grip_x + 10, grip_y + 2, 1, 7),
+        ] {
+            if let Some(mark) = mark.intersection(region) {
+                surface.fill_rect(mark, MUTED);
+            }
+        }
+    }
+
+    for rect in window.rects[..window.rect_count].iter() {
+        let rect_bounds = Rect::new(rect.x, rect.y, rect.width, rect.height);
+        if let Some(clipped) = rect_bounds.intersection(region) {
+            surface.fill_rect(clipped, rect.color);
+        }
+    }
+    for text in window.texts[..window.text_count].iter() {
+        let text_bounds = Rect::new(
+            text.x,
+            text.y,
+            text.length.saturating_mul(TERMINAL_CELL_WIDTH),
+            8,
+        );
+        if text_bounds.intersection(region).is_some() {
             surface.draw_text(text.x, text.y, &text.bytes[..text.length], text.color);
         }
     }
@@ -419,7 +729,11 @@ pub(super) fn render_window_area(owner: u64, id: u32, local_damage: Rect) {
         local_damage.height,
     );
     let (active, cursor) = (gui.active, gui.cursor);
-    refresh_compositor_layers(&mut compositor, &gui);
+    refresh_compositor_layers_with_damage(
+        &mut compositor,
+        &gui,
+        Some((id, local_damage)),
+    );
     compositor.mark_damage(damage);
     drop(gui);
     let batch = compositor.compose(DESKTOP);
@@ -475,47 +789,13 @@ fn mark_cursor_damage(compositor: &mut Compositor, (x, y): (i32, i32)) {
 
 fn draw_top_bar(screen_width: usize, active_title: &[u8]) {
     framebuffer::draw_rect(0, 0, screen_width, STATUS_BAR_HEIGHT, PANEL);
-    framebuffer::draw_rect(0, 0, screen_width, 1, ACCENT);
-    framebuffer::draw_text(12, 12, b"LeafOS", TEXT);
-    framebuffer::draw_text(80, 12, active_title, MUTED);
-
-    const TASKBAR_START_X: usize = 180;
-    const TASKBAR_ITEM_WIDTH: usize = 96;
-    const TASKBAR_ITEM_GAP: usize = 4;
-    let gui = state().lock();
-    let mut item_index = 0;
-    for window in gui
-        .z_order
-        .iter()
-        .map(|&slot| &gui.windows[slot])
-        .filter(|window| window.visible || window.minimized)
-    {
-        let x = TASKBAR_START_X + item_index * (TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP);
-        if x.saturating_add(TASKBAR_ITEM_WIDTH) > screen_width.saturating_sub(160) {
-            break;
-        }
-        framebuffer::draw_rect(
-            x,
-            4,
-            TASKBAR_ITEM_WIDTH,
-            24,
-            if window.minimized {
-                DOCK_BUTTON
-            } else if gui.focused == Some(window.id) {
-                ACCENT
-            } else {
-                CARD
-            },
-        );
-        framebuffer::draw_text(
-            x + 4,
-            12,
-            &window.title[..window.title_length.min(9)],
-            TEXT,
-        );
-        item_index += 1;
-    }
-    drop(gui);
+    framebuffer::draw_rect(0, 0, screen_width, 2, ACCENT);
+    framebuffer::draw_rect(12, 8, 18, 18, ACCENT);
+    framebuffer::draw_rect(16, 12, 10, 3, TEXT);
+    framebuffer::draw_rect(16, 18, 7, 3, TEXT);
+    framebuffer::draw_text(38, 12, b"LeafOS", TEXT);
+    framebuffer::draw_rect(92, 8, 1, 16, WINDOW_BORDER);
+    framebuffer::draw_text(104, 12, &active_title[..active_title.len().min(8)], MUTED);
 
     let mut clock = [0; 8];
     format_clock(&mut clock, crate::timer::ticks());
@@ -537,6 +817,67 @@ fn draw_top_bar(screen_width: usize, active_title: &[u8]) {
     }
 }
 
+fn draw_running_taskbar(screen_width: usize, screen_height: usize) {
+    let gui = state().lock();
+    let Some((start_x, start_y, first_item, item_count)) =
+        window_manager::taskbar_layout(&gui, screen_width, screen_height)
+    else {
+        return;
+    };
+    let stride = TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
+    for (item_index, window) in gui
+        .z_order
+        .iter()
+        .map(|&slot| &gui.windows[slot])
+        .filter(|window| window.visible || window.minimized)
+        .skip(first_item)
+        .take(item_count)
+        .enumerate()
+    {
+        let x = start_x + item_index * stride;
+        framebuffer::draw_rect(
+            x,
+            start_y,
+            TASKBAR_ITEM_WIDTH,
+            TASKBAR_ITEM_HEIGHT,
+            WINDOW_BORDER,
+        );
+        framebuffer::draw_rect(
+            x + 1,
+            start_y + 1,
+            TASKBAR_ITEM_WIDTH - 2,
+            TASKBAR_ITEM_HEIGHT - 2,
+            if window.minimized {
+                DOCK_BUTTON
+            } else if gui.focused == Some(window.id) {
+                WINDOW_HEADER_FOCUSED
+            } else {
+                CARD
+            },
+        );
+        draw_app_icon(
+            x + 6,
+            start_y + (TASKBAR_ITEM_HEIGHT - 16) / 2,
+            &APP_ICONS[icon_for_title(&window.title[..window.title_length])],
+        );
+        framebuffer::draw_text(
+            x + 28,
+            start_y + 10,
+            &window.title[..window.title_length.min(8)],
+            TEXT,
+        );
+        if gui.focused == Some(window.id) {
+            framebuffer::draw_rect(
+                x + 1,
+                start_y + TASKBAR_ITEM_HEIGHT - 3,
+                TASKBAR_ITEM_WIDTH - 2,
+                2,
+                ACCENT,
+            );
+        }
+    }
+}
+
 pub(super) fn format_clock(output: &mut [u8; 8], ticks: u64) {
     let total_seconds = ticks / crate::timer::TICKS_PER_SECOND;
     let hours = (total_seconds / 3_600) % 24;
@@ -555,18 +896,28 @@ pub(super) fn format_clock(output: &mut [u8; 8], ticks: u64) {
 fn draw_bottom_dock(screen_width: usize, screen_height: usize) {
     let dock = bottom_dock_bounds(screen_width, screen_height);
     framebuffer::draw_rect(dock.0, dock.1, dock.2, dock.3, DOCK);
+    framebuffer::draw_rect(dock.0, dock.1, dock.2, 1, WINDOW_BORDER);
     for (index, label) in [
-        b"[ TERM ]".as_slice(),
-        b"[ EDIT ]".as_slice(),
-        b"[ INFO ]".as_slice(),
+        b"Terminal".as_slice(),
+        b"Edit".as_slice(),
+        b"Info".as_slice(),
+        b"Calc".as_slice(),
     ]
     .into_iter()
     .enumerate()
     {
         let button = dock_button_bounds(index, dock);
         framebuffer::draw_rect(button.0, button.1, button.2, button.3, DOCK_BUTTON);
-        let text_width = label.len().saturating_mul(TERMINAL_CELL_WIDTH);
-        let text_x = button.0 + button.2.saturating_sub(text_width) / 2;
+        framebuffer::draw_rect(
+            button.0,
+            button.1 + button.3.saturating_sub(2),
+            button.2,
+            2,
+            ACCENT,
+        );
+        let icon_y = button.1 + button.3.saturating_sub(16) / 2;
+        draw_app_icon(button.0 + 10, icon_y, &APP_ICONS[index]);
+        let text_x = button.0 + 34;
         let text_y = button.1 + button.3.saturating_sub(8) / 2;
         framebuffer::draw_text(text_x, text_y, label, TEXT);
     }
@@ -644,4 +995,14 @@ pub(super) fn append_cursor_damage(
     }
     rects[*count] = (x as usize, y as usize, POINTER_WIDTH, POINTER_ROWS.len());
     *count += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test_case]
+    fn shell_window_uses_the_terminal_icon() {
+        assert_eq!(icon_for_title(b"Shell"), 0);
+    }
 }

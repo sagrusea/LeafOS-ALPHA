@@ -6,6 +6,8 @@ LeafOS is an experimental 64-bit kernel project built around the idea that an op
 
 - [Getting Started](./Getting-Started.md)
 - [Kernel Architecture](./Kernel-Architecture.md)
+- [Creating Apps](./Creating-Apps.md)
+- [App Format](./App-Format.md)
 
 ## Project identity
 

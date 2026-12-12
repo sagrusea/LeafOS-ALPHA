@@ -105,6 +105,7 @@ pub unsafe fn enter(context: UserContext) -> ! {
             "push rdi",
             "mov rdi, r8",
             "mov rsi, rdx",
+            "cli",
             "swapgs",
             "iretq",
             user_data = const gdt::USER_DATA_SELECTOR,
