@@ -34,6 +34,8 @@ typedef long long leafos_result_t;
 #define LEAFOS_SYS_SHUTDOWN 26
 #define LEAFOS_SYS_GUI_DRAW_TEXT_ROWS 27
 #define LEAFOS_SYS_TASK_LIST 28
+#define LEAFOS_SYS_OPEN 29
+#define LEAFOS_SYS_SEEK 30
 
 #define LEAFOS_MAX_SYSCALL_BUFFER 4096
 #define LEAFOS_MAX_SYSCALL_PATH 255
@@ -56,6 +58,10 @@ typedef long long leafos_result_t;
 #define LEAFOS_STDERR 2
 #define LEAFOS_MAX_FDS 16
 #define LEAFOS_CLOEXEC_ALL_NONSTANDARD_FDS 0x000000000000fff8ULL
+#define LEAFOS_O_RDONLY 0
+#define LEAFOS_SEEK_SET 0
+#define LEAFOS_SEEK_CUR 1
+#define LEAFOS_SEEK_END 2
 
 /*
  * GUI events: 1=key, 2=window-local mouse state, 3=window closed,
@@ -95,6 +101,7 @@ typedef struct {
 #define LEAFOS_EINVAL (-22LL)
 #define LEAFOS_ENOENT (-2LL)
 #define LEAFOS_EEXIST (-17LL)
+#define LEAFOS_EMFILE (-24LL)
 #define LEAFOS_ENOTEMPTY (-39LL)
 #define LEAFOS_ENOSYS (-38LL)
 
@@ -125,6 +132,11 @@ leafos_result_t leafos_spawn_with_arguments_and_fd_closes(
     leafos_u64 close_mask
 );
 leafos_result_t leafos_wait(leafos_u64 child_task, leafos_u64 *exit_status);
+leafos_result_t leafos_open(
+    const void *path,
+    leafos_size_t path_length,
+    leafos_u64 flags
+);
 leafos_result_t leafos_fd_read(
     leafos_u64 descriptor,
     void *buffer,
@@ -134,6 +146,11 @@ leafos_result_t leafos_fd_write(
     leafos_u64 descriptor,
     const void *buffer,
     leafos_size_t length
+);
+leafos_result_t leafos_seek(
+    leafos_u64 descriptor,
+    long long offset,
+    leafos_u64 whence
 );
 leafos_result_t leafos_pipe(leafos_u64 *read_descriptor, leafos_u64 *write_descriptor);
 leafos_result_t leafos_close(leafos_u64 descriptor);

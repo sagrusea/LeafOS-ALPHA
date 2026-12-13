@@ -113,7 +113,10 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     if framebuffer::is_initialized() {
         match kernel::scheduler::spawn_detached(kernel::drivers::mouse::run_service_task) {
             Ok(task) => {
-                serial_println!("[INFO] Started persistent mouse service task {}", task.get());
+                serial_println!(
+                    "[INFO] Started persistent mouse service task {}",
+                    task.get()
+                );
             }
             Err(error) => {
                 serial_println!("[FATAL] Failed to schedule mouse service task: {:?}", error);

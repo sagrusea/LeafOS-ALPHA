@@ -1647,6 +1647,60 @@ pub fn for_each_entry(path: &str, visit: impl FnMut(&str, bool, u64)) -> Result<
     }
 }
 
+fn validate_lookup_path(path: &str) -> Result<(), Ext2Error> {
+    if path.is_empty() || path.ends_with('/') {
+        return Err(Ext2Error::InvalidPath);
+    }
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    if trimmed.is_empty() {
+        return Err(Ext2Error::InvalidPath);
+    }
+    for component in trimmed.split('/') {
+        if !safe_component(component.as_bytes()) {
+            return Err(Ext2Error::InvalidPath);
+        }
+    }
+    Ok(())
+}
+
+/// Resolve an existing regular file path to its ext2 inode number for read-only streaming.
+pub fn open_read_only(path: &str) -> Result<u32, Ext2Error> {
+    validate_lookup_path(path)?;
+    let metadata = metadata()?;
+    let inode_number = find_inode_number(metadata, path)?.ok_or(Ext2Error::NotFound)?;
+    let inode = read_inode(metadata, inode_number)?;
+    if inode.mode & 0xf000 != 0x8000 {
+        return Err(Ext2Error::InvalidPath);
+    }
+    let _ = inode_block_count(metadata, inode)?;
+    Ok(inode_number)
+}
+
+/// Return the byte size of an open regular file inode.
+pub fn file_size_by_inode(inode_number: u32) -> Result<u64, Ext2Error> {
+    let metadata = metadata()?;
+    let inode = read_inode(metadata, inode_number)?;
+    if inode.mode & 0xf000 != 0x8000 {
+        return Err(Ext2Error::InvalidPath);
+    }
+    let _ = inode_block_count(metadata, inode)?;
+    Ok(inode.size)
+}
+
+/// Read up to `output.len()` bytes from `inode_number` starting at `offset`.
+pub fn read_inode_at(
+    inode_number: u32,
+    offset: u64,
+    output: &mut [u8],
+) -> Result<(usize, u64), Ext2Error> {
+    let metadata = metadata()?;
+    let inode = read_inode(metadata, inode_number)?;
+    if inode.mode & 0xf000 != 0x8000 {
+        return Err(Ext2Error::InvalidPath);
+    }
+    read_inode_range(metadata, inode, offset, output)
+}
+
 pub fn read_file(path: &str, output: &mut [u8]) -> Result<Option<(usize, u64)>, Ext2Error> {
     let metadata = metadata()?;
     let Some(inode) = lookup(path)? else {
@@ -1684,8 +1738,21 @@ fn read_inode_contents(
     inode: Inode,
     output: &mut [u8],
 ) -> Result<(usize, u64), Ext2Error> {
+    read_inode_range(metadata, inode, 0, output)
+}
+
+fn read_inode_range(
+    metadata: Metadata,
+    inode: Inode,
+    offset: u64,
+    output: &mut [u8],
+) -> Result<(usize, u64), Ext2Error> {
     let block_count = inode_block_count(metadata, inode)?;
-    let copy_len = usize::try_from(inode.size)
+    if offset >= inode.size || output.is_empty() {
+        return Ok((0, inode.size));
+    }
+    let remaining = inode.size - offset;
+    let copy_len = usize::try_from(remaining)
         .unwrap_or(usize::MAX)
         .min(output.len());
     let mut copied = 0;
@@ -1695,8 +1762,12 @@ fn read_inode_contents(
     let mut cached_indirect_block = 0;
     let mut cached_double_indirect_block = 0;
     while copied < copy_len {
-        let block_index = copied / metadata.block_size;
-        let block_offset = copied % metadata.block_size;
+        let file_offset = offset
+            .checked_add(copied as u64)
+            .ok_or(Ext2Error::InvalidFilesystem)?;
+        let block_index = usize::try_from(file_offset / metadata.block_size as u64)
+            .map_err(|_| Ext2Error::UnsupportedFeature)?;
+        let block_offset = (file_offset % metadata.block_size as u64) as usize;
         if block_index >= block_count {
             return Err(Ext2Error::InvalidFilesystem);
         }

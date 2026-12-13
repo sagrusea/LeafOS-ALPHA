@@ -32,8 +32,7 @@ impl UserContext {
         if !mm::AddressSpace::contains_user_address(entry) {
             return Err(UserContextError::InvalidEntry);
         }
-        if !mm::AddressSpace::contains_user_address(stack) || !stack.as_u64().is_multiple_of(16)
-        {
+        if !mm::AddressSpace::contains_user_address(stack) || !stack.as_u64().is_multiple_of(16) {
             return Err(UserContextError::InvalidStack);
         }
         if argument_count != 0 && !mm::AddressSpace::contains_user_address(argument_vector) {
@@ -74,8 +73,7 @@ impl UserContext {
             return Err(UserContextError::StackNotWritable);
         }
         if argument_count != 0
-            && address_space.user_page_access(argument_page)
-                != Some(mm::UserPageAccess::ReadWrite)
+            && address_space.user_page_access(argument_page) != Some(mm::UserPageAccess::ReadWrite)
         {
             return Err(UserContextError::StackNotWritable);
         }
@@ -130,10 +128,7 @@ mod tests {
             Err(UserContextError::InvalidEntry)
         );
         assert_eq!(
-            UserContext::new(
-                VirtAddr::new(mm::USER_SPACE_START),
-                VirtAddr::new(0x4000),
-            ),
+            UserContext::new(VirtAddr::new(mm::USER_SPACE_START), VirtAddr::new(0x4000),),
             Err(UserContextError::InvalidStack)
         );
     }

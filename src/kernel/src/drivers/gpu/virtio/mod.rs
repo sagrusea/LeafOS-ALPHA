@@ -167,8 +167,7 @@ static GPU_QUEUE_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 static GPU_PRESENT_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 static GPU_DISPLAY: crate::sync::Mutex<Option<GpuDisplay>> = crate::sync::Mutex::new(None);
 static GPU_FRAMEBUFFER: crate::sync::Mutex<Option<Vec<u8>>> = crate::sync::Mutex::new(None);
-static GPU_READY: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static GPU_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static GPU_SCANOUT_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -263,8 +262,7 @@ fn parse_capabilities(address: PciAddress) -> Result<VirtioCapabilities, ProbeEr
             let cap_type = read_config_byte(address, pointer + 3);
             if (1..=4).contains(&cap_type) {
                 let minimum_length = if cap_type == 2 { 20 } else { 16 };
-                let (_, region) =
-                    region_for_capability(address, pointer, minimum_length)?;
+                let (_, region) = region_for_capability(address, pointer, minimum_length)?;
                 let target = match cap_type {
                     1 => &mut capabilities.common,
                     2 => &mut capabilities.notify,
@@ -294,10 +292,7 @@ fn is_gpu(address: PciAddress) -> bool {
     let vendor = identity as u16;
     let device = (identity >> 16) as u16;
     vendor == VIRTIO_VENDOR_ID
-        && matches!(
-            device,
-            VIRTIO_GPU_DEVICE_ID | VIRTIO_GPU_LEGACY_DEVICE_ID
-        )
+        && matches!(device, VIRTIO_GPU_DEVICE_ID | VIRTIO_GPU_LEGACY_DEVICE_ID)
 }
 
 fn enable_memory_and_bus_master(address: PciAddress) -> bool {
@@ -324,10 +319,7 @@ fn bar_base(address: PciAddress, bar: u8) -> Result<u64, ProbeError> {
     }
 }
 
-fn map_capability(
-    device: VirtioGpuPci,
-    region: CapabilityRegion,
-) -> Result<*mut u8, ProbeError> {
+fn map_capability(device: VirtioGpuPci, region: CapabilityRegion) -> Result<*mut u8, ProbeError> {
     let physical = bar_base(device.address, region.bar)?
         .checked_add(u64::from(region.offset))
         .ok_or(ProbeError::InvalidBar)?;
@@ -400,10 +392,7 @@ fn submit_command(
             core::ptr::addr_of_mut!((*command_descriptor).flags),
             QUEUE_DESCRIPTOR_NEXT,
         );
-        core::ptr::write_volatile(
-            core::ptr::addr_of_mut!((*command_descriptor).next),
-            1,
-        );
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*command_descriptor).next), 1);
 
         core::ptr::write_volatile(
             core::ptr::addr_of_mut!((*response_descriptor).address),
@@ -417,10 +406,7 @@ fn submit_command(
             core::ptr::addr_of_mut!((*response_descriptor).flags),
             QUEUE_DESCRIPTOR_WRITE,
         );
-        core::ptr::write_volatile(
-            core::ptr::addr_of_mut!((*response_descriptor).next),
-            0,
-        );
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*response_descriptor).next), 0);
 
         let previous_used = read_u16(used.cast::<u8>(), 2);
         let available_index = read_u16(available.cast::<u8>(), 2);
@@ -433,10 +419,7 @@ fn submit_command(
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         write_u16(available.cast::<u8>(), 2, available_index.wrapping_add(1));
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        core::ptr::write_volatile(
-            display.notify.add(display.notify_offset).cast::<u16>(),
-            0,
-        );
+        core::ptr::write_volatile(display.notify.add(display.notify_offset).cast::<u16>(), 0);
 
         let mut completed = false;
         for _ in 0..10_000_000 {
@@ -653,10 +636,20 @@ fn create_gpu_resource(display: GpuDisplay) -> Result<(), ProbeError> {
     write_command_u32(&mut command, 28, 1);
     write_command_u32(&mut command, 32, display.width as u32);
     write_command_u32(&mut command, 36, display.height as u32);
-    submit_command(display, &command, GPU_COMMAND_HEADER_SIZE, GPU_RESP_OK_NODATA)?;
+    submit_command(
+        display,
+        &command,
+        GPU_COMMAND_HEADER_SIZE,
+        GPU_RESP_OK_NODATA,
+    )?;
 
     let attach_bytes = unsafe { core::slice::from_raw_parts(attach, command_length) };
-    submit_command(display, attach_bytes, GPU_COMMAND_HEADER_SIZE, GPU_RESP_OK_NODATA)?;
+    submit_command(
+        display,
+        attach_bytes,
+        GPU_COMMAND_HEADER_SIZE,
+        GPU_RESP_OK_NODATA,
+    )?;
 
     Ok(())
 }
@@ -670,7 +663,12 @@ fn transfer_and_flush(
     height: usize,
 ) -> Result<(), ProbeError> {
     let command = transfer_command(display, x, y, width, height)?;
-    submit_command(display, &command, GPU_COMMAND_HEADER_SIZE, GPU_RESP_OK_NODATA)?;
+    submit_command(
+        display,
+        &command,
+        GPU_COMMAND_HEADER_SIZE,
+        GPU_RESP_OK_NODATA,
+    )?;
 
     let mut command = [0; 48];
     write_command_u32(&mut command, 0, GPU_CMD_RESOURCE_FLUSH);
@@ -679,7 +677,12 @@ fn transfer_and_flush(
     write_command_u32(&mut command, 32, width as u32);
     write_command_u32(&mut command, 36, height as u32);
     write_command_u32(&mut command, 40, GPU_RESOURCE_ID);
-    submit_command(display, &command, GPU_COMMAND_HEADER_SIZE, GPU_RESP_OK_NODATA)?;
+    submit_command(
+        display,
+        &command,
+        GPU_COMMAND_HEADER_SIZE,
+        GPU_RESP_OK_NODATA,
+    )?;
 
     if !GPU_SCANOUT_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
         let mut command = [0; 48];
@@ -688,7 +691,12 @@ fn transfer_and_flush(
         write_command_u32(&mut command, 36, display.height as u32);
         write_command_u32(&mut command, 40, 0);
         write_command_u32(&mut command, 44, GPU_RESOURCE_ID);
-        submit_command(display, &command, GPU_COMMAND_HEADER_SIZE, GPU_RESP_OK_NODATA)?;
+        submit_command(
+            display,
+            &command,
+            GPU_COMMAND_HEADER_SIZE,
+            GPU_RESP_OK_NODATA,
+        )?;
         GPU_SCANOUT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
     }
     Ok(())
@@ -909,7 +917,10 @@ fn initialize_transport(device: VirtioGpuPci) -> Result<GpuDisplay, ProbeError> 
         let notify_byte_offset = usize::from(notify_offset)
             .checked_mul(device.capabilities.notify_multiplier as usize)
             .ok_or(ProbeError::InvalidNotifyOffset)?;
-        if notify_byte_offset.checked_add(2).is_none_or(|end| end > notify_length) {
+        if notify_byte_offset
+            .checked_add(2)
+            .is_none_or(|end| end > notify_length)
+        {
             write_u8(common, 0x14, 0x80);
             return Err(ProbeError::InvalidNotifyOffset);
         }
@@ -1124,9 +1135,7 @@ mod tests {
     #[test_case]
     fn qemu_virtio_gpu_creates_resource_and_presents_scanout() {
         assert!(initialize().expect("VirtIO GPU initialization"));
-        let display = GPU_DISPLAY
-            .lock()
-            .expect("VirtIO GPU display is ready");
+        let display = GPU_DISPLAY.lock().expect("VirtIO GPU display is ready");
         if crate::framebuffer::is_initialized() {
             crate::framebuffer::draw_rect(0, 0, 8, 8, (0xe0, 0x80, 0x30));
             present_frame(Some(&[(0, 0, 8, 8)])).expect("VirtIO GPU damage presentation");

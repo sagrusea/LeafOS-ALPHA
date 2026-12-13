@@ -241,13 +241,9 @@ fn refresh_compositor_layers_with_damage(
                 && damage.bottom() <= window.height
                 && compositor.can_partial_update(window.id, bounds, is_focused)
         });
-        let Some((surface, needs_redraw)) = compositor.upsert_window(
-            window.id,
-            bounds,
-            window.revision,
-            is_focused,
-            z_rank,
-        ) else {
+        let Some((surface, needs_redraw)) =
+            compositor.upsert_window(window.id, bounds, window.revision, is_focused, z_rank)
+        else {
             continue;
         };
         if needs_redraw {
@@ -366,13 +362,7 @@ fn draw_launcher_menu() {
     framebuffer::draw_rect(8, STATUS_BAR_HEIGHT, 192, 88, PANEL);
     framebuffer::draw_rect(8, STATUS_BAR_HEIGHT, 192, 2, ACCENT);
     for row in 1..3 {
-        framebuffer::draw_rect(
-            16,
-            STATUS_BAR_HEIGHT + row * 28,
-            176,
-            1,
-            WINDOW_BORDER,
-        );
+        framebuffer::draw_rect(16, STATUS_BAR_HEIGHT + row * 28, 176, 1, WINDOW_BORDER);
     }
     for (row, label, icon, color) in [
         (0, b"Calculator".as_slice(), 3, ACCENT),
@@ -396,10 +386,7 @@ fn draw_launcher_menu() {
 
 fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) {
     surface.clear_transparent();
-    surface.fill_rect(
-        Rect::new(0, 0, window.width, window.height),
-        WINDOW_BODY,
-    );
+    surface.fill_rect(Rect::new(0, 0, window.width, window.height), WINDOW_BODY);
     surface.fill_rect(
         Rect::new(0, 0, window.width, 40.min(window.height)),
         if focused {
@@ -412,10 +399,7 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
         Rect::new(0, 0, window.width, 3.min(window.height)),
         if focused { ACCENT } else { WINDOW_BORDER },
     );
-    surface.fill_rect(
-        Rect::new(0, 39, window.width, 1),
-        WINDOW_BORDER,
-    );
+    surface.fill_rect(Rect::new(0, 39, window.width, 1), WINDOW_BORDER);
     surface.fill_rect(Rect::new(0, 0, 1, window.height), WINDOW_BORDER);
     if window.width > 1 {
         surface.fill_rect(
@@ -442,10 +426,7 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
             (43, 58, 75)
         };
         surface.fill_rect(Rect::new(x, y, width, height), WINDOW_BORDER);
-        surface.fill_rect(
-            Rect::new(x + 1, y + 1, width - 2, height - 2),
-            background,
-        );
+        surface.fill_rect(Rect::new(x + 1, y + 1, width - 2, height - 2), background);
         surface.fill_rect(Rect::new(x + 1, y + 1, width - 2, 1), CONTROL);
         let glyph = match index {
             0 => &MINIMIZE_GLYPH,
@@ -539,7 +520,11 @@ fn render_window_surface_region(window: &Window, surface: &mut Surface, damage: 
     }
 }
 
-fn draw_terminal_surface(window: &Window, surface: &mut Surface, dirty_rows: Option<(usize, usize)>) {
+fn draw_terminal_surface(
+    window: &Window,
+    surface: &mut Surface,
+    dirty_rows: Option<(usize, usize)>,
+) {
     const TERMINAL_BACKGROUND: (u8, u8, u8) = (8, 14, 22);
     let body_x = 8;
     let body_y = 46;
@@ -572,7 +557,10 @@ fn draw_terminal_surface(window: &Window, surface: &mut Surface, dirty_rows: Opt
         let line = &window.terminal_buffer.lines[line_index];
         let length = line.length.min(columns);
         let y = body_y + visible_row * TERMINAL_LINE_STRIDE;
-        surface.fill_rect(Rect::new(body_x, y, body_width, TERMINAL_LINE_STRIDE), TERMINAL_BACKGROUND);
+        surface.fill_rect(
+            Rect::new(body_x, y, body_width, TERMINAL_LINE_STRIDE),
+            TERMINAL_BACKGROUND,
+        );
         if length != 0 {
             let color = (
                 ((line.color >> 16) & 0xff) as u8,
@@ -623,12 +611,15 @@ fn terminal_damage(window: TerminalDamageInfo, rows: Option<(usize, usize)>) -> 
     if visible_rows == 0 || body_width == 0 || body_height == 0 {
         return None;
     }
-    let first_visible = window.line_count.saturating_sub(
-        visible_rows.saturating_add(window.scrollback_offset),
-    );
+    let first_visible = window
+        .line_count
+        .saturating_sub(visible_rows.saturating_add(window.scrollback_offset));
     let (start, end) = match rows {
         None => return Some(Rect::new(body_x, body_y, body_width, body_height)),
-        Some((start, end)) => (start.max(first_visible), end.min(first_visible + visible_rows - 1)),
+        Some((start, end)) => (
+            start.max(first_visible),
+            end.min(first_visible + visible_rows - 1),
+        ),
     };
     if start > end {
         return None;
@@ -729,11 +720,7 @@ pub(super) fn render_window_area(owner: u64, id: u32, local_damage: Rect) {
         local_damage.height,
     );
     let (active, cursor) = (gui.active, gui.cursor);
-    refresh_compositor_layers_with_damage(
-        &mut compositor,
-        &gui,
-        Some((id, local_damage)),
-    );
+    refresh_compositor_layers_with_damage(&mut compositor, &gui, Some((id, local_damage)));
     compositor.mark_damage(damage);
     drop(gui);
     let batch = compositor.compose(DESKTOP);
@@ -976,13 +963,7 @@ pub(super) fn draw_cursor_locked((x, y): (i32, i32)) {
     if x < 0 || y < 0 {
         return;
     }
-    framebuffer::draw_bitmap(
-        x as usize,
-        y as usize,
-        POINTER_WIDTH,
-        &POINTER_ROWS,
-        TEXT,
-    );
+    framebuffer::draw_bitmap(x as usize, y as usize, POINTER_WIDTH, &POINTER_ROWS, TEXT);
 }
 
 pub(super) fn append_cursor_damage(

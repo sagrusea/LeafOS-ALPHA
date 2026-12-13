@@ -6,7 +6,23 @@ pub const STDIN: usize = 0;
 pub const STDOUT: usize = 1;
 pub const STDERR: usize = 2;
 pub const MAX_FDS: usize = 16;
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
 const PIPE_CAPACITY: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenError {
+    InvalidPath,
+    NotFound,
+    Io,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekError {
+    Invalid,
+    Io,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadError {
@@ -30,8 +46,10 @@ pub struct FileWrite {
 }
 
 pub struct FileRead {
-    contents: Vec<u8>,
-    offset: usize,
+    inode: u32,
+    offset: u64,
+    #[cfg(test)]
+    test_contents: Option<Vec<u8>>,
 }
 
 pub enum FileDescriptor {
@@ -151,23 +169,92 @@ pub fn create_file_write(path: &str) -> Result<FileDescriptor, ()> {
     }))))
 }
 
-pub fn create_file_read(path: &str) -> Result<FileDescriptor, ()> {
-    let contents = crate::fs::ext2::read_file_vec(path, 1024 * 1024)
-        .map_err(|_| ())?
-        .ok_or(())?;
+pub fn open_file_read(path: &str) -> Result<FileDescriptor, OpenError> {
+    let inode = crate::fs::ext2::open_read_only(path).map_err(|error| match error {
+        crate::fs::ext2::Ext2Error::InvalidPath => OpenError::InvalidPath,
+        crate::fs::ext2::Ext2Error::NotFound => OpenError::NotFound,
+        _ => OpenError::Io,
+    })?;
     Ok(FileDescriptor::FileRead(Arc::new(Mutex::new(FileRead {
-        contents,
+        inode,
         offset: 0,
+        #[cfg(test)]
+        test_contents: None,
     }))))
+}
+
+pub fn create_file_read(path: &str) -> Result<FileDescriptor, ()> {
+    open_file_read(path).map_err(|_| ())
 }
 
 pub fn close(descriptor: FileDescriptor) {
     drop(descriptor);
 }
 
+#[cfg(test)]
+pub(crate) fn test_file_read_descriptor(contents: Vec<u8>) -> FileDescriptor {
+    FileDescriptor::FileRead(Arc::new(Mutex::new(FileRead {
+        inode: 0,
+        offset: 0,
+        test_contents: Some(contents),
+    })))
+}
+
+fn compute_seek_offset(
+    current: u64,
+    offset: i64,
+    whence: u64,
+    file_size: u64,
+) -> Result<u64, SeekError> {
+    let base: i128 = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => i128::from(current),
+        SEEK_END => i128::from(file_size),
+        _ => return Err(SeekError::Invalid),
+    };
+    let next = base + i128::from(offset);
+    if next < 0 || next > i64::MAX as i128 {
+        return Err(SeekError::Invalid);
+    }
+    Ok(next as u64)
+}
+
+pub fn seek(descriptor: &FileDescriptor, offset: i64, whence: u64) -> Result<u64, SeekError> {
+    match descriptor {
+        FileDescriptor::FileRead(file) => {
+            let mut file = file.lock();
+            #[cfg(test)]
+            if let Some(contents) = file.test_contents.as_ref() {
+                let next_offset =
+                    compute_seek_offset(file.offset, offset, whence, contents.len() as u64)?;
+                file.offset = next_offset;
+                return Ok(next_offset);
+            }
+            let file_size = match whence {
+                SEEK_SET | SEEK_CUR => 0,
+                SEEK_END => {
+                    crate::fs::ext2::file_size_by_inode(file.inode).map_err(|_| SeekError::Io)?
+                }
+                _ => return Err(SeekError::Invalid),
+            };
+            let next_offset = compute_seek_offset(file.offset, offset, whence, file_size)?;
+            file.offset = next_offset;
+            Ok(next_offset)
+        }
+        FileDescriptor::Stdin
+        | FileDescriptor::Console
+        | FileDescriptor::PipeRead(_)
+        | FileDescriptor::PipeWrite(_)
+        | FileDescriptor::FileWrite(_) => Err(SeekError::Invalid),
+    }
+}
+
 pub fn read(descriptor: &FileDescriptor, output: &mut [u8]) -> Result<usize, ReadError> {
     match descriptor {
         FileDescriptor::Stdin => {
+            if output.is_empty() {
+                return Ok(0);
+            }
             let count = crate::drivers::input::read_available(output);
             if count == 0 {
                 Err(ReadError::WouldBlock)
@@ -176,6 +263,9 @@ pub fn read(descriptor: &FileDescriptor, output: &mut [u8]) -> Result<usize, Rea
             }
         }
         FileDescriptor::PipeRead(pipe) => {
+            if output.is_empty() {
+                return Ok(0);
+            }
             let mut pipe = pipe.lock();
             if pipe.length == 0 && pipe.writers != 0 {
                 Err(ReadError::WouldBlock)
@@ -184,11 +274,24 @@ pub fn read(descriptor: &FileDescriptor, output: &mut [u8]) -> Result<usize, Rea
             }
         }
         FileDescriptor::FileRead(file) => {
+            if output.is_empty() {
+                return Ok(0);
+            }
             let mut file = file.lock();
-            let remaining = &file.contents[file.offset..];
-            let count = output.len().min(remaining.len());
-            output[..count].copy_from_slice(&remaining[..count]);
-            file.offset += count;
+            #[cfg(test)]
+            if let Some(contents) = file.test_contents.as_ref() {
+                let start = usize::try_from(file.offset)
+                    .unwrap_or(usize::MAX)
+                    .min(contents.len());
+                let remaining = &contents[start..];
+                let count = output.len().min(remaining.len());
+                output[..count].copy_from_slice(&remaining[..count]);
+                file.offset += count as u64;
+                return Ok(count);
+            }
+            let (count, _) = crate::fs::ext2::read_inode_at(file.inode, file.offset, output)
+                .map_err(|_| ReadError::Io)?;
+            file.offset = file.offset.checked_add(count as u64).ok_or(ReadError::Io)?;
             Ok(count)
         }
         FileDescriptor::Console | FileDescriptor::PipeWrite(_) | FileDescriptor::FileWrite(_) => {
@@ -313,12 +416,99 @@ mod tests {
     #[test_case]
     fn file_read_descriptor_returns_contents_then_eof() {
         let descriptor = FileDescriptor::FileRead(Arc::new(Mutex::new(FileRead {
-            contents: b"abc".to_vec(),
+            inode: 0,
             offset: 0,
+            test_contents: Some(b"abc".to_vec()),
         })));
         let mut output = [0; 4];
         assert_eq!(read(&descriptor, &mut output), Ok(3));
         assert_eq!(&output[..3], b"abc");
         assert_eq!(read(&descriptor, &mut output), Ok(0));
+    }
+
+    #[test_case]
+    fn file_read_descriptor_supports_bounded_streaming_and_seek() {
+        let data: Vec<u8> = (0..10_000usize).map(|index| (index % 251) as u8).collect();
+        let descriptor = FileDescriptor::FileRead(Arc::new(Mutex::new(FileRead {
+            inode: 0,
+            offset: 0,
+            test_contents: Some(data.clone()),
+        })));
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let count = read(&descriptor, &mut chunk).expect("bounded read");
+            if count == 0 {
+                break;
+            }
+            collected.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(collected, data);
+
+        assert_eq!(seek(&descriptor, 5000, SEEK_SET), Ok(5000));
+        assert_eq!(seek(&descriptor, -100, SEEK_CUR), Ok(4900));
+        let mut slice = [0u8; 4];
+        assert_eq!(read(&descriptor, &mut slice), Ok(4));
+        assert_eq!(&slice, &data[4900..4904]);
+
+        assert_eq!(seek(&descriptor, -2, SEEK_END), Ok(9998));
+        assert_eq!(read(&descriptor, &mut slice), Ok(2));
+        assert_eq!(&slice[..2], &data[9998..10_000]);
+        assert_eq!(read(&descriptor, &mut slice), Ok(0));
+
+        assert_eq!(seek(&descriptor, -1, SEEK_SET), Err(SeekError::Invalid));
+        assert_eq!(seek(&descriptor, 0, 99), Err(SeekError::Invalid));
+        assert_eq!(
+            seek(&FileDescriptor::Console, 0, SEEK_SET),
+            Err(SeekError::Invalid)
+        );
+    }
+
+    #[test_case]
+    fn file_read_descriptor_handles_empty_reads_past_eof_seek_and_invalid_operations() {
+        let first = test_file_read_descriptor(b"abcdef".to_vec());
+        let second = test_file_read_descriptor(b"abcdef".to_vec());
+
+        // Empty read does not advance offset.
+        assert_eq!(read(&first, &mut []), Ok(0));
+        assert_eq!(seek(&first, 0, SEEK_CUR), Ok(0));
+        let mut buf = [0u8; 2];
+        assert_eq!(read(&first, &mut buf), Ok(2));
+        assert_eq!(&buf, b"ab");
+        assert_eq!(read(&first, &mut []), Ok(0));
+        assert_eq!(seek(&first, 0, SEEK_CUR), Ok(2));
+
+        // Independent open descriptors keep independent offsets.
+        assert_eq!(seek(&second, 0, SEEK_CUR), Ok(0));
+        assert_eq!(read(&second, &mut buf), Ok(2));
+        assert_eq!(&buf, b"ab");
+
+        // Seeking past EOF succeeds and subsequent reads report EOF (0).
+        assert_eq!(seek(&first, 10, SEEK_SET), Ok(10));
+        assert_eq!(seek(&first, 0, SEEK_CUR), Ok(10));
+        assert_eq!(read(&first, &mut buf), Ok(0));
+        assert_eq!(seek(&first, 4, SEEK_END), Ok(10));
+        assert_eq!(read(&first, &mut buf), Ok(0));
+
+        // Overflowing i64::MAX fails cleanly without mutating offset.
+        assert_eq!(seek(&first, i64::MAX, SEEK_SET), Ok(i64::MAX as u64));
+        assert_eq!(seek(&first, 1, SEEK_CUR), Err(SeekError::Invalid));
+        assert_eq!(seek(&first, i64::MAX, SEEK_END), Err(SeekError::Invalid));
+        assert_eq!(seek(&first, 0, SEEK_CUR), Ok(i64::MAX as u64));
+
+        // Non-seekable descriptors and writing to a read-only file descriptor fail.
+        let (pipe_read, pipe_write) = create_pipe().expect("create pipe");
+        assert_eq!(
+            seek(&FileDescriptor::Stdin, 0, SEEK_SET),
+            Err(SeekError::Invalid)
+        );
+        assert_eq!(seek(&pipe_read, 0, SEEK_SET), Err(SeekError::Invalid));
+        assert_eq!(seek(&pipe_write, 0, SEEK_SET), Err(SeekError::Invalid));
+        assert_eq!(write(&first, b"x"), Err(WriteError::Invalid));
+
+        close(pipe_read);
+        close(pipe_write);
+        close(first);
+        close(second);
     }
 }

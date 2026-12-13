@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 pub mod heap;
 
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
-const PAGE_SIZE: u64 = 4096;
+pub const PAGE_SIZE: u64 = 4096;
 const PAGE_MASK: u64 = PAGE_SIZE - 1;
 const IA32_PAT: u32 = 0x277;
 const WC_PAT_INDEX: u32 = 7;

@@ -3,8 +3,8 @@
 //! Surfaces use a stable RGBA byte layout. The framebuffer driver is the only
 //! layer that converts this layout into the GOP's native pixel byte order.
 
-use alloc::vec::Vec;
 use crate::framebuffer::font::get_glyph_coverage;
+use alloc::vec::Vec;
 
 pub(super) const MAX_DAMAGE_RECTS: usize = 32;
 const PIXEL_BYTES: usize = 4;
@@ -19,7 +19,12 @@ pub(super) struct Rect {
 
 impl Rect {
     pub(super) const fn new(x: usize, y: usize, width: usize, height: usize) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     pub(super) fn is_empty(self) -> bool {
@@ -83,10 +88,7 @@ impl DamageBatch {
         self.length == 0
     }
 
-    pub(super) fn copy_rects(
-        &self,
-        output: &mut [(usize, usize, usize, usize)],
-    ) -> usize {
+    pub(super) fn copy_rects(&self, output: &mut [(usize, usize, usize, usize)]) -> usize {
         let mut copied = 0;
         for rect in self.iter().take(output.len()) {
             output[copied] = (rect.x, rect.y, rect.width, rect.height);
@@ -184,14 +186,20 @@ impl Surface {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(byte_len).ok()?;
         pixels.resize(byte_len, 0);
-        Some(Self { width, height, pixels })
+        Some(Self {
+            width,
+            height,
+            pixels,
+        })
     }
 
     fn resize(&mut self, width: usize, height: usize) -> bool {
         if width == self.width && height == self.height {
             return true;
         }
-        let Some(byte_len) = width.checked_mul(height).and_then(|n| n.checked_mul(PIXEL_BYTES))
+        let Some(byte_len) = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(PIXEL_BYTES))
         else {
             return false;
         };
@@ -244,7 +252,9 @@ impl Surface {
 
     pub(super) fn draw_text(&mut self, x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) {
         for (index, byte) in text.iter().copied().enumerate() {
-            let Some(origin_x) = index.checked_mul(9).and_then(|offset| x.checked_add(offset))
+            let Some(origin_x) = index
+                .checked_mul(9)
+                .and_then(|offset| x.checked_add(offset))
             else {
                 break;
             };
@@ -277,14 +287,10 @@ impl Surface {
         let inverse = u16::from(u8::MAX - coverage);
         let coverage = u16::from(coverage);
         let pixels = &mut self.pixels[offset..offset + PIXEL_BYTES];
-        for (destination, source) in pixels[..3]
-            .iter_mut()
-            .zip([color.0, color.1, color.2])
-        {
-            *destination = ((u16::from(source) * coverage
-                + u16::from(*destination) * inverse
-                + 127)
-                / 255) as u8;
+        for (destination, source) in pixels[..3].iter_mut().zip([color.0, color.1, color.2]) {
+            *destination =
+                ((u16::from(source) * coverage + u16::from(*destination) * inverse + 127) / 255)
+                    as u8;
         }
         pixels[3] = 0xff;
     }
@@ -302,10 +308,18 @@ impl Surface {
 
     /// Composite this surface at `(origin_x, origin_y)` into `destination`,
     /// touching only pixels inside the supplied destination-space clip.
-    fn composite_into(&self, destination: &mut Surface, origin_x: usize, origin_y: usize, clip: Rect) {
+    fn composite_into(
+        &self,
+        destination: &mut Surface,
+        origin_x: usize,
+        origin_y: usize,
+        clip: Rect,
+    ) {
         let Some(target) = Rect::new(origin_x, origin_y, self.width, self.height)
             .intersection(clip)
-            .and_then(|rect| rect.intersection(Rect::new(0, 0, destination.width, destination.height)))
+            .and_then(|rect| {
+                rect.intersection(Rect::new(0, 0, destination.width, destination.height))
+            })
         else {
             return;
         };
@@ -318,8 +332,8 @@ impl Surface {
                 ((target.y + row) * destination.width + target.x) * PIXEL_BYTES;
             let row_bytes = target.width * PIXEL_BYTES;
             let source_row = &self.pixels[source_row_start..source_row_start + row_bytes];
-            let destination_row = &mut destination.pixels
-                [destination_row_start..destination_row_start + row_bytes];
+            let destination_row =
+                &mut destination.pixels[destination_row_start..destination_row_start + row_bytes];
             let mut column = 0;
             while column < target.width {
                 let offset = column * PIXEL_BYTES;
@@ -405,42 +419,48 @@ impl Compositor {
             return None;
         }
 
-        let (index, needs_redraw) = if let Some(index) = self.layers.iter().position(|layer| layer.id == id) {
-            let old_bounds = self.layers[index].bounds;
-            let dimensions_changed = old_bounds.width != bounds.width || old_bounds.height != bounds.height;
-            let state_changed = self.layers[index].revision != revision
-                || self.layers[index].focused != focused;
+        let (index, needs_redraw) =
+            if let Some(index) = self.layers.iter().position(|layer| layer.id == id) {
+                let old_bounds = self.layers[index].bounds;
+                let dimensions_changed =
+                    old_bounds.width != bounds.width || old_bounds.height != bounds.height;
+                let state_changed = self.layers[index].revision != revision
+                    || self.layers[index].focused != focused;
 
-            if old_bounds != bounds {
-                self.damage.add(old_bounds, self.screen);
+                if old_bounds != bounds {
+                    self.damage.add(old_bounds, self.screen);
+                    self.damage.add(bounds, self.screen);
+                }
+                if dimensions_changed
+                    && !self.layers[index]
+                        .surface
+                        .resize(bounds.width, bounds.height)
+                {
+                    return None;
+                }
+                self.layers[index].bounds = bounds;
+                self.layers[index].seen = true;
+                self.layers[index].revision = revision;
+                self.layers[index].focused = focused;
+                self.layers[index].z_rank = z_rank;
+                (index, dimensions_changed || state_changed)
+            } else {
+                if self.layers.len() >= super::MAX_WINDOWS {
+                    return None;
+                }
+                let surface = Surface::new(bounds.width, bounds.height)?;
+                self.layers.push(WindowLayer {
+                    id,
+                    bounds,
+                    surface,
+                    seen: true,
+                    revision,
+                    focused,
+                    z_rank,
+                });
                 self.damage.add(bounds, self.screen);
-            }
-            if dimensions_changed && !self.layers[index].surface.resize(bounds.width, bounds.height) {
-                return None;
-            }
-            self.layers[index].bounds = bounds;
-            self.layers[index].seen = true;
-            self.layers[index].revision = revision;
-            self.layers[index].focused = focused;
-            self.layers[index].z_rank = z_rank;
-            (index, dimensions_changed || state_changed)
-        } else {
-            if self.layers.len() >= super::MAX_WINDOWS {
-                return None;
-            }
-            let surface = Surface::new(bounds.width, bounds.height)?;
-            self.layers.push(WindowLayer {
-                id,
-                bounds,
-                surface,
-                seen: true,
-                revision,
-                focused,
-                z_rank,
-            });
-            self.damage.add(bounds, self.screen);
-            (self.layers.len() - 1, true)
-        };
+                (self.layers.len() - 1, true)
+            };
         let layer = &mut self.layers[index];
         Some((&mut layer.surface, needs_redraw))
     }
@@ -540,9 +560,15 @@ mod tests {
     fn compositor_repaints_uncovered_pixels_and_respects_z_order() {
         let mut compositor = Compositor::new(8, 8).expect("compositor allocation");
         compositor.begin_scene_update();
-        let lower = compositor.upsert_window(1, Rect::new(1, 1, 5, 5), 1, false, 0).expect("lower surface").0;
+        let lower = compositor
+            .upsert_window(1, Rect::new(1, 1, 5, 5), 1, false, 0)
+            .expect("lower surface")
+            .0;
         lower.fill_rect(Rect::new(0, 0, 5, 5), (255, 0, 0));
-        let upper = compositor.upsert_window(2, Rect::new(3, 3, 4, 4), 1, false, 1).expect("upper surface").0;
+        let upper = compositor
+            .upsert_window(2, Rect::new(3, 3, 4, 4), 1, false, 1)
+            .expect("upper surface")
+            .0;
         upper.fill_rect(Rect::new(0, 0, 4, 4), (0, 0, 255));
         upper.pixels[..4].copy_from_slice(&[0, 255, 0, 128]);
         compositor.finish_scene_update();
@@ -551,7 +577,12 @@ mod tests {
         assert_eq!(batch.iter().collect::<Vec<_>>(), [Rect::new(0, 0, 8, 8)]);
         let pixel_at = |pixels: &[u8], x: usize, y: usize| {
             let offset = (y * 8 + x) * 4;
-            [pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]]
+            [
+                pixels[offset],
+                pixels[offset + 1],
+                pixels[offset + 2],
+                pixels[offset + 3],
+            ]
         };
         let pixels = compositor.output().pixels();
         assert_eq!(pixel_at(pixels, 2, 2), [255, 0, 0, 255]);
@@ -560,16 +591,24 @@ mod tests {
         assert_eq!(pixel_at(pixels, 0, 0), [0, 0, 0, 255]);
 
         compositor.begin_scene_update();
-        assert!(!compositor
-            .upsert_window(1, Rect::new(1, 1, 5, 5), 1, false, 0)
+        assert!(
+            !compositor
+                .upsert_window(1, Rect::new(1, 1, 5, 5), 1, false, 0)
+                .unwrap()
+                .1
+        );
+        let upper = compositor
+            .upsert_window(2, Rect::new(3, 3, 4, 4), 2, false, 1)
             .unwrap()
-            .1);
-        let upper = compositor.upsert_window(2, Rect::new(3, 3, 4, 4), 2, false, 1).unwrap().0;
+            .0;
         upper.clear_transparent();
         compositor.finish_scene_update();
         compositor.mark_damage(Rect::new(3, 3, 4, 4));
         compositor.compose((0, 0, 0));
-        assert_eq!(pixel_at(compositor.output().pixels(), 4, 4), [255, 0, 0, 255]);
+        assert_eq!(
+            pixel_at(compositor.output().pixels(), 4, 4),
+            [255, 0, 0, 255]
+        );
     }
     #[test_case]
     fn moving_a_window_reuses_its_surface_and_damages_old_and_new_bounds() {
@@ -598,7 +637,12 @@ mod tests {
         let pixels = compositor.output().pixels();
         let pixel_at = |x: usize| {
             let offset = (2 * 40 + x) * 4;
-            [pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]]
+            [
+                pixels[offset],
+                pixels[offset + 1],
+                pixels[offset + 2],
+                pixels[offset + 3],
+            ]
         };
         assert_eq!(pixel_at(2), [0, 0, 0, 255]);
         assert_eq!(pixel_at(21), [10, 20, 30, 255]);
@@ -631,5 +675,4 @@ mod tests {
         let rects: Vec<_> = batch.iter().collect();
         assert_eq!(rects, [Rect::new(0, 0, 65, 1)]);
     }
-
 }

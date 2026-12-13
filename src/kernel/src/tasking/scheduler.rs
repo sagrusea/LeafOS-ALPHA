@@ -1,5 +1,5 @@
 use crate::arch::user::{UserContext, UserContextError};
-use crate::mm::{self, AddressSpace};
+use crate::mm::{self, AddressSpace, PAGE_SIZE};
 #[cfg(test)]
 use crate::serial_println;
 use crate::sync::Mutex;
@@ -182,6 +182,12 @@ struct UserTask {
     address_space: AddressSpace,
     context: UserContext,
     syscall_user_rsp: u64,
+    // Memory tracking for dynamic allocations
+    dynamic_pages: usize,
+    // Per-task memory limit (0 = unlimited)
+    memory_limit: usize,
+    // Configured user stack size
+    user_stack_size: usize,
 }
 
 fn save_current_user_rsp(scheduler: &mut Scheduler, current: usize) {
@@ -327,6 +333,7 @@ impl RunQueue {
         parent_fds: Option<[Option<FileDescriptor>; MAX_FDS]>,
         fd_mappings: &[FdMapping],
         fd_closes: &[usize],
+        user_stack_size: usize,
     ) -> Result<TaskId, SchedulerError> {
         self.check_spawn_capacity()?;
         let next_id = self
@@ -354,6 +361,9 @@ impl RunQueue {
                 address_space,
                 context,
                 syscall_user_rsp: 0,
+                dynamic_pages: 0,
+                memory_limit: 0,
+                user_stack_size,
             }),
             _stack: Some(stack),
             stack_top: Some(stack_top),
@@ -962,6 +972,8 @@ pub enum SchedulerError {
     AddressSpaceCleanup,
     TaskIdExhausted,
     InvalidFd,
+    InvalidPath,
+    FileNotFound,
     WouldBlock,
     BrokenPipe,
     Io,
@@ -1378,6 +1390,7 @@ pub fn spawn_user_with_arguments_and_fds(
         argument_vector,
         fd_mappings,
         fd_closes,
+        crate::tasking::user_program::USER_STACK_SIZE,
     )
 }
 
@@ -1390,6 +1403,7 @@ pub fn spawn_user_with_name_and_arguments_and_fds(
     argument_vector: VirtAddr,
     fd_mappings: &[FdMapping],
     fd_closes: &[usize],
+    user_stack_size: usize,
 ) -> Result<TaskId, SchedulerError> {
     let mut address_space = Some(address_space);
     let context = match UserContext::for_address_space_with_arguments(
@@ -1423,6 +1437,7 @@ pub fn spawn_user_with_name_and_arguments_and_fds(
             parent_fds,
             fd_mappings,
             fd_closes,
+            user_stack_size,
         ),
         Err(error) => Err(error),
     };
@@ -1945,10 +1960,7 @@ pub fn validate_current_user_range(
 }
 
 /// Copy a bounded syscall argument out of the currently running user task.
-pub fn copy_from_current_user(
-    address: u64,
-    output: &mut [u8],
-) -> Result<(), mm::UserMemoryError> {
+pub fn copy_from_current_user(address: u64, output: &mut [u8]) -> Result<(), mm::UserMemoryError> {
     let scheduler = current_runqueue().lock();
     let task = scheduler
         .current_index(current_runqueue_index())
@@ -2043,24 +2055,19 @@ fn exit_current_with_status_and_group(exit_code: Option<u64>, terminate_group: b
         }
     }
 
-    let (old_context, next_context) = {
+    let (old_context, next_context, mut exit_fds) = {
         let mut scheduler = RUN_QUEUES[cpu_index].lock();
         let current = scheduler
             .current_index(cpu_index)
             .expect("task exit without current task");
         save_current_user_rsp(&mut scheduler, current);
-        scheduler.tasks[current]
+        let task = scheduler.tasks[current]
             .as_mut()
-            .expect("current task slot is empty")
-            .exit_code = exit_code;
-        scheduler.tasks[current]
-            .as_mut()
-            .expect("current task slot is empty")
-            .cleanup_pending = true;
-        scheduler.tasks[current]
-            .as_mut()
-            .expect("current task slot is empty")
-            .switch_pending_cpu = Some(cpu_index);
+            .expect("current task slot is empty");
+        task.exit_code = exit_code;
+        task.cleanup_pending = true;
+        task.switch_pending_cpu = Some(cpu_index);
+        let exit_fds = core::mem::replace(&mut task.fds, core::array::from_fn(|_| None));
         scheduler.wake_parent(current);
 
         match scheduler.transition_current(TaskState::Terminated) {
@@ -2080,8 +2087,11 @@ fn exit_current_with_status_and_group(exit_code: Option<u64>, terminate_group: b
             .as_ref()
             .expect("selected task slot is empty")
             .context as *const CpuContext;
-        (old_context, next_context)
+        (old_context, next_context, exit_fds)
     };
+    if close_task_fds(&mut exit_fds) {
+        wake_all_blocked_tasks();
+    }
     if let Some(parent) = parent_id {
         let _ = wake_task(parent);
     }
@@ -2099,6 +2109,197 @@ pub fn task_state(id: TaskId) -> Result<TaskState, SchedulerError> {
 
 pub fn task_parent(id: TaskId) -> Result<Option<TaskId>, SchedulerError> {
     with_task_queue(id, |_, queue| queue.task(id).map(|task| task.parent))
+}
+
+/// Map pages in the current task's address space.
+/// `addr` is a hint (0 = kernel chooses), `length` must be page-aligned,
+/// `access` specifies the page permissions, `flags` is reserved for future use.
+pub fn mmap_current(
+    addr: u64,
+    length: u64,
+    access: crate::mm::UserPageAccess,
+    _flags: u64,
+) -> Result<u64, SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let cpu_index = current_runqueue_index();
+    let mut scheduler = RUN_QUEUES[cpu_index].lock();
+    let current = scheduler
+        .current_index(cpu_index)
+        .ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    let user = task.user.as_mut().ok_or(SchedulerError::InvalidContext)?;
+
+    // Validate length
+    if length == 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if length & (PAGE_SIZE - 1) != 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+
+    let page_count = (length / PAGE_SIZE) as usize;
+
+    // Check memory limit
+    if user.memory_limit != 0 {
+        let new_total = user.dynamic_pages
+            .checked_add(page_count)
+            .ok_or(SchedulerError::InvalidContext)?;
+        if new_total * PAGE_SIZE as usize > user.memory_limit {
+            return Err(SchedulerError::Full);
+        }
+    }
+
+    // Find a suitable address range
+    let start_page = if addr == 0 {
+        // Kernel chooses: find first available range
+        find_free_user_range(&user.address_space, page_count)?
+    } else {
+        // User provided hint: validate it
+        if addr < crate::mm::USER_SPACE_START || addr >= crate::mm::USER_SPACE_END {
+            return Err(SchedulerError::InvalidContext);
+        }
+        if addr & (PAGE_SIZE - 1) != 0 {
+            return Err(SchedulerError::InvalidContext);
+        }
+        if addr + length > crate::mm::USER_SPACE_END {
+            return Err(SchedulerError::InvalidContext);
+        }
+        let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            x86_64::VirtAddr::new(addr)
+        );
+        // Check for overlaps with existing mappings
+        for i in 0..page_count {
+            let check_page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+                x86_64::VirtAddr::new(addr + i as u64 * PAGE_SIZE)
+            );
+            if user.address_space.user_page_access(check_page).is_some() {
+                return Err(SchedulerError::InvalidState);
+            }
+        }
+        page
+    };
+
+    // Map the pages
+    for i in 0..page_count {
+        let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            x86_64::VirtAddr::new(start_page.start_address().as_u64() + i as u64 * PAGE_SIZE)
+        );
+        user.address_space.map_user_page(page, access)
+            .map_err(|_| SchedulerError::InvalidState)?;
+    }
+
+    user.dynamic_pages += page_count;
+    Ok(start_page.start_address().as_u64())
+}
+
+/// Unmap pages in the current task's address space.
+pub fn munmap_current(addr: u64, length: u64) -> Result<(), SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let cpu_index = current_runqueue_index();
+    let mut scheduler = RUN_QUEUES[cpu_index].lock();
+    let current = scheduler
+        .current_index(cpu_index)
+        .ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    let user = task.user.as_mut().ok_or(SchedulerError::InvalidContext)?;
+
+    if length == 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if addr < crate::mm::USER_SPACE_START || addr >= crate::mm::USER_SPACE_END {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if addr & (PAGE_SIZE - 1) != 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if length & (PAGE_SIZE - 1) != 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if addr + length > crate::mm::USER_SPACE_END {
+        return Err(SchedulerError::InvalidContext);
+    }
+
+    let page_count = (length / PAGE_SIZE) as usize;
+
+    for i in 0..page_count {
+        let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            x86_64::VirtAddr::new(addr + i as u64 * PAGE_SIZE)
+        );
+        user.address_space.unmap_user_page(page)
+            .map_err(|_| SchedulerError::InvalidState)?;
+    }
+
+    user.dynamic_pages = user.dynamic_pages.saturating_sub(page_count);
+    Ok(())
+}
+
+/// Get or set the current task's memory limit.
+/// If `limit` is 0, returns the current limit without changing it.
+/// Otherwise, sets the new limit (must be >= current usage).
+pub fn memory_limit_current(limit: u64) -> Result<u64, SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let cpu_index = current_runqueue_index();
+    let mut scheduler = RUN_QUEUES[cpu_index].lock();
+    let current = scheduler
+        .current_index(cpu_index)
+        .ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    let user = task.user.as_mut().ok_or(SchedulerError::InvalidContext)?;
+
+    let current_limit = user.memory_limit;
+    let current_usage = user.dynamic_pages * PAGE_SIZE as usize;
+
+    if limit == 0 {
+        return Ok(current_limit as u64);
+    }
+
+    if limit < current_usage as u64 {
+        return Err(SchedulerError::InvalidState);
+    }
+
+    user.memory_limit = limit as usize;
+    Ok(current_limit as u64)
+}
+
+/// Find a free range of `page_count` pages in the user address space.
+fn find_free_user_range(
+    address_space: &crate::mm::AddressSpace,
+    page_count: usize,
+) -> Result<x86_64::structures::paging::Page<x86_64::structures::paging::Size4KiB>, SchedulerError> {
+    use x86_64::structures::paging::Page;
+    use x86_64::VirtAddr;
+
+    let mut consecutive_free = 0;
+    let mut candidate_start: Option<Page<x86_64::structures::paging::Size4KiB>> = None;
+
+    let start_addr = crate::mm::USER_SPACE_START;
+    let end_addr = crate::mm::USER_SPACE_END;
+
+    let mut addr = start_addr;
+    while addr + PAGE_SIZE <= end_addr {
+        let page = Page::<x86_64::structures::paging::Size4KiB>::containing_address(VirtAddr::new(addr));
+        if address_space.user_page_access(page).is_none() {
+            if consecutive_free == 0 {
+                candidate_start = Some(page);
+            }
+            consecutive_free += 1;
+            if consecutive_free >= page_count {
+                return candidate_start.ok_or(SchedulerError::InvalidState);
+            }
+        } else {
+            consecutive_free = 0;
+            candidate_start = None;
+        }
+        addr += PAGE_SIZE;
+    }
+
+    Err(SchedulerError::Full)
 }
 
 pub fn read_current_fd(fd_number: usize, output: &mut [u8]) -> Result<usize, SchedulerError> {
@@ -2161,7 +2362,7 @@ pub fn create_file_write_for_current(path: &str) -> Result<usize, SchedulerError
     Ok(file_fd)
 }
 
-pub fn create_file_read_for_current(path: &str) -> Result<usize, SchedulerError> {
+pub fn open_file_read_for_current(path: &str) -> Result<usize, SchedulerError> {
     let _interrupt_guard = InterruptGuard::new();
     let file_fd = {
         let scheduler = current_runqueue().lock();
@@ -2171,7 +2372,11 @@ pub fn create_file_read_for_current(path: &str) -> Result<usize, SchedulerError>
             .ok_or(SchedulerError::UnknownTask)?;
         find_free_fd(&task.fds).ok_or(SchedulerError::Full)?
     };
-    let descriptor = fd::create_file_read(path).map_err(|_| SchedulerError::Io)?;
+    let descriptor = fd::open_file_read(path).map_err(|error| match error {
+        fd::OpenError::InvalidPath => SchedulerError::InvalidPath,
+        fd::OpenError::NotFound => SchedulerError::FileNotFound,
+        fd::OpenError::Io => SchedulerError::Io,
+    })?;
     let mut scheduler = current_runqueue().lock();
     let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
     let task = scheduler.tasks[current]
@@ -2182,6 +2387,145 @@ pub fn create_file_read_for_current(path: &str) -> Result<usize, SchedulerError>
     }
     task.fds[file_fd] = Some(descriptor);
     Ok(file_fd)
+}
+
+pub fn create_file_read_for_current(path: &str) -> Result<usize, SchedulerError> {
+    open_file_read_for_current(path).map_err(|error| match error {
+        SchedulerError::Full | SchedulerError::NotStarted | SchedulerError::UnknownTask => error,
+        _ => SchedulerError::Io,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn install_current_test_fd(descriptor: FileDescriptor) -> Result<usize, SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let mut scheduler = current_runqueue().lock();
+    let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    let file_fd = find_free_fd(&task.fds).ok_or(SchedulerError::Full)?;
+    task.fds[file_fd] = Some(descriptor);
+    Ok(file_fd)
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_user_task<R>(
+    initial_fds: &[(usize, FileDescriptor)],
+    operation: impl FnOnce() -> R,
+) -> R {
+    use crate::mm::UserPageAccess;
+    use x86_64::structures::paging::Page;
+
+    let mut address_space = mm::create_address_space().expect("create test user address space");
+    let code_page = Page::containing_address(VirtAddr::new(mm::USER_SPACE_START + 0x1000));
+    let data_page_0 = Page::containing_address(VirtAddr::new(mm::USER_SPACE_START + 0x2000));
+    let data_page_1 = Page::containing_address(VirtAddr::new(mm::USER_SPACE_START + 0x3000));
+    address_space
+        .map_user_page(code_page, UserPageAccess::ReadExecute)
+        .expect("map test code page");
+    address_space
+        .map_user_page(data_page_0, UserPageAccess::ReadWrite)
+        .expect("map first test data page");
+    address_space
+        .map_user_page(data_page_1, UserPageAccess::ReadWrite)
+        .expect("map second test data page");
+
+    let context = UserContext::for_address_space(
+        &address_space,
+        VirtAddr::new(mm::USER_SPACE_START + 0x1000),
+        VirtAddr::new(mm::USER_SPACE_START + 0x4000),
+    )
+    .expect("validate test user context");
+
+    let mut fds = fd::initial_table();
+    for (slot, descriptor) in initial_fds {
+        fds[*slot] = Some(descriptor.clone());
+    }
+
+    let _interrupt_guard = InterruptGuard::new();
+    let id = allocate_task_id().expect("allocate test user task id");
+    {
+        let mut scheduler = RUN_QUEUES[0].lock();
+        assert!(
+            scheduler.current.is_none(),
+            "test user harness requires idle runqueue"
+        );
+        assert!(
+            scheduler.tasks[0].is_none(),
+            "test user harness requires free slot 0"
+        );
+        scheduler.tasks[0] = Some(Task {
+            id,
+            name: task_name_from_bytes(b"test user"),
+            parent: None,
+            state: TaskState::Running,
+            exit_code: None,
+            context: CpuContext::empty(),
+            entry: None,
+            user: Some(UserTask {
+                address_space,
+                context,
+                syscall_user_rsp: 0,
+            }),
+            _stack: None,
+            stack_top: None,
+            wake_at: None,
+            is_idle: false,
+            kill_pending: false,
+            wake_pending: false,
+            waiting_for_child: false,
+            auto_reap: false,
+            switch_pending_cpu: None,
+            cleanup_pending: false,
+            reaping: false,
+            cpu_affinity: None,
+            fds,
+        });
+        scheduler.current = Some(0);
+        let user = scheduler.tasks[0]
+            .as_ref()
+            .and_then(|task| task.user.as_ref())
+            .expect("test user task missing");
+        unsafe { user.address_space.activate() }.expect("activate test user address space");
+    }
+
+    let result = operation();
+
+    unsafe { mm::activate_kernel_address_space() }.expect("restore kernel address space");
+    let mut removed_task = {
+        let mut scheduler = RUN_QUEUES[0].lock();
+        scheduler.current = None;
+        scheduler.tasks[0].take()
+    };
+    if let Some(task) = removed_task.as_mut() {
+        close_task_fds(&mut task.fds);
+        if let Some(mut user) = task.user.take() {
+            user.address_space
+                .destroy()
+                .expect("destroy test user address space");
+        }
+    }
+    drop(removed_task);
+    result
+}
+
+pub fn seek_current_fd(fd_number: usize, offset: i64, whence: u64) -> Result<u64, SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let scheduler = current_runqueue().lock();
+    let task = scheduler
+        .current_index(current_runqueue_index())
+        .and_then(|index| scheduler.tasks[index].as_ref())
+        .ok_or(SchedulerError::NotStarted)?;
+    let descriptor = task
+        .fds
+        .get(fd_number)
+        .and_then(Option::as_ref)
+        .ok_or(SchedulerError::InvalidFd)?;
+    fd::seek(descriptor, offset, whence).map_err(|error| match error {
+        fd::SeekError::Invalid => SchedulerError::InvalidFd,
+        fd::SeekError::Io => SchedulerError::Io,
+    })
 }
 
 pub fn create_pipe_for_current() -> Result<(usize, usize), SchedulerError> {
@@ -2502,10 +2846,8 @@ fn process_deferred_cleanup() {
         }
         let (cleanup_tasks, reap_tasks) = {
             let mut scheduler = runqueue.lock();
-            let mut cleanup_tasks: [Option<(
-                TaskId,
-                [Option<FileDescriptor>; MAX_FDS],
-            )>; PER_CORE_MAX_TASKS] = core::array::from_fn(|_| None);
+            let mut cleanup_tasks: [Option<(TaskId, [Option<FileDescriptor>; MAX_FDS])>;
+                PER_CORE_MAX_TASKS] = core::array::from_fn(|_| None);
             let mut cleanup_count = 0;
             let mut reap_tasks = [None; PER_CORE_MAX_TASKS];
             let mut reap_count = 0;
@@ -2521,10 +2863,8 @@ fn process_deferred_cleanup() {
                         .as_mut()
                         .expect("cleanup task disappeared");
                     task.cleanup_pending = false;
-                    let descriptors = core::mem::replace(
-                        &mut task.fds,
-                        core::array::from_fn(|_| None),
-                    );
+                    let descriptors =
+                        core::mem::replace(&mut task.fds, core::array::from_fn(|_| None));
                     cleanup_tasks[cleanup_count] = Some((task.id, descriptors));
                     cleanup_count += 1;
                 }
@@ -3287,7 +3627,10 @@ fn task_fd_cleanup_closes_pipe_writers_and_returns_eof() {
     fds[3] = Some(writer);
     let mut buffer = [0; 1];
 
-    assert_eq!(fd::read(&reader, &mut buffer), Err(fd::ReadError::WouldBlock));
+    assert_eq!(
+        fd::read(&reader, &mut buffer),
+        Err(fd::ReadError::WouldBlock)
+    );
     assert_eq!(fd::write(fds[3].as_ref().unwrap(), b"x"), Ok(1));
     assert!(close_task_fds(&mut fds));
     assert_eq!(fd::read(&reader, &mut buffer), Ok(1));
@@ -3643,4 +3986,216 @@ fn scheduler_sleep_ticks_switches_tasks_and_resumes_after_deadline() {
     // Release the global scheduler slots for later tests.
     reap_terminated(sleeper).expect("reap sleeping task");
     reap_terminated(other).expect("reap second task");
+}
+
+#[cfg(test)]
+static FD_TEST_TASK_A_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static FD_TEST_TASK_B_OBSERVED_ISOLATION: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static FD_TEST_CLEANUP_PIPE: Mutex<Option<FileDescriptor>> = Mutex::new(None);
+#[cfg(test)]
+static FD_TEST_CLEANUP_FILE: Mutex<Option<FileDescriptor>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fd_isolation_task_a() {
+    let data: Vec<u8> = (0..10_000usize).map(|index| (index % 251) as u8).collect();
+    let fd_num = install_current_test_fd(fd::test_file_read_descriptor(data.clone()))
+        .expect("install file descriptor in task A");
+    assert_eq!(fd_num, 3);
+
+    // Yield before finishing so task B runs concurrently and checks FD isolation.
+    yield_now().expect("yield from task A to task B");
+
+    // Chunked read > 4096 bytes.
+    let mut collected = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let count = read_current_fd(fd_num, &mut chunk).expect("chunked read in task A");
+        if count == 0 {
+            break;
+        }
+        collected.extend_from_slice(&chunk[..count]);
+    }
+    assert_eq!(collected, data);
+
+    // Seek + offset tracking + EOF.
+    assert_eq!(seek_current_fd(fd_num, 5000, fd::SEEK_SET), Ok(5000));
+    assert_eq!(seek_current_fd(fd_num, -100, fd::SEEK_CUR), Ok(4900));
+    let mut slice = [0u8; 4];
+    assert_eq!(read_current_fd(fd_num, &mut slice), Ok(4));
+    assert_eq!(&slice, &data[4900..4904]);
+    assert_eq!(seek_current_fd(fd_num, -2, fd::SEEK_END), Ok(9998));
+    assert_eq!(read_current_fd(fd_num, &mut slice), Ok(2));
+    assert_eq!(&slice[..2], &data[9998..10_000]);
+    assert_eq!(read_current_fd(fd_num, &mut slice), Ok(0));
+
+    // Invalid FDs and closed FD handling.
+    assert_eq!(
+        read_current_fd(MAX_FDS, &mut slice),
+        Err(SchedulerError::InvalidFd)
+    );
+    assert_eq!(
+        seek_current_fd(MAX_FDS, 0, fd::SEEK_SET),
+        Err(SchedulerError::InvalidFd)
+    );
+    assert_eq!(close_current_fd(MAX_FDS), Err(SchedulerError::InvalidFd));
+    assert_eq!(close_current_fd(fd_num), Ok(()));
+    assert_eq!(
+        read_current_fd(fd_num, &mut slice),
+        Err(SchedulerError::InvalidFd)
+    );
+    assert_eq!(
+        seek_current_fd(fd_num, 0, fd::SEEK_SET),
+        Err(SchedulerError::InvalidFd)
+    );
+    assert_eq!(close_current_fd(fd_num), Err(SchedulerError::InvalidFd));
+
+    FD_TEST_TASK_A_DONE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn fd_isolation_task_b() {
+    // Task A's FD 3 must not exist in Task B's FD table.
+    let mut buf = [0u8; 8];
+    assert_eq!(read_current_fd(3, &mut buf), Err(SchedulerError::InvalidFd));
+    assert_eq!(
+        seek_current_fd(3, 0, fd::SEEK_SET),
+        Err(SchedulerError::InvalidFd)
+    );
+
+    // Install independent FileRead + pipe writer in Task B and leave both open on exit.
+    let file_desc = fd::test_file_read_descriptor(b"task-b-data".to_vec());
+    *FD_TEST_CLEANUP_FILE.lock() = Some(file_desc.clone());
+    let file_fd = install_current_test_fd(file_desc).expect("install file in task B");
+    assert_eq!(file_fd, 3);
+    assert_eq!(read_current_fd(file_fd, &mut buf[..4]), Ok(4));
+    assert_eq!(&buf[..4], b"task");
+
+    let (reader, writer) = fd::create_pipe().expect("create cleanup test pipe");
+    *FD_TEST_CLEANUP_PIPE.lock() = Some(reader);
+    let pipe_fd = install_current_test_fd(writer).expect("install pipe writer in task B");
+    assert_eq!(write_current_fd(pipe_fd, b"bye"), Ok(3));
+
+    FD_TEST_TASK_B_OBSERVED_ISOLATION.store(true, Ordering::SeqCst);
+    // Exit without calling close_current_fd; exit cleanup must close both descriptors.
+}
+
+#[test_case]
+fn scheduler_isolates_fds_per_task_and_cleans_up_on_exit() {
+    FD_TEST_TASK_A_DONE.store(false, Ordering::SeqCst);
+    FD_TEST_TASK_B_OBSERVED_ISOLATION.store(false, Ordering::SeqCst);
+    *FD_TEST_CLEANUP_PIPE.lock() = None;
+    *FD_TEST_CLEANUP_FILE.lock() = None;
+
+    let task_a = spawn(fd_isolation_task_a).expect("spawn FD isolation task A");
+    let task_b = spawn(fd_isolation_task_b).expect("spawn FD isolation task B");
+    run_tasks().expect("run FD isolation and cleanup tasks");
+
+    assert!(FD_TEST_TASK_A_DONE.load(Ordering::SeqCst));
+    assert!(FD_TEST_TASK_B_OBSERVED_ISOLATION.load(Ordering::SeqCst));
+
+    // Task B exited without closing its descriptors; exit cleanup must have dropped them.
+    let retained_file = FD_TEST_CLEANUP_FILE
+        .lock()
+        .take()
+        .expect("retained test file handle");
+    match &retained_file {
+        FileDescriptor::FileRead(file) => {
+            assert_eq!(alloc::sync::Arc::strong_count(file), 1);
+        }
+        _ => unreachable!(),
+    }
+    drop(retained_file);
+
+    let retained_reader = FD_TEST_CLEANUP_PIPE
+        .lock()
+        .take()
+        .expect("retained pipe reader");
+    let mut output = [0u8; 8];
+    assert_eq!(fd::read(&retained_reader, &mut output), Ok(3));
+    assert_eq!(&output[..3], b"bye");
+    assert_eq!(fd::read(&retained_reader, &mut output), Ok(0));
+    drop(retained_reader);
+
+    reap_terminated(task_a).expect("reap FD isolation task A");
+    reap_terminated(task_b).expect("reap FD isolation task B");
+}
+
+#[test_case]
+fn scheduler_enforces_max_fds_and_deferred_termination_cleanup() {
+    let mut scheduler = Scheduler::new();
+    let first = scheduler
+        .create_task(CpuContext::empty())
+        .expect("create first task");
+    let second = scheduler
+        .create_task(CpuContext::empty())
+        .expect("create second task");
+
+    let file_a = fd::test_file_read_descriptor(b"alpha".to_vec());
+    let file_b = fd::test_file_read_descriptor(b"beta".to_vec());
+    let file_a_arc = match &file_a {
+        FileDescriptor::FileRead(file) => file.clone(),
+        _ => unreachable!(),
+    };
+    let (reader, writer) = fd::create_pipe().expect("create pipe");
+
+    {
+        let task_one = scheduler.task_mut_by_id(first).expect("find first task");
+        task_one.fds[3] = Some(file_a);
+        task_one.fds[4] = Some(writer);
+        for slot in 5..MAX_FDS {
+            assert_eq!(find_free_fd(&task_one.fds), Some(slot));
+            task_one.fds[slot] = Some(fd::test_file_read_descriptor(Vec::new()));
+        }
+        assert_eq!(find_free_fd(&task_one.fds), None);
+    }
+
+    // Second task has an independent FD table and independent FileRead offset.
+    {
+        let task_two = scheduler.task_mut_by_id(second).expect("find second task");
+        assert!(task_two.fds[3].is_none());
+        task_two.fds[3] = Some(file_b);
+        let mut one_byte = [0u8; 1];
+        assert_eq!(
+            fd::read(task_two.fds[3].as_ref().unwrap(), &mut one_byte),
+            Ok(1)
+        );
+        assert_eq!(one_byte[0], b'b');
+        assert_eq!(
+            fd::seek(
+                scheduler.task(first).unwrap().fds[3].as_ref().unwrap(),
+                0,
+                fd::SEEK_CUR
+            ),
+            Ok(0)
+        );
+    }
+
+    // Cloexec-style fd_closes drops non-standard FDs in a child without touching the parent's.
+    let mut child_fds = scheduler.task(first).unwrap().fds.clone();
+    assert_eq!(alloc::sync::Arc::strong_count(&file_a_arc), 3);
+    apply_fd_mappings(&mut child_fds, &[], &[3, 4]).expect("close non-standard FDs in child");
+    assert!(child_fds[3].is_none());
+    assert!(child_fds[4].is_none());
+    assert_eq!(alloc::sync::Arc::strong_count(&file_a_arc), 2);
+    close_task_fds(&mut child_fds);
+
+    // Terminating a non-running task and running close_task_fds drops remaining descriptors.
+    assert_eq!(scheduler.start(), Ok(first));
+    assert_eq!(scheduler.yield_current(), Ok(second));
+    assert_eq!(scheduler.terminate_task(first, 0), Ok(()));
+    let terminated = scheduler
+        .task_mut_by_id(first)
+        .expect("find terminated task");
+    assert!(terminated.cleanup_pending);
+    assert!(close_task_fds(&mut terminated.fds));
+    assert_eq!(alloc::sync::Arc::strong_count(&file_a_arc), 1);
+    assert_eq!(fd::read(&reader, &mut [0u8; 1]), Ok(0));
+    assert_eq!(scheduler.reap_terminated(first), Ok(()));
+    assert_eq!(
+        scheduler.terminate_current(),
+        Err(SchedulerError::NoRunnableTasks)
+    );
+    assert_eq!(scheduler.reap_terminated(second), Ok(()));
 }

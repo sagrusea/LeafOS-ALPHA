@@ -1,18 +1,10 @@
-use super::{
-    GuiEvent,
-    MAX_WINDOWS,
-    MAX_WINDOW_RECTS,
-    MAX_WINDOW_TEXT,
-    MAX_TEXT_BYTES,
-    TASKBAR_DOCK_GAP,
-    TASKBAR_ITEM_GAP,
-    TASKBAR_ITEM_HEIGHT,
-    TASKBAR_ITEM_WIDTH,
-    TERMINAL_CELL_WIDTH,
-    bottom_dock_bounds,
-};
 use super::events::EventQueue;
 use super::widgets::{TerminalBuffer, TerminalKeyBuffer, WindowRect, WindowText};
+use super::{
+    GuiEvent, MAX_TEXT_BYTES, MAX_WINDOW_RECTS, MAX_WINDOW_TEXT, MAX_WINDOWS, TASKBAR_DOCK_GAP,
+    TASKBAR_ITEM_GAP, TASKBAR_ITEM_HEIGHT, TASKBAR_ITEM_WIDTH, TERMINAL_CELL_WIDTH,
+    bottom_dock_bounds,
+};
 use crate::sync::Mutex;
 use core::sync::atomic::AtomicBool;
 
@@ -95,7 +87,14 @@ impl Window {
         }
     }
 
-    pub(super) fn add_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) -> bool {
+    pub(super) fn add_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        color: (u8, u8, u8),
+    ) -> bool {
         if width == 0
             || height == 0
             || x.saturating_add(width) > self.width
@@ -110,15 +109,12 @@ impl Window {
             height,
             color,
         };
-        if let Some(index) = self.rects[..self.rect_count]
-            .iter()
-            .position(|existing| {
-                existing.x == x
-                    && existing.y == y
-                    && existing.width == width
-                    && existing.height == height
-            })
-        {
+        if let Some(index) = self.rects[..self.rect_count].iter().position(|existing| {
+            existing.x == x
+                && existing.y == y
+                && existing.width == width
+                && existing.height == height
+        }) {
             for next in index + 1..self.rect_count {
                 self.rects[next - 1] = self.rects[next];
             }
@@ -135,7 +131,13 @@ impl Window {
         true
     }
 
-    pub(super) fn add_text(&mut self, x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) -> bool {
+    pub(super) fn add_text(
+        &mut self,
+        x: usize,
+        y: usize,
+        text: &[u8],
+        color: (u8, u8, u8),
+    ) -> bool {
         let pixel_width = text.len().saturating_mul(TERMINAL_CELL_WIDTH);
         if text.is_empty()
             || text.len() > MAX_TEXT_BYTES
@@ -310,7 +312,10 @@ impl GuiState {
             window.maximized = true;
         }
         window.mark_dirty();
-        Some((old_bounds, (window.x, window.y, window.width, window.height)))
+        Some((
+            old_bounds,
+            (window.x, window.y, window.width, window.height),
+        ))
     }
 
     pub(super) fn cycle_focus(&mut self, reverse: bool) -> bool {
@@ -467,7 +472,6 @@ pub(super) fn taskbar_layout(
         .saturating_sub(TASKBAR_ITEM_HEIGHT + TASKBAR_DOCK_GAP);
     Some((start_x, start_y, window_count - item_count, item_count))
 }
-
 
 static GUI: Mutex<GuiState> = Mutex::new(GuiState::new());
 

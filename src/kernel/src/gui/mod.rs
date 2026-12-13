@@ -3,19 +3,19 @@
 
 use backend as framebuffer;
 
-mod compositor;
 mod backend;
+mod compositor;
 mod events;
 mod renderer;
 mod widgets;
 mod window_manager;
 
 pub use events::GuiEvent;
-pub use renderer::refresh_top_bar_if_due;
 pub use renderer::flush_pending_gui_frame;
+pub use renderer::refresh_top_bar_if_due;
 pub use window_manager::Window;
 
-use compositor::{Compositor, DamageBatch, Rect, Surface, MAX_DAMAGE_RECTS};
+use compositor::{Compositor, DamageBatch, MAX_DAMAGE_RECTS, Rect, Surface};
 use renderer::{remove_cursor, render_desktop, render_terminal_rows, render_window_area};
 use widgets::{TerminalBuffer, TerminalKeyBuffer};
 use window_manager::state;
@@ -165,8 +165,7 @@ fn running_taskbar_bounds(
     screen_width: usize,
     screen_height: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    let (x, y, _, count) =
-        window_manager::taskbar_layout(gui, screen_width, screen_height)?;
+    let (x, y, _, count) = window_manager::taskbar_layout(gui, screen_width, screen_height)?;
     Some((
         x,
         y,
@@ -179,9 +178,10 @@ fn dock_button_bounds(
     index: usize,
     dock: (usize, usize, usize, usize),
 ) -> (usize, usize, usize, usize) {
-    let button_width = dock.2.saturating_sub(
-        DOCK_BUTTON_MARGIN * 2 + DOCK_BUTTON_GAP * 3,
-    ) / 4;
+    let button_width = dock
+        .2
+        .saturating_sub(DOCK_BUTTON_MARGIN * 2 + DOCK_BUTTON_GAP * 3)
+        / 4;
     let button_height = 36.min(dock.3);
     let x = dock.0 + DOCK_BUTTON_MARGIN + index * (button_width + DOCK_BUTTON_GAP);
     let y = dock.1 + dock.3.saturating_sub(button_height) / 2;
@@ -388,7 +388,10 @@ pub fn begin_terminal_batch(owner: u64) -> bool {
     {
         return false;
     }
-    if gui.terminal_batch_owner.is_some_and(|batch_owner| batch_owner != owner) {
+    if gui
+        .terminal_batch_owner
+        .is_some_and(|batch_owner| batch_owner != owner)
+    {
         return false;
     }
     gui.terminal_batch_owner = Some(owner);
@@ -474,7 +477,9 @@ pub fn redraw_terminal_input(owner: u64, bytes: &[u8], cursor: usize) -> bool {
         else {
             return false;
         };
-        window.terminal_buffer.redraw_input(bytes, cursor.min(bytes.len()));
+        window
+            .terminal_buffer
+            .redraw_input(bytes, cursor.min(bytes.len()));
         window.mark_dirty();
         active && window.visible
     };
@@ -905,8 +910,8 @@ pub fn show_desktop() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::window_manager::GuiState;
+    use super::*;
 
     #[test_case]
     fn text_block_updates_rows_and_replaces_cleared_lines() {
@@ -1077,7 +1082,7 @@ mod tests {
 
     #[test_case]
     fn dock_shortcut_hitboxes_match_the_centered_dock() {
-        use super::events::{dock_action_at, DockAction};
+        use super::events::{DockAction, dock_action_at};
         let dock = bottom_dock_bounds(1920, 1080);
         assert_eq!(dock, (716, 1008, 488, 56));
         let actions = [

@@ -149,7 +149,6 @@ impl EventQueue {
     }
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DockAction {
     Terminal,
@@ -182,7 +181,12 @@ fn point_in_window_control(window: &super::Window, x: i32, y: i32, index: usize)
     })
 }
 
-pub(super) fn dock_action_at(x: i32, y: i32, screen_width: usize, screen_height: usize) -> Option<DockAction> {
+pub(super) fn dock_action_at(
+    x: i32,
+    y: i32,
+    screen_width: usize,
+    screen_height: usize,
+) -> Option<DockAction> {
     let dock = bottom_dock_bounds(screen_width, screen_height);
     [
         DockAction::Terminal,
@@ -190,11 +194,11 @@ pub(super) fn dock_action_at(x: i32, y: i32, screen_width: usize, screen_height:
         DockAction::Info,
         DockAction::Calculator,
     ]
-        .into_iter()
-        .enumerate()
-        .find_map(|(index, action)| {
-            point_in_rect(x, y, dock_button_bounds(index, dock)).then_some(action)
-        })
+    .into_iter()
+    .enumerate()
+    .find_map(|(index, action)| {
+        point_in_rect(x, y, dock_button_bounds(index, dock)).then_some(action)
+    })
 }
 
 fn local_mouse_coordinates(gui: &GuiState, owner: u64, x: i32, y: i32) -> (i32, i32) {
@@ -206,18 +210,17 @@ fn local_mouse_coordinates(gui: &GuiState, owner: u64, x: i32, y: i32) -> (i32, 
         .find(|window| {
             window.visible
                 && window.owner == owner
-                && point_in_rect(
-                    x,
-                    y,
-                    (window.x, window.y, window.width, window.height),
-                )
+                && point_in_rect(x, y, (window.x, window.y, window.width, window.height))
         });
     let Some(window) = window_at_pointer.or_else(|| {
         gui.focused
-            .and_then(|id| gui.windows.iter().find(|window| window.visible && window.id == id))
+            .and_then(|id| {
+                gui.windows
+                    .iter()
+                    .find(|window| window.visible && window.id == id)
+            })
             .filter(|window| window.owner == owner)
-    })
-    else {
+    }) else {
         return (x, y);
     };
     (
@@ -297,12 +300,10 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         let pointer_in_dock = point_in_rect(x, y, dock);
         let pointer_in_taskbar = super::running_taskbar_bounds(&gui, screen.0, screen.1)
             .is_some_and(|bounds| point_in_rect(x, y, bounds));
-        let pointer_in_launcher_menu = gui.launcher_open
-            && point_in_rect(x, y, (8, STATUS_BAR_HEIGHT, 192, 88));
-        let system_layer_pointer = pointer_in_top_bar
-            || pointer_in_dock
-            || pointer_in_taskbar
-            || pointer_in_launcher_menu;
+        let pointer_in_launcher_menu =
+            gui.launcher_open && point_in_rect(x, y, (8, STATUS_BAR_HEIGHT, 192, 88));
+        let system_layer_pointer =
+            pointer_in_top_bar || pointer_in_dock || pointer_in_taskbar || pointer_in_launcher_menu;
         let click_started = buttons & 1 != 0 && old_buttons & 1 == 0;
         if click_started
             && !pointer_in_launcher_menu
@@ -352,7 +353,9 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                                 window.minimized = false;
                                 gui.focused = Some(id);
                             }
-                            if let Some(slot) = gui.windows.iter().position(|window| window.id == id) {
+                            if let Some(slot) =
+                                gui.windows.iter().position(|window| window.id == id)
+                            {
                                 gui.raise_window(slot);
                             }
                         }
@@ -456,26 +459,19 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             let close_id = hit.and_then(|id| {
                 gui.windows
                     .iter()
-                    .find(|window| {
-                        window.id == id
-                            && point_in_window_control(window, x, y, 2)
-                    })
+                    .find(|window| window.id == id && point_in_window_control(window, x, y, 2))
                     .map(|window| window.id)
             });
             let minimize_id = hit.and_then(|id| {
                 gui.windows
                     .iter()
-                    .find(|window| {
-                        window.id == id && point_in_window_control(window, x, y, 0)
-                    })
+                    .find(|window| window.id == id && point_in_window_control(window, x, y, 0))
                     .map(|window| window.id)
             });
             let maximize_id = hit.and_then(|id| {
                 gui.windows
                     .iter()
-                    .find(|window| {
-                        window.id == id && point_in_window_control(window, x, y, 1)
-                    })
+                    .find(|window| window.id == id && point_in_window_control(window, x, y, 1))
                     .map(|window| window.id)
             });
             if let Some(id) = close_id {
@@ -514,9 +510,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                 gui.dragging = None;
                 gui.resizing = None;
             } else if let Some(id) = maximize_id {
-                if let Some((old_bounds, new_bounds)) =
-                    gui.toggle_maximized(id, screen.0, dock.1)
-                {
+                if let Some((old_bounds, new_bounds)) = gui.toggle_maximized(id, screen.0, dock.1) {
                     damage = Some((old_bounds, new_bounds));
                     gui.focused = Some(id);
                     if let Some(slot) = gui.windows.iter().position(|window| window.id == id) {
@@ -535,12 +529,8 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                         let window = &gui.windows[slot];
                         (window.id, window.x, window.y, window.width, window.height)
                     };
-                    if x >= wx
-                        .saturating_add(ww)
-                        .saturating_sub(RESIZE_GRIP_SIZE) as i32
-                        && y >= wy
-                            .saturating_add(wh)
-                            .saturating_sub(RESIZE_GRIP_SIZE) as i32
+                    if x >= wx.saturating_add(ww).saturating_sub(RESIZE_GRIP_SIZE) as i32
+                        && y >= wy.saturating_add(wh).saturating_sub(RESIZE_GRIP_SIZE) as i32
                     {
                         gui.resizing = Some((window_id, x, y, ww, wh));
                         gui.dragging = None;
@@ -588,10 +578,8 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         }
     }
     if let Some(owner) = close_terminal_owner
-        && let Err(error) = crate::scheduler::request_terminate_task(
-            crate::scheduler::TaskId::from_raw(owner),
-            0,
-        )
+        && let Err(error) =
+            crate::scheduler::request_terminate_task(crate::scheduler::TaskId::from_raw(owner), 0)
     {
         crate::serial_println!(
             "[WARN] Could not stop closed terminal task {}: {:?}",
@@ -640,7 +628,6 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         }
     }
 }
-
 
 pub(super) fn toggle_mouse_inverse() -> bool {
     state().lock().toggle_mouse_inverse()

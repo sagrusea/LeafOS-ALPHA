@@ -469,10 +469,7 @@ fn test_failed_mapping_reclaims_allocated_frame() {
                 PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
             )
         };
-        assert!(matches!(
-            result,
-            Err(kernel::mm::MappingError::Mapper(_))
-        ));
+        assert!(matches!(result, Err(kernel::mm::MappingError::Mapper(_))));
         assert_eq!(
             manager
                 .allocate_frame()
@@ -1222,6 +1219,169 @@ fn test_user_file_write_syscall_persists_bounded_ext2_files() {
         .expect("syscall-created file should exist");
     assert_eq!(saved.as_slice(), CONTENTS);
     ext2::remove_file("SYSCALL-WRITE.TXT").expect("remove syscall write test file");
+}
+
+#[test_case]
+fn test_user_open_read_seek_close_streams_large_ext2_file() {
+    use kernel::{
+        arch::syscall,
+        fs::ext2,
+        mm::{USER_SPACE_START, UserPageAccess},
+    };
+
+    const PATH: &[u8] = b"SYSCALL-STREAM.TXT";
+    const MISSING: &[u8] = b"MISSING-STREAM.TXT";
+    const BUFFER: u64 = USER_SPACE_START + 0x2000;
+    let contents: Vec<u8> = (0..6000usize).map(|index| (index % 251) as u8).collect();
+    ext2::write_file("SYSCALL-STREAM.TXT", &contents).expect("create large ext2 test file");
+
+    let mut code = Vec::new();
+    let mut fail_branches = Vec::new();
+    let emit_fail_if = |code: &mut Vec<u8>, opcode2: u8, branches: &mut Vec<usize>| {
+        code.extend_from_slice(&[0x0f, opcode2, 0, 0, 0, 0]);
+        branches.push(code.len() - 4);
+    };
+
+    // fd = sys_open(PATH, PATH.len(), O_RDONLY)
+    let path_immediate = emit_mov_rdi_imm64(&mut code, 0);
+    emit_mov_esi_imm32(&mut code, PATH.len() as u32);
+    emit_mov_rdx_imm64(&mut code, syscall::O_RDONLY);
+    emit_syscall(&mut code, syscall::SYS_OPEN as u32);
+    code.extend_from_slice(&[0x49, 0x89, 0xc4]); // mov r12, rax
+    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0x03]); // cmp rax, 3
+    emit_fail_if(&mut code, 0x8c, &mut fail_branches); // jl fail
+
+    // Chunk 1: read 4096 bytes
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]); // mov rdi, r12
+    emit_mov_rsi_imm64(&mut code, BUFFER);
+    emit_mov_rdx_imm64(&mut code, 4096);
+    emit_syscall(&mut code, syscall::SYS_FD_READ as u32);
+    code.extend_from_slice(&[0x48, 0x3d]); // cmp rax, 4096
+    code.extend_from_slice(&4096i32.to_le_bytes());
+    emit_fail_if(&mut code, 0x85, &mut fail_branches); // jne fail
+    emit_mov_rdi_imm64(&mut code, BUFFER);
+    code.extend_from_slice(&[0x80, 0x3f, contents[0]]); // cmp byte ptr [rdi], contents[0]
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+    code.extend_from_slice(&[0x80, 0xbf]); // cmp byte ptr [rdi + 4095], contents[4095]
+    code.extend_from_slice(&4095i32.to_le_bytes());
+    code.push(contents[4095]);
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    // Chunk 2: read remaining 1904 bytes
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]); // mov rdi, r12
+    emit_mov_rsi_imm64(&mut code, BUFFER);
+    emit_mov_rdx_imm64(&mut code, 4096);
+    emit_syscall(&mut code, syscall::SYS_FD_READ as u32);
+    code.extend_from_slice(&[0x48, 0x3d]); // cmp rax, 1904
+    code.extend_from_slice(&1904i32.to_le_bytes());
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+    emit_mov_rdi_imm64(&mut code, BUFFER);
+    code.extend_from_slice(&[0x80, 0x3f, contents[4096]]);
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+    code.extend_from_slice(&[0x80, 0xbf]);
+    code.extend_from_slice(&1903i32.to_le_bytes());
+    code.push(contents[5999]);
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    // Chunk 3: EOF returns 0
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]);
+    emit_mov_rsi_imm64(&mut code, BUFFER);
+    emit_mov_rdx_imm64(&mut code, 4096);
+    emit_syscall(&mut code, syscall::SYS_FD_READ as u32);
+    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0x00]); // cmp rax, 0
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    // Seek SEEK_SET 4096, then SEEK_END -10 -> 5990, then read 10 bytes
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]);
+    emit_mov_rsi_imm64(&mut code, 4096);
+    emit_mov_rdx_imm64(&mut code, syscall::SEEK_SET);
+    emit_syscall(&mut code, syscall::SYS_SEEK as u32);
+    code.extend_from_slice(&[0x48, 0x3d]);
+    code.extend_from_slice(&4096i32.to_le_bytes());
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]);
+    emit_mov_rsi_imm64(&mut code, (-10i64) as u64);
+    emit_mov_rdx_imm64(&mut code, syscall::SEEK_END);
+    emit_syscall(&mut code, syscall::SYS_SEEK as u32);
+    code.extend_from_slice(&[0x48, 0x3d]);
+    code.extend_from_slice(&5990i32.to_le_bytes());
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]);
+    emit_mov_rsi_imm64(&mut code, BUFFER);
+    emit_mov_rdx_imm64(&mut code, 16);
+    emit_syscall(&mut code, syscall::SYS_FD_READ as u32);
+    code.extend_from_slice(&[0x48, 0x3d]);
+    code.extend_from_slice(&10i32.to_le_bytes());
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+    emit_mov_rdi_imm64(&mut code, BUFFER);
+    code.extend_from_slice(&[0x80, 0x3f, contents[5990]]);
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    // Close FD, confirm subsequent read returns EINVAL
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]);
+    emit_syscall(&mut code, syscall::SYS_CLOSE as u32);
+    code.extend_from_slice(&[0x48, 0x83, 0xf8, 0x00]);
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    code.extend_from_slice(&[0x4c, 0x89, 0xe7]);
+    emit_mov_rsi_imm64(&mut code, BUFFER);
+    emit_mov_rdx_imm64(&mut code, 16);
+    emit_syscall(&mut code, syscall::SYS_FD_READ as u32);
+    code.extend_from_slice(&[0x48, 0xb9]); // mov rcx, SYS_ERR_EINVAL
+    code.extend_from_slice(&syscall::SYS_ERR_EINVAL.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x39, 0xc8]); // cmp rax, rcx
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    // Missing file returns ENOENT
+    let missing_immediate = emit_mov_rdi_imm64(&mut code, 0);
+    emit_mov_esi_imm32(&mut code, MISSING.len() as u32);
+    emit_mov_rdx_imm64(&mut code, syscall::O_RDONLY);
+    emit_syscall(&mut code, syscall::SYS_OPEN as u32);
+    code.extend_from_slice(&[0x48, 0xb9]); // mov rcx, SYS_ERR_ENOENT
+    code.extend_from_slice(&syscall::SYS_ERR_ENOENT.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x39, 0xc8]); // cmp rax, rcx
+    emit_fail_if(&mut code, 0x85, &mut fail_branches);
+
+    emit_exit_status(&mut code, 42);
+    let failure = code.len();
+    emit_exit_status(&mut code, 1);
+    for disp_index in fail_branches {
+        let disp = (failure as isize - (disp_index + 4) as isize) as i32;
+        code[disp_index..disp_index + 4].copy_from_slice(&disp.to_le_bytes());
+    }
+
+    let path_offset = code.len();
+    code.extend_from_slice(PATH);
+    let missing_offset = code.len();
+    code.extend_from_slice(MISSING);
+    code[path_immediate..path_immediate + 8]
+        .copy_from_slice(&(USER_SPACE_START + 0x1000 + path_offset as u64).to_le_bytes());
+    code[missing_immediate..missing_immediate + 8]
+        .copy_from_slice(&(USER_SPACE_START + 0x1000 + missing_offset as u64).to_le_bytes());
+
+    let (mut address_space, _code_frame) = map_test_user_program(&code);
+    address_space
+        .map_user_page(
+            Page::containing_address(VirtAddr::new(BUFFER)),
+            UserPageAccess::ReadWrite,
+        )
+        .expect("map user stream buffer page");
+    let task = scheduler::spawn_user(
+        address_space,
+        VirtAddr::new(USER_SPACE_START + 0x1000),
+        VirtAddr::new(USER_SPACE_START + 0x4000),
+    )
+    .expect("spawn stream syscall integration test task");
+    scheduler::run_tasks().expect("run stream syscall integration test task");
+    let status = scheduler::task_exit_code(task)
+        .expect("inspect stream syscall test task")
+        .expect("stream syscall test task exited with a status");
+    assert_eq!(scheduler::task_state(task), Ok(TaskState::Terminated));
+    scheduler::reap_terminated(task).expect("reap stream syscall test task");
+    ext2::remove_file("SYSCALL-STREAM.TXT").expect("remove syscall stream test file");
+    assert_eq!(status, 42, "ring-3 open/read/seek/close stream should pass");
 }
 
 #[test_case]

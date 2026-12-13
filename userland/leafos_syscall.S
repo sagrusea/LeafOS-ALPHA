@@ -196,6 +196,20 @@ leafos_task_list:
     syscall
     ret
 
+.global leafos_open
+.type leafos_open, @function
+leafos_open:
+    mov eax, 29
+    syscall
+    ret
+
+.global leafos_seek
+.type leafos_seek, @function
+leafos_seek:
+    mov eax, 30
+    syscall
+    ret
+
 .global leafos_mkdir
 .type leafos_mkdir, @function
 leafos_mkdir:

@@ -18,6 +18,8 @@ const APP_MAX_MEMORY_SIZE: usize = 64 * 1024;
 pub const MAX_PROGRAM_ARGUMENTS: usize = 16;
 pub const MAX_PROGRAM_ARGUMENT_BYTES: usize = 1024;
 pub const USER_STACK_SIZE: usize = 32 * 1024;
+pub const USER_STACK_SIZE_MIN: usize = 4 * 1024;      // 4 KiB minimum
+pub const USER_STACK_SIZE_MAX: usize = 1024 * 1024;   // 1 MiB maximum
 pub const USER_STACK_TOP: u64 = USER_SPACE_START + 0x20_0000;
 const USER_STACK_ARGUMENT_RESERVE: u64 = 256;
 
@@ -53,6 +55,7 @@ pub struct LoadedProgram {
     argument_vector: VirtAddr,
     data_start: Option<VirtAddr>,
     name: [u8; scheduler::TASK_NAME_LENGTH],
+    user_stack_size: usize,
 }
 
 impl LoadedProgram {
@@ -90,6 +93,7 @@ impl LoadedProgram {
             self.argument_vector,
             fd_mappings,
             fd_closes,
+            self.user_stack_size,
         )
         .map_err(ProgramError::Scheduler)
     }
@@ -106,13 +110,22 @@ pub fn load(path: &str) -> Result<LoadedProgram, ProgramError> {
 /// Load a program and prepare its argv vector. Arguments exclude argv[0],
 /// which is populated from `path`.
 pub fn load_with_arguments(path: &str, arguments: &[&str]) -> Result<LoadedProgram, ProgramError> {
+    load_with_arguments_and_stack(path, arguments, USER_STACK_SIZE)
+}
+
+/// Load a program with a custom stack size.
+pub fn load_with_arguments_and_stack(
+    path: &str,
+    arguments: &[&str],
+    user_stack_size: usize,
+) -> Result<LoadedProgram, ProgramError> {
     if !path.ends_with(".bin") && !path.ends_with(".app") {
         return Err(ProgramError::InvalidExtension);
     }
     let image = crate::fs::read_file(path)
         .map_err(ProgramError::FileSystem)?
         .ok_or(ProgramError::FileNotFound)?;
-    load_image(path, image, arguments)
+    load_image(path, image, arguments, user_stack_size)
 }
 
 /// Load a bounded raw `.bin` or versioned `.app` image from the ext2 data disk.
@@ -123,6 +136,14 @@ pub fn load_from_ext2(path: &str) -> Result<LoadedProgram, ProgramError> {
 pub fn load_from_ext2_with_arguments(
     path: &str,
     arguments: &[&str],
+) -> Result<LoadedProgram, ProgramError> {
+    load_from_ext2_with_arguments_and_stack(path, arguments, USER_STACK_SIZE)
+}
+
+pub fn load_from_ext2_with_arguments_and_stack(
+    path: &str,
+    arguments: &[&str],
+    user_stack_size: usize,
 ) -> Result<LoadedProgram, ProgramError> {
     let max_size = if path.ends_with(".bin") {
         RAW_PROGRAM_MAX_SIZE
@@ -139,14 +160,14 @@ pub fn load_from_ext2_with_arguments(
             error => ProgramError::Ext2(error),
         })?
         .ok_or(ProgramError::FileNotFound)?;
-    load_image(path, &image, arguments)
+    load_image(path, &image, arguments, user_stack_size)
 }
 
-fn load_image(path: &str, image: &[u8], arguments: &[&str]) -> Result<LoadedProgram, ProgramError> {
+fn load_image(path: &str, image: &[u8], arguments: &[&str], user_stack_size: usize) -> Result<LoadedProgram, ProgramError> {
     let mut program = if path.ends_with(".bin") {
-        load_raw_image(image, path, arguments)
+        load_raw_image(image, path, arguments, user_stack_size)
     } else if path.ends_with(".app") {
-        load_app_image(image, path, arguments)
+        load_app_image(image, path, arguments, user_stack_size)
     } else {
         return Err(ProgramError::InvalidExtension);
     }?;
@@ -283,6 +304,7 @@ fn load_app_image(
     image: &[u8],
     path: &str,
     arguments: &[&str],
+    user_stack_size: usize,
 ) -> Result<LoadedProgram, ProgramError> {
     let layout = parse_app_image(image)?;
     let code_start = APP_HEADER_SIZE;
@@ -303,6 +325,7 @@ fn load_app_image(
         layout.entry_offset,
         path,
         arguments,
+        user_stack_size,
     )
 }
 
@@ -310,6 +333,7 @@ fn load_raw_image(
     image: &[u8],
     path: &str,
     arguments: &[&str],
+    user_stack_size: usize,
 ) -> Result<LoadedProgram, ProgramError> {
     if image.is_empty() {
         return Err(ProgramError::EmptyImage);
@@ -317,7 +341,7 @@ fn load_raw_image(
     if image.len() > RAW_PROGRAM_MAX_SIZE {
         return Err(ProgramError::ImageTooLarge);
     }
-    load_segments(image, &[], 0, 0, path, arguments)
+    load_segments(image, &[], 0, 0, path, arguments, user_stack_size)
 }
 
 fn build_argument_vector(path: &str, arguments: &[&str]) -> Result<(Vec<u8>, u64), ProgramError> {
@@ -402,6 +426,7 @@ fn load_segments(
     entry_offset: usize,
     path: &str,
     arguments: &[&str],
+    user_stack_size: usize,
 ) -> Result<LoadedProgram, ProgramError> {
     if code.is_empty() {
         return Err(ProgramError::EmptyImage);
@@ -437,8 +462,16 @@ fn load_segments(
     let data_end = data_start
         .checked_add(data_mapped_size)
         .ok_or(ProgramError::ImageTooLarge)?;
+    // Validate stack size
+    if user_stack_size < USER_STACK_SIZE_MIN || user_stack_size > USER_STACK_SIZE_MAX {
+        return Err(ProgramError::InvalidArguments);
+    }
+    if user_stack_size & (PAGE_SIZE as usize - 1) != 0 {
+        return Err(ProgramError::InvalidArguments);
+    }
+
     let stack_start = USER_STACK_TOP
-        .checked_sub(USER_STACK_SIZE as u64)
+        .checked_sub(user_stack_size as u64)
         .ok_or(ProgramError::ImageTooLarge)?;
     if data_end > stack_start.saturating_sub(PAGE_SIZE) {
         return Err(ProgramError::ImageTooLarge);
@@ -451,7 +484,7 @@ fn load_segments(
             .ok_or(ProgramError::InvalidArguments)?,
     );
 
-    let stack_page_count = USER_STACK_SIZE / PAGE_SIZE as usize;
+    let stack_page_count = user_stack_size / PAGE_SIZE as usize;
     let mut code_pages = Vec::new();
     code_pages
         .try_reserve_exact(code_page_count)
@@ -534,6 +567,7 @@ fn load_segments(
             argument_vector,
             data_start: (data_page_count != 0).then_some(VirtAddr::new(data_start)),
             name: [0; scheduler::TASK_NAME_LENGTH],
+            user_stack_size,
         }),
         Err(error) => {
             address_space

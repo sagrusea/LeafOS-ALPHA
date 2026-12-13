@@ -137,13 +137,7 @@ pub(super) fn draw_text(x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) {
     active().draw_text(x, y, text, color);
 }
 
-pub(super) fn draw_bitmap(
-    x: usize,
-    y: usize,
-    width: usize,
-    rows: &[u16],
-    color: (u8, u8, u8),
-) {
+pub(super) fn draw_bitmap(x: usize, y: usize, width: usize, rows: &[u16], color: (u8, u8, u8)) {
     active().draw_bitmap(x, y, width, rows, color);
 }
 

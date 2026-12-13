@@ -68,11 +68,7 @@ pub fn init() {
     }
 }
 
-pub fn init_secondary(
-    cpu_index: usize,
-    double_fault_stack: VirtAddr,
-    kernel_stack: VirtAddr,
-) {
+pub fn init_secondary(cpu_index: usize, double_fault_stack: VirtAddr, kernel_stack: VirtAddr) {
     use x86_64::instructions::segmentation::{CS, SS, Segment};
     use x86_64::instructions::tables::load_tss;
 
@@ -84,9 +80,8 @@ pub fn init_secondary(
     let mut gdt = Box::new(GlobalDescriptorTable::new());
     let code_selector = gdt.append(Descriptor::kernel_code_segment());
     let data_selector = gdt.append(Descriptor::kernel_data_segment());
-    let tss_selector = gdt.append(unsafe {
-        Descriptor::tss_segment_unchecked(tss as *const TaskStateSegment)
-    });
+    let tss_selector =
+        gdt.append(unsafe { Descriptor::tss_segment_unchecked(tss as *const TaskStateSegment) });
     let user_data_selector = gdt.append(Descriptor::user_data_segment());
     let user_code_selector = gdt.append(Descriptor::user_code_segment());
     let gdt = Box::leak(gdt);

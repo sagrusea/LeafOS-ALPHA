@@ -133,7 +133,11 @@ impl TerminalBuffer {
                 _ => {}
             }
         }
-        (start_row, self.line_count - 1, self.first_line != first_line)
+        (
+            start_row,
+            self.line_count - 1,
+            self.first_line != first_line,
+        )
     }
 
     pub(super) fn append_byte(&mut self, byte: u8) {
@@ -248,8 +252,8 @@ impl TerminalBuffer {
 
     pub(super) fn scroll(&mut self, delta: i32, visible_rows: usize) -> bool {
         let max_offset = self.line_count.saturating_sub(visible_rows);
-        let new_offset = (self.scrollback_offset as i64 + i64::from(delta))
-            .clamp(0, max_offset as i64) as usize;
+        let new_offset =
+            (self.scrollback_offset as i64 + i64::from(delta)).clamp(0, max_offset as i64) as usize;
         let changed = self.scrollback_offset != new_offset;
         self.scrollback_offset = new_offset;
         changed

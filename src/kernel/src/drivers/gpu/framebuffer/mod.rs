@@ -1,11 +1,11 @@
 use crate::boot_info::{self, BootInfo};
 use crate::sync::{Mutex, Once};
-use font::{get_glyph, get_glyph_coverage};
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ptr::NonNull;
+use font::{get_glyph, get_glyph_coverage};
 
 pub(crate) mod font;
 
@@ -90,9 +90,7 @@ impl FramebufferInfo {
                 crate::serial_println!("[OK] GOP framebuffer mapped as write-combining");
             }
             Ok(false) => {
-                crate::serial_println!(
-                    "[INFO] GOP framebuffer retains its firmware cache mapping"
-                );
+                crate::serial_println!("[INFO] GOP framebuffer retains its firmware cache mapping");
             }
             Err(error) => {
                 crate::serial_println!(
@@ -561,15 +559,9 @@ impl FramebufferWriter {
 
         if self.info.bytes_per_pixel == 4 {
             let packed = if self.info.bgr {
-                0xff00_0000
-                    | u32::from(b)
-                    | (u32::from(g) << 8)
-                    | (u32::from(r) << 16)
+                0xff00_0000 | u32::from(b) | (u32::from(g) << 8) | (u32::from(r) << 16)
             } else {
-                0xff00_0000
-                    | u32::from(r)
-                    | (u32::from(g) << 8)
-                    | (u32::from(b) << 16)
+                0xff00_0000 | u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
             };
             unsafe {
                 self.back_buffer
@@ -615,10 +607,7 @@ impl FramebufferWriter {
         let coverage = u16::from(coverage);
         let inverse = u16::from(u8::MAX) - coverage;
         let blend = |foreground: u8, background: u8| {
-            ((u16::from(foreground) * coverage
-                + u16::from(background) * inverse
-                + 127)
-                / 255) as u8
+            ((u16::from(foreground) * coverage + u16::from(background) * inverse + 127) / 255) as u8
         };
         self.write_pixel(
             x,
@@ -629,7 +618,14 @@ impl FramebufferWriter {
         );
     }
 
-    pub fn fill_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) {
+    pub fn fill_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+        color: (u8, u8, u8),
+    ) {
         let start_x = x.min(self.info.width);
         let start_y = y.min(self.info.height);
         let end_x = x.saturating_add(width).min(self.info.width);
@@ -1143,8 +1139,7 @@ pub fn xor_rect(x: usize, y: usize, width: usize, height: usize, color: (u8, u8,
             let end_x = x.saturating_add(width).min(writer.info.width);
             for row in y.min(end_y)..end_y {
                 for column in x.min(end_x)..end_x {
-                    let offset = row * writer.info.stride
-                        + column * writer.info.bytes_per_pixel;
+                    let offset = row * writer.info.stride + column * writer.info.bytes_per_pixel;
                     let bgr = writer.info.bgr;
                     if writer.info.bytes_per_pixel == 4 {
                         let packed = if bgr {
@@ -1171,13 +1166,7 @@ pub fn xor_rect(x: usize, y: usize, width: usize, height: usize, color: (u8, u8,
     });
 }
 
-pub fn draw_bitmap(
-    x: usize,
-    y: usize,
-    width: usize,
-    rows: &[u16],
-    color: (u8, u8, u8),
-) {
+pub fn draw_bitmap(x: usize, y: usize, width: usize, rows: &[u16], color: (u8, u8, u8)) {
     if width == 0 || width > u16::BITS as usize || rows.is_empty() {
         return;
     }
@@ -1218,12 +1207,7 @@ pub fn draw_text(x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) {
                     for column in 0..GLYPH_WIDTH {
                         let coverage = glyph[row * 8 + column];
                         if coverage != 0 {
-                            writer.blend_pixel(
-                                origin_x + column,
-                                y + row,
-                                color,
-                                coverage,
-                            );
+                            writer.blend_pixel(origin_x + column, y + row, color, coverage);
                         }
                     }
                 }
@@ -1381,7 +1365,6 @@ pub fn blit_snapshot_rect(
     })
 }
 
-
 /// Copies an RGBA surface region into the framebuffer back buffer.
 ///
 /// `source_x`/`source_y` address the region inside the source surface; the
@@ -1417,8 +1400,12 @@ pub fn blit_rgba_snapshot_rect(
 
         let copied_width = end_x - start_x;
         let copied_height = end_y - start_y;
-        if source_x.checked_add(copied_width).is_none_or(|end| end > source_width)
-            || source_y.checked_add(copied_height).is_none_or(|end| end > source_height)
+        if source_x
+            .checked_add(copied_width)
+            .is_none_or(|end| end > source_width)
+            || source_y
+                .checked_add(copied_height)
+                .is_none_or(|end| end > source_height)
         {
             return false;
         }
@@ -1435,8 +1422,7 @@ pub fn blit_rgba_snapshot_rect(
         let bgr = writer.info.bgr;
         for row in 0..copied_height {
             let source_row_start = (source_y + row) * source_stride + source_x * 4;
-            let destination_row_start =
-                (start_y + row) * writer.info.stride + start_x * 4;
+            let destination_row_start = (start_y + row) * writer.info.stride + start_x * 4;
             let source_row = &pixels[source_row_start..source_row_start + copied_width * 4];
             let destination_row = &mut writer.back_buffer
                 [destination_row_start..destination_row_start + copied_width * 4];

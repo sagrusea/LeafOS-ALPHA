@@ -85,4 +85,3 @@ mod tests {
         assert_eq!(full[INPUT_CAPACITY - 1], (INPUT_CAPACITY - 1) as u8);
     }
 }
-

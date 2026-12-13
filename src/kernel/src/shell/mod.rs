@@ -73,9 +73,13 @@ fn run_rescue_shell() -> ! {
     let owner = crate::tasking::scheduler::current_task_id()
         .map(|task| task.get())
         .unwrap_or(0);
-    let has_gui = crate::framebuffer::is_initialized()
-        && crate::gui::open_terminal_window(owner).is_some();
-    rescue_write(owner, has_gui, b"\nLeafOS kernel rescue shell\nType help for commands.\n");
+    let has_gui =
+        crate::framebuffer::is_initialized() && crate::gui::open_terminal_window(owner).is_some();
+    rescue_write(
+        owner,
+        has_gui,
+        b"\nLeafOS kernel rescue shell\nType help for commands.\n",
+    );
     loop {
         rescue_write(owner, has_gui, b"rescue> ");
         let mut line = [0u8; INPUT_CAPACITY];
@@ -211,9 +215,7 @@ fn rescue_run(owner: u64, has_gui: bool, path: &str) {
                 has_gui,
                 format!("task exited with status {:?}\n", status).as_bytes(),
             ),
-            Err(error) => {
-                rescue_write(owner, has_gui, format!("run: {:?}\n", error).as_bytes())
-            }
+            Err(error) => rescue_write(owner, has_gui, format!("run: {:?}\n", error).as_bytes()),
         },
         Err(error) => rescue_write(owner, has_gui, format!("run: {:?}\n", error).as_bytes()),
     }

@@ -22,8 +22,8 @@ pub mod sync;
 pub mod tasking;
 pub mod time;
 
-pub use arch::{gdt, interrupts};
 pub use arch::smp;
+pub use arch::{gdt, interrupts};
 pub use boot::info as boot_info;
 pub use console::{serial, vga_buffer};
 pub use drivers::gpu::framebuffer;

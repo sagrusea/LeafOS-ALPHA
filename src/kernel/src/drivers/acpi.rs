@@ -88,11 +88,7 @@ unsafe fn parse(rsdp: u64, physical_offset: u64) -> Option<ApicInfo> {
         0
     };
     let rsdt = unsafe { read_u32(rsdp_address + 16) } as u64;
-    let (root_address, entry_size) = if xsdt != 0 {
-        (xsdt, 8)
-    } else {
-        (rsdt, 4)
-    };
+    let (root_address, entry_size) = if xsdt != 0 { (xsdt, 8) } else { (rsdt, 4) };
     let (root, root_length) = unsafe { table(root_address as usize, physical_offset)? };
     let entries = (root_length - 36) / entry_size;
 

@@ -3,6 +3,8 @@ use core::arch::global_asm;
 use core::ptr::addr_of_mut;
 use x86_64::VirtAddr;
 
+use crate::mm::{PAGE_SIZE, USER_SPACE_START, USER_SPACE_END};
+
 const IA32_KERNEL_GSBASE: u32 = 0xc000_0102;
 const IA32_GS_BASE: u32 = 0xc000_0101;
 const IA32_EFER: u32 = 0xc000_0080;
@@ -13,6 +15,8 @@ const EFER_SYSCALL_ENABLE: u64 = 1;
 const RFLAGS_USER_MASK: u64 = 0x0ad5;
 pub const SYS_GET_TICKS: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
+/// Out of memory error for syscalls
+pub const SYS_ERR_ENOMEM: u64 = (-12i64) as u64;
 /// Write a byte buffer to the active console: `rdi=buffer`, `rsi=length`.
 pub const SYS_WRITE: u64 = 2;
 /// Nonblocking console input: `rdi=destination`, `rsi=capacity`.
@@ -72,7 +76,22 @@ pub const SYS_GUI_DRAW_TEXT_ROWS: u64 = 27;
 /// Copy as many scheduler task records as fit in a writable user buffer:
 /// `rdi=records`, `rsi=buffer bytes`; returns the number of records copied.
 pub const SYS_TASK_LIST: u64 = 28;
+/// Open a regular ext2 file read-only: `rdi=path`, `rsi=path length`, `rdx=flags`.
+pub const SYS_OPEN: u64 = 29;
+/// Reposition an open file descriptor offset: `rdi=fd`, `rsi=offset`, `rdx=whence`.
+pub const SYS_SEEK: u64 = 30;
+/// Map pages in the calling task's address space: `rdi=addr hint`, `rsi=length`, `rdx=prot`, `r10=flags`.
+pub const SYS_MMAP: u64 = 31;
+/// Unmap pages in the calling task's address space: `rdi=addr`, `rsi=length`.
+pub const SYS_MUNMAP: u64 = 32;
+/// Get/set per-task memory limit: `rdi=limit bytes` (0 to query current limit).
+pub const SYS_MEMORY_LIMIT: u64 = 33;
 pub const MAX_USER_TASK_RECORDS: usize = 8 * MAX_CPUS;
+
+pub const O_RDONLY: u64 = 0;
+pub const SEEK_SET: u64 = crate::tasking::fd::SEEK_SET;
+pub const SEEK_CUR: u64 = crate::tasking::fd::SEEK_CUR;
+pub const SEEK_END: u64 = crate::tasking::fd::SEEK_END;
 
 pub const MAX_SYSCALL_BUFFER: usize = 4096;
 pub const MAX_SYSCALL_PATH: usize = 255;
@@ -88,6 +107,7 @@ pub const SYS_ERR_EFAULT: u64 = (-14i64) as u64;
 pub const SYS_ERR_EINVAL: u64 = (-22i64) as u64;
 pub const SYS_ERR_ENOENT: u64 = (-2i64) as u64;
 pub const SYS_ERR_EEXIST: u64 = (-17i64) as u64;
+pub const SYS_ERR_EMFILE: u64 = (-24i64) as u64;
 pub const SYS_ERR_ENOTEMPTY: u64 = (-39i64) as u64;
 pub const SYSCALL_NOT_IMPLEMENTED: u64 = (-38i64) as u64;
 
@@ -154,12 +174,11 @@ pub struct CpuLocal {
 pub const MAX_CPUS: usize = 64;
 
 #[unsafe(no_mangle)]
-static mut LEAFOS_CPU_LOCALS: [CpuLocal; MAX_CPUS] =
-    [CpuLocal {
-        user_rsp: 0,
-        kernel_rsp: 0,
-        cpu_index: 0,
-    }; MAX_CPUS];
+static mut LEAFOS_CPU_LOCALS: [CpuLocal; MAX_CPUS] = [CpuLocal {
+    user_rsp: 0,
+    kernel_rsp: 0,
+    cpu_index: 0,
+}; MAX_CPUS];
 
 pub(crate) unsafe fn user_rsp() -> u64 {
     let value;
@@ -303,6 +322,11 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_KILL => sys_kill(frame),
         SYS_SYSINFO => sys_sysinfo(frame),
         SYS_TASK_LIST => sys_task_list(frame),
+        SYS_OPEN => sys_open(frame),
+        SYS_SEEK => sys_seek(frame),
+        SYS_MMAP => sys_mmap(frame),
+        SYS_MUNMAP => sys_munmap(frame),
+        SYS_MEMORY_LIMIT => sys_memory_limit(frame),
         SYS_SHUTDOWN => crate::shutdown(),
         _ => SYSCALL_NOT_IMPLEMENTED,
     }
@@ -428,75 +452,64 @@ fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
 
 #[inline(never)]
 fn sys_gui_create_window(frame: &SyscallFrame) -> u64 {
-        const MAX_TITLE: usize = 32;
-        if frame.rdi > usize::MAX as u64
-            || frame.rsi > usize::MAX as u64
-            || frame.rdx > usize::MAX as u64
-            || frame.r10 > usize::MAX as u64
-            || frame.r9 > MAX_TITLE as u64
-        {
-            return SYS_ERR_EINVAL;
-        }
-        let title_length = frame.r9 as usize;
-        let mut title = [0u8; MAX_TITLE];
-        if title_length > 0
-            && crate::tasking::scheduler::copy_from_current_user(
-                frame.r8,
-                &mut title[..title_length],
-            )
+    const MAX_TITLE: usize = 32;
+    if frame.rdi > usize::MAX as u64
+        || frame.rsi > usize::MAX as u64
+        || frame.rdx > usize::MAX as u64
+        || frame.r10 > usize::MAX as u64
+        || frame.r9 > MAX_TITLE as u64
+    {
+        return SYS_ERR_EINVAL;
+    }
+    let title_length = frame.r9 as usize;
+    let mut title = [0u8; MAX_TITLE];
+    if title_length > 0
+        && crate::tasking::scheduler::copy_from_current_user(frame.r8, &mut title[..title_length])
             .is_err()
-        {
-            return SYS_ERR_EFAULT;
-        }
-        let owner = crate::tasking::scheduler::current_task_id()
-            .map(|task| task.get())
-            .unwrap_or(0);
-        let width = frame.rdx as usize;
-        let height = frame.r10 as usize;
-        let centered = crate::gui::centered_window_origin(width, height);
-        let x = if frame.rdi == u64::MAX {
-            centered.0
-        } else {
-            frame.rdi as usize
-        };
-        let y = if frame.rsi == u64::MAX {
-            centered.1
-        } else {
-            frame.rsi as usize
-        };
-        crate::gui::open_window(
-            owner,
-            x,
-            y,
-            width,
-            height,
-            &title[..title_length],
-        )
+    {
+        return SYS_ERR_EFAULT;
+    }
+    let owner = crate::tasking::scheduler::current_task_id()
+        .map(|task| task.get())
+        .unwrap_or(0);
+    let width = frame.rdx as usize;
+    let height = frame.r10 as usize;
+    let centered = crate::gui::centered_window_origin(width, height);
+    let x = if frame.rdi == u64::MAX {
+        centered.0
+    } else {
+        frame.rdi as usize
+    };
+    let y = if frame.rsi == u64::MAX {
+        centered.1
+    } else {
+        frame.rsi as usize
+    };
+    crate::gui::open_window(owner, x, y, width, height, &title[..title_length])
         .map(u64::from)
         .unwrap_or(SYS_ERR_EAGAIN)
 }
 
 #[inline(never)]
 fn sys_gui_poll_event(frame: &SyscallFrame) -> u64 {
-        const EVENT_SIZE: usize = 32;
-        if frame.rsi < EVENT_SIZE as u64 {
-            return SYS_ERR_EINVAL;
-        }
-        if crate::tasking::scheduler::validate_current_user_range(frame.rdi, EVENT_SIZE, true)
-            .is_err()
-        {
-            return SYS_ERR_EFAULT;
-        }
-        let owner = crate::tasking::scheduler::current_task_id()
-            .map(|task| task.get())
-            .unwrap_or(0);
-        let Some(event) = crate::gui::poll_event(owner) else {
-            return SYS_ERR_EAGAIN;
-        };
-        let output = encode_gui_event(event);
-        crate::tasking::scheduler::copy_to_current_user(frame.rdi, &output)
-            .map(|_| 0)
-            .unwrap_or(SYS_ERR_EFAULT)
+    const EVENT_SIZE: usize = 32;
+    if frame.rsi < EVENT_SIZE as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    if crate::tasking::scheduler::validate_current_user_range(frame.rdi, EVENT_SIZE, true).is_err()
+    {
+        return SYS_ERR_EFAULT;
+    }
+    let owner = crate::tasking::scheduler::current_task_id()
+        .map(|task| task.get())
+        .unwrap_or(0);
+    let Some(event) = crate::gui::poll_event(owner) else {
+        return SYS_ERR_EAGAIN;
+    };
+    let output = encode_gui_event(event);
+    crate::tasking::scheduler::copy_to_current_user(frame.rdi, &output)
+        .map(|_| 0)
+        .unwrap_or(SYS_ERR_EFAULT)
 }
 
 fn encode_gui_event(event: crate::gui::GuiEvent) -> [u8; 32] {
@@ -576,7 +589,6 @@ fn sys_gui_draw_rect(frame: &SyscallFrame) -> u64 {
     } else {
         SYS_ERR_EINVAL
     }
-
 }
 
 #[inline(never)]
@@ -630,11 +642,7 @@ fn sys_gui_draw_text(frame: &SyscallFrame) -> u64 {
     } else {
         false
     };
-    if drawn {
-        0
-    } else {
-        SYS_ERR_EINVAL
-    }
+    if drawn { 0 } else { SYS_ERR_EINVAL }
 }
 
 #[inline(never)]
@@ -684,12 +692,8 @@ fn sys_task_list(frame: &SyscallFrame) -> u64 {
     }
     let capacity = ((frame.rsi as usize) / record_size).min(MAX_USER_TASK_RECORDS);
     let writable_length = capacity * record_size;
-    if crate::tasking::scheduler::validate_current_user_range(
-        frame.rdi,
-        writable_length,
-        true,
-    )
-    .is_err()
+    if crate::tasking::scheduler::validate_current_user_range(frame.rdi, writable_length, true)
+        .is_err()
     {
         return SYS_ERR_EFAULT;
     }
@@ -734,10 +738,9 @@ fn sys_fd_read(frame: &SyscallFrame) -> u64 {
         return SYS_ERR_EINVAL;
     }
     let length = frame.rdx as usize;
-    if length == 0 {
-        return 0;
-    }
-    if crate::tasking::scheduler::validate_current_user_range(frame.rsi, length, true).is_err() {
+    if length != 0
+        && crate::tasking::scheduler::validate_current_user_range(frame.rsi, length, true).is_err()
+    {
         return SYS_ERR_EFAULT;
     }
     let mut buffer = [0u8; MAX_SYSCALL_BUFFER];
@@ -759,11 +762,52 @@ fn sys_fd_read(frame: &SyscallFrame) -> u64 {
             Err(_) => return SYS_ERR_EIO,
         }
     };
+    if length == 0 {
+        return 0;
+    }
     crate::tasking::scheduler::wake_all_blocked_tasks();
     if crate::tasking::scheduler::copy_to_current_user(frame.rsi, &buffer[..count]).is_err() {
         return SYS_ERR_EFAULT;
     }
     count as u64
+}
+
+#[inline(never)]
+fn sys_open(frame: &SyscallFrame) -> u64 {
+    if frame.rdx != O_RDONLY {
+        return SYS_ERR_EINVAL;
+    }
+    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match crate::tasking::scheduler::open_file_read_for_current(path) {
+        Ok(fd) => fd as u64,
+        Err(crate::tasking::scheduler::SchedulerError::Full) => SYS_ERR_EMFILE,
+        Err(crate::tasking::scheduler::SchedulerError::FileNotFound) => SYS_ERR_ENOENT,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidPath) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_seek(frame: &SyscallFrame) -> u64 {
+    if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    if !matches!(frame.rdx, SEEK_SET | SEEK_CUR | SEEK_END) {
+        return SYS_ERR_EINVAL;
+    }
+    match crate::tasking::scheduler::seek_current_fd(
+        frame.rdi as usize,
+        frame.rsi as i64,
+        frame.rdx,
+    ) {
+        Ok(offset) => offset,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidFd) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
 }
 
 #[inline(never)]
@@ -1009,10 +1053,7 @@ fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
         }
     }
     let launch = if fd_close_count == 0 {
-        crate::user_program::launch_from_ext2_with_arguments(
-            path,
-            &arguments[..frame.r10 as usize],
-        )
+        crate::user_program::launch_from_ext2_with_arguments(path, &arguments[..frame.r10 as usize])
     } else {
         crate::user_program::launch_from_ext2_with_arguments_and_fd_closes(
             path,
@@ -1274,6 +1315,86 @@ fn sys_list_dir(frame: &SyscallFrame) -> u64 {
     }
 }
 
+#[inline(never)]
+fn sys_mmap(frame: &SyscallFrame) -> u64 {
+    let addr = frame.rdi;
+    let length = frame.rsi;
+    let prot = frame.rdx;
+    let flags = frame.r10;
+
+    if length == 0 {
+        return SYS_ERR_EINVAL;
+    }
+    if length > (USER_SPACE_END - USER_SPACE_START) {
+        return SYS_ERR_E2BIG;
+    }
+    if addr != 0 && (addr < USER_SPACE_START || addr >= USER_SPACE_END) {
+        return SYS_ERR_EINVAL;
+    }
+    if addr != 0 && (addr & (PAGE_SIZE - 1)) != 0 {
+        return SYS_ERR_EINVAL;
+    }
+    if length & (PAGE_SIZE - 1) != 0 {
+        return SYS_ERR_EINVAL;
+    }
+
+    let access = match prot {
+        1 => crate::mm::UserPageAccess::ReadOnly,      // PROT_READ
+        3 => crate::mm::UserPageAccess::ReadWrite,     // PROT_READ | PROT_WRITE
+        5 => crate::mm::UserPageAccess::ReadExecute,   // PROT_READ | PROT_EXEC
+        _ => return SYS_ERR_EINVAL,
+    };
+
+    match crate::tasking::scheduler::mmap_current(addr, length, access, flags) {
+        Ok(mapped_addr) => mapped_addr,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidContext) => SYS_ERR_EINVAL,
+        Err(crate::tasking::scheduler::SchedulerError::Full) => SYS_ERR_ENOMEM,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_munmap(frame: &SyscallFrame) -> u64 {
+    let addr = frame.rdi;
+    let length = frame.rsi;
+
+    if length == 0 {
+        return SYS_ERR_EINVAL;
+    }
+    if addr < USER_SPACE_START || addr >= USER_SPACE_END {
+        return SYS_ERR_EINVAL;
+    }
+    if (addr & (PAGE_SIZE - 1)) != 0 {
+        return SYS_ERR_EINVAL;
+    }
+    if length & (PAGE_SIZE - 1) != 0 {
+        return SYS_ERR_EINVAL;
+    }
+    if addr + length > USER_SPACE_END {
+        return SYS_ERR_EINVAL;
+    }
+
+    match crate::tasking::scheduler::munmap_current(addr, length) {
+        Ok(()) => 0,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidContext) => SYS_ERR_EINVAL,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_memory_limit(frame: &SyscallFrame) -> u64 {
+    let limit = frame.rdi;
+
+    match crate::tasking::scheduler::memory_limit_current(limit) {
+        Ok(current_limit) => current_limit,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidContext) => SYS_ERR_EINVAL,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn leafos_invalid_syscall_return() -> ! {
     crate::serial_println!("[USER FAULT] Invalid syscall return context; terminating task");
@@ -1366,14 +1487,8 @@ mod tests {
             button: 1,
         });
         assert_eq!(output[0], 4);
-        assert_eq!(
-            i64::from_le_bytes(output[8..16].try_into().unwrap()),
-            -4
-        );
-        assert_eq!(
-            i64::from_le_bytes(output[16..24].try_into().unwrap()),
-            19
-        );
+        assert_eq!(i64::from_le_bytes(output[8..16].try_into().unwrap()), -4);
+        assert_eq!(i64::from_le_bytes(output[16..24].try_into().unwrap()), 19);
         assert_eq!(output[24], 1);
     }
 
@@ -1400,13 +1515,7 @@ mod tests {
     #[test_case]
     fn shell_syscall_numbers_are_registered_and_reject_invalid_arguments() {
         assert_eq!(
-            [
-                SYS_MKDIR,
-                SYS_REMOVE,
-                SYS_KILL,
-                SYS_SYSINFO,
-                SYS_SHUTDOWN,
-            ],
+            [SYS_MKDIR, SYS_REMOVE, SYS_KILL, SYS_SYSINFO, SYS_SHUTDOWN,],
             [22, 23, 24, 25, 26]
         );
         let mkdir = SyscallFrame {
@@ -1450,10 +1559,7 @@ mod tests {
 
     #[test_case]
     fn batched_gui_and_task_syscalls_have_stable_abi_and_reject_empty_requests() {
-        assert_eq!(
-            [SYS_GUI_DRAW_TEXT_ROWS, SYS_TASK_LIST],
-            [27, 28]
-        );
+        assert_eq!([SYS_GUI_DRAW_TEXT_ROWS, SYS_TASK_LIST], [27, 28]);
         assert_eq!(core::mem::size_of::<crate::gui::GuiTextRow>(), 96);
         assert_eq!(core::mem::size_of::<UserTaskInfo>(), 72);
 
@@ -1502,5 +1608,422 @@ mod tests {
             syscall_dispatch(&oversized as *const SyscallFrame as *mut SyscallFrame),
             SYS_ERR_E2BIG
         );
+    }
+
+    #[test_case]
+    fn open_seek_read_and_close_validate_arguments_before_io() {
+        assert_eq!([SYS_OPEN, SYS_SEEK], [29, 30]);
+
+        let invalid_flags = SyscallFrame {
+            rax: SYS_OPEN,
+            rdx: 1,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&invalid_flags as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        let empty_path = SyscallFrame {
+            rax: SYS_OPEN,
+            rsi: 0,
+            rdx: O_RDONLY,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&empty_path as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        let oversized_path = SyscallFrame {
+            rax: SYS_OPEN,
+            rsi: MAX_SYSCALL_PATH as u64 + 1,
+            rdx: O_RDONLY,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&oversized_path as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_E2BIG
+        );
+
+        let invalid_seek_fd = SyscallFrame {
+            rax: SYS_SEEK,
+            rdi: crate::tasking::fd::MAX_FDS as u64,
+            rdx: SEEK_SET,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&invalid_seek_fd as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        let invalid_whence = SyscallFrame {
+            rax: SYS_SEEK,
+            rdi: 3,
+            rdx: 3,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&invalid_whence as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        let oversized_fd_read = SyscallFrame {
+            rax: SYS_FD_READ,
+            rdi: 3,
+            rdx: MAX_SYSCALL_BUFFER as u64 + 1,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&oversized_fd_read as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        let invalid_close = SyscallFrame {
+            rax: SYS_CLOSE,
+            rdi: crate::tasking::fd::MAX_FDS as u64,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&invalid_close as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+    }
+
+    #[test_case]
+    fn syscall_dispatch_supports_chunked_fd_read_seek_eof_close_and_invalid_buffers() {
+        let data: alloc::vec::Vec<u8> = (0..10_000usize).map(|index| (index % 251) as u8).collect();
+        let file_descriptor = crate::tasking::fd::test_file_read_descriptor(data.clone());
+        let code_page = mm::USER_SPACE_START + 0x1000;
+        let data_page_0 = mm::USER_SPACE_START + 0x2000;
+        let data_page_1 = mm::USER_SPACE_START + 0x3000;
+        let unmapped_page = mm::USER_SPACE_START + 0x4000;
+
+        crate::tasking::scheduler::with_test_user_task(&[(3, file_descriptor)], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // SYS_OPEN pointer and path validation with an active user address space.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_OPEN,
+                    rdi: 0,
+                    rsi: 4,
+                    rdx: O_RDONLY,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EFAULT
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_OPEN,
+                    rdi: unmapped_page,
+                    rsi: 4,
+                    rdx: O_RDONLY,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EFAULT
+            );
+            unsafe {
+                core::ptr::copy_nonoverlapping(b"ab\0c".as_ptr(), data_page_0 as *mut u8, 4);
+            }
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_OPEN,
+                    rdi: data_page_0,
+                    rsi: 4,
+                    rdx: O_RDONLY,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    [0xffu8, 0xfeu8].as_ptr(),
+                    data_page_0 as *mut u8,
+                    2,
+                );
+            }
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_OPEN,
+                    rdi: data_page_0,
+                    rsi: 2,
+                    rdx: O_RDONLY,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            unsafe {
+                core::ptr::copy_nonoverlapping(b"README.TXT".as_ptr(), data_page_0 as *mut u8, 10);
+            }
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_OPEN,
+                    rdi: data_page_0,
+                    rsi: 10,
+                    rdx: O_RDONLY,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EIO
+            );
+
+            // Invalid user buffers on SYS_FD_READ fail with EFAULT without advancing offset.
+            for bad_buffer in [
+                0,
+                unmapped_page,
+                code_page,
+                data_page_1 + 4090,
+                0xffff_8000_0000_0000,
+            ] {
+                assert_eq!(
+                    dispatch(SyscallFrame {
+                        rax: SYS_FD_READ,
+                        rdi: 3,
+                        rsi: bad_buffer,
+                        rdx: 16,
+                        ..SyscallFrame::default()
+                    }),
+                    SYS_ERR_EFAULT
+                );
+            }
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 3,
+                    rsi: 0,
+                    rdx: 0,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: 0,
+                    rdx: SEEK_CUR,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+
+            // Chunked reads > 4096 bytes across multiple syscalls until EOF.
+            let mut collected = alloc::vec::Vec::new();
+            loop {
+                let count = dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 3,
+                    rsi: data_page_0,
+                    rdx: MAX_SYSCALL_BUFFER as u64,
+                    ..SyscallFrame::default()
+                });
+                assert!(count <= MAX_SYSCALL_BUFFER as u64);
+                if count == 0 {
+                    break;
+                }
+                let slice = unsafe {
+                    core::slice::from_raw_parts(data_page_0 as *const u8, count as usize)
+                };
+                collected.extend_from_slice(slice);
+            }
+            assert_eq!(collected, data);
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: 0,
+                    rdx: SEEK_CUR,
+                    ..SyscallFrame::default()
+                }),
+                data.len() as u64
+            );
+
+            // Seek + offset tracking + partial read + EOF.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: 5000,
+                    rdx: SEEK_SET,
+                    ..SyscallFrame::default()
+                }),
+                5000
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: (-100i64) as u64,
+                    rdx: SEEK_CUR,
+                    ..SyscallFrame::default()
+                }),
+                4900
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 3,
+                    rsi: data_page_0,
+                    rdx: 128,
+                    ..SyscallFrame::default()
+                }),
+                128
+            );
+            let partial = unsafe { core::slice::from_raw_parts(data_page_0 as *const u8, 128) };
+            assert_eq!(partial, &data[4900..5028]);
+
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: (-10i64) as u64,
+                    rdx: SEEK_END,
+                    ..SyscallFrame::default()
+                }),
+                9990
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 3,
+                    rsi: data_page_0,
+                    rdx: 32,
+                    ..SyscallFrame::default()
+                }),
+                10
+            );
+            let tail = unsafe { core::slice::from_raw_parts(data_page_0 as *const u8, 10) };
+            assert_eq!(tail, &data[9990..10_000]);
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 3,
+                    rsi: data_page_0,
+                    rdx: 32,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+
+            // Seek past EOF and invalid seek/FD combinations.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: 20,
+                    rdx: SEEK_END,
+                    ..SyscallFrame::default()
+                }),
+                10_020
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 3,
+                    rsi: data_page_0,
+                    rdx: 32,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: (-1i64) as u64,
+                    rdx: SEEK_SET,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: 0,
+                    rdx: SEEK_CUR,
+                    ..SyscallFrame::default()
+                }),
+                10_020
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: crate::tasking::fd::STDIN as u64,
+                    rsi: 0,
+                    rdx: SEEK_SET,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 4,
+                    rsi: 0,
+                    rdx: SEEK_SET,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 4,
+                    rsi: data_page_0,
+                    rdx: 16,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_CLOSE,
+                    rdi: 4,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Closing the descriptor succeeds once and rejects subsequent operations.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_CLOSE,
+                    rdi: 3,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_CLOSE,
+                    rdi: 3,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_FD_READ,
+                    rdi: 3,
+                    rsi: data_page_0,
+                    rdx: 16,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SEEK,
+                    rdi: 3,
+                    rsi: 0,
+                    rdx: SEEK_SET,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+        });
     }
 }
