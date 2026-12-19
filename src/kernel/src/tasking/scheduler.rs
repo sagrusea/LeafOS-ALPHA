@@ -179,6 +179,18 @@ struct Task {
     fds: [Option<FileDescriptor>; MAX_FDS],
 }
 
+pub const MAX_TASK_SURFACES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskSurface {
+    pub id: u64,
+    pub window_id: u32,
+    pub width: usize,
+    pub height: usize,
+    pub user_buf: u64,
+    pub byte_len: usize,
+}
+
 struct UserTask {
     address_space: AddressSpace,
     context: UserContext,
@@ -189,6 +201,9 @@ struct UserTask {
     memory_limit: usize,
     // Configured user stack size
     user_stack_size: usize,
+    // Per-process pixel surfaces (released automatically on task exit)
+    surfaces: [Option<TaskSurface>; MAX_TASK_SURFACES],
+    next_surface_id: u64,
 }
 
 fn save_current_user_rsp(scheduler: &mut Scheduler, current: usize) {
@@ -365,6 +380,8 @@ impl RunQueue {
                 dynamic_pages: 0,
                 memory_limit: 0,
                 user_stack_size,
+                surfaces: [None; MAX_TASK_SURFACES],
+                next_surface_id: 1,
             }),
             _stack: Some(stack),
             stack_top: Some(stack_top),
@@ -2068,6 +2085,9 @@ fn exit_current_with_status_and_group(exit_code: Option<u64>, terminate_group: b
         task.exit_code = exit_code;
         task.cleanup_pending = true;
         task.switch_pending_cpu = Some(cpu_index);
+        if let Some(user) = task.user.as_mut() {
+            user.surfaces = [None; MAX_TASK_SURFACES];
+        }
         let exit_fds = core::mem::replace(&mut task.fds, core::array::from_fn(|_| None));
         scheduler.wake_parent(current);
 
@@ -2275,6 +2295,82 @@ pub fn munmap_current(addr: u64, length: u64) -> Result<(), SchedulerError> {
     }
 
     user.dynamic_pages = user.dynamic_pages.saturating_sub(page_count);
+    Ok(())
+}
+
+/// Create a per-task pixel surface entry on the current user task.
+pub fn create_surface_current(
+    window_id: u32,
+    width: usize,
+    height: usize,
+    user_buf: u64,
+    byte_len: usize,
+) -> Result<u64, SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let cpu_index = current_runqueue_index();
+    let mut scheduler = RUN_QUEUES[cpu_index].lock();
+    let current = scheduler
+        .current_index(cpu_index)
+        .ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    let user = task.user.as_mut().ok_or(SchedulerError::InvalidContext)?;
+    let slot = user
+        .surfaces
+        .iter()
+        .position(Option::is_none)
+        .ok_or(SchedulerError::Full)?;
+    let id = user.next_surface_id;
+    user.next_surface_id = user
+        .next_surface_id
+        .checked_add(1)
+        .ok_or(SchedulerError::Full)?;
+    user.surfaces[slot] = Some(TaskSurface {
+        id,
+        window_id,
+        width,
+        height,
+        user_buf,
+        byte_len,
+    });
+    Ok(id)
+}
+
+/// Look up a pixel surface owned by the current user task.
+pub fn get_surface_current(surface_id: u64) -> Result<TaskSurface, SchedulerError> {
+    let scheduler = current_runqueue().lock();
+    let user = scheduler
+        .current_index(current_runqueue_index())
+        .and_then(|index| scheduler.tasks[index].as_ref())
+        .and_then(|task| task.user.as_ref())
+        .ok_or(SchedulerError::InvalidContext)?;
+    user.surfaces
+        .iter()
+        .flatten()
+        .copied()
+        .find(|surface| surface.id == surface_id)
+        .ok_or(SchedulerError::UnknownTask)
+}
+
+/// Destroy a pixel surface owned by the current user task.
+pub fn destroy_surface_current(surface_id: u64) -> Result<(), SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let cpu_index = current_runqueue_index();
+    let mut scheduler = RUN_QUEUES[cpu_index].lock();
+    let current = scheduler
+        .current_index(cpu_index)
+        .ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    let user = task.user.as_mut().ok_or(SchedulerError::InvalidContext)?;
+    let slot = user
+        .surfaces
+        .iter()
+        .position(|entry| entry.is_some_and(|surface| surface.id == surface_id))
+        .ok_or(SchedulerError::UnknownTask)?;
+    user.surfaces[slot] = None;
     Ok(())
 }
 
@@ -2511,6 +2607,8 @@ pub(crate) fn with_test_user_task<R>(
                 dynamic_pages: 0,
                 memory_limit: 0,
                 user_stack_size: crate::tasking::user_program::USER_STACK_SIZE,
+                surfaces: [None; MAX_TASK_SURFACES],
+                next_surface_id: 1,
             }),
             _stack: None,
             stack_top: None,
@@ -2907,6 +3005,9 @@ fn process_deferred_cleanup() {
                         .as_mut()
                         .expect("cleanup task disappeared");
                     task.cleanup_pending = false;
+                    if let Some(user) = task.user.as_mut() {
+                        user.surfaces = [None; MAX_TASK_SURFACES];
+                    }
                     let descriptors =
                         core::mem::replace(&mut task.fds, core::array::from_fn(|_| None));
                     cleanup_tasks[cleanup_count] = Some((task.id, descriptors));

@@ -118,6 +118,10 @@ impl FramebufferBuffer {
     pub fn addr(&self) -> usize {
         self.ptr.as_ptr() as usize
     }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
 }
 
 const MARGIN: usize = 8;
@@ -1571,6 +1575,226 @@ pub fn end_frame_with_rects(rects: &[(usize, usize, usize, usize)]) {
     });
 }
 
+/// Flushes an opaque rectangle from a RAM RGBA surface into the framebuffer
+/// back buffer under a single lock acquisition.
+///
+/// The destination rectangle is clipped once against the framebuffer bounds and
+/// the source rectangle against the source surface bounds. Rows are copied as
+/// contiguous spans using the framebuffer pitch (`info.stride`), never assuming
+/// tightly packed rows. When the framebuffer expects BGR ordering, each row is
+/// swizzled through a stack-allocated normal-RAM buffer before being written.
+pub fn flush_opaque_rect(
+    x: usize,
+    y: usize,
+    source_x: usize,
+    source_y: usize,
+    width: usize,
+    height: usize,
+    source_width: usize,
+    source_height: usize,
+    pixels: &[u8],
+) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let Some(writer) = WRITER.get() else {
+            return false;
+        };
+        let mut writer = writer.lock();
+        if writer.info.bytes_per_pixel != 4 {
+            return false;
+        }
+
+        let start_x = x.min(writer.info.width);
+        let start_y = y.min(writer.info.height);
+        let end_x = x.saturating_add(width).min(writer.info.width);
+        let end_y = y.saturating_add(height).min(writer.info.height);
+        if start_x >= end_x || start_y >= end_y {
+            return false;
+        }
+
+        let copied_width = end_x - start_x;
+        let copied_height = end_y - start_y;
+        if source_x
+            .checked_add(copied_width)
+            .is_none_or(|end| end > source_width)
+            || source_y
+                .checked_add(copied_height)
+                .is_none_or(|end| end > source_height)
+        {
+            return false;
+        }
+
+        let Some(source_stride) = source_width.checked_mul(4) else {
+            return false;
+        };
+        let Some(required_size) = source_stride.checked_mul(source_height) else {
+            return false;
+        };
+        if pixels.len() < required_size {
+            return false;
+        }
+
+        let Some(row_bytes) = copied_width.checked_mul(4) else {
+            return false;
+        };
+        let Some(required_back_buffer_size) = writer.info.stride.checked_mul(writer.info.height)
+        else {
+            return false;
+        };
+        if writer.back_buffer.len() < required_back_buffer_size {
+            return false;
+        }
+
+        let bgr = writer.info.bgr;
+        let mmio_start = writer.info.buffer.addr();
+        let mmio_size = writer.info.buffer.size();
+        let source_base = pixels.as_ptr() as usize;
+        let destination_base = writer.back_buffer.as_ptr() as usize;
+
+        for row in 0..copied_height {
+            let Some(source_row_start) = (source_y + row)
+                .checked_mul(source_stride)
+                .and_then(|offset| offset.checked_add(source_x.checked_mul(4)?))
+            else {
+                return false;
+            };
+            let Some(destination_row_start) = (start_y + row)
+                .checked_mul(writer.info.stride)
+                .and_then(|offset| offset.checked_add(start_x.checked_mul(4)?))
+            else {
+                return false;
+            };
+            let Some(source_row_end) = source_row_start.checked_add(row_bytes) else {
+                return false;
+            };
+            let Some(destination_row_end) = destination_row_start.checked_add(row_bytes) else {
+                return false;
+            };
+            if source_row_end > pixels.len() || destination_row_end > writer.back_buffer.len() {
+                return false;
+            }
+
+            let Some(source_address) = source_base.checked_add(source_row_start) else {
+                return false;
+            };
+            let Some(destination_address) = destination_base.checked_add(destination_row_start)
+            else {
+                return false;
+            };
+            if ranges_overlap(source_address, row_bytes, mmio_start, mmio_size)
+                || ranges_overlap(source_address, row_bytes, destination_address, row_bytes)
+            {
+                return false;
+            }
+
+            if bgr {
+                let mut row_buffer = [0u8; 256];
+                let mut offset = 0;
+                while offset < row_bytes {
+                    let chunk = (row_bytes - offset).min(row_buffer.len());
+                    let source_chunk =
+                        &pixels[source_row_start + offset..source_row_start + offset + chunk];
+                    for (dst, src) in row_buffer[..chunk]
+                        .chunks_exact_mut(4)
+                        .zip(source_chunk.chunks_exact(4))
+                    {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = src[3];
+                    }
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            row_buffer.as_ptr(),
+                            writer
+                                .back_buffer
+                                .as_mut_ptr()
+                                .add(destination_row_start + offset),
+                            chunk,
+                        );
+                    }
+                    offset += chunk;
+                }
+            } else {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        pixels.as_ptr().add(source_row_start),
+                        writer.back_buffer.as_mut_ptr().add(destination_row_start),
+                        row_bytes,
+                    );
+                }
+            }
+        }
+
+        writer.mark_dirty(start_x, start_y, copied_width, copied_height);
+        if !writer.defer_flush {
+            writer.flush_rect(start_x, start_y, copied_width, copied_height);
+        }
+        true
+    })
+}
+
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
+
+/// Flushes a single opaque scanline from a RAM buffer to the framebuffer back buffer.
+/// This is a fast path for the compositor's fully-opaque output surface.
+/// `source` must be exactly `width * 4` bytes (RGBA, alpha=0xff).
+pub fn flush_opaque_scanline(
+    x: usize,
+    y: usize,
+    width: usize,
+    source: &[u8],
+) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let Some(writer) = WRITER.get() else {
+            return false;
+        };
+        let mut writer = writer.lock();
+        if writer.info.bytes_per_pixel != 4 {
+            return false;
+        }
+        if y >= writer.info.height || x >= writer.info.width {
+            return false;
+        }
+        let end_x = x.saturating_add(width).min(writer.info.width);
+        let copied_width = end_x - x;
+        if copied_width == 0 {
+            return false;
+        }
+        if source.len() < copied_width * 4 {
+            return false;
+        }
+        let bgr = writer.info.bgr;
+        let destination_row_start = y * writer.info.stride + x * 4;
+        let destination_row = &mut writer.back_buffer
+            [destination_row_start..destination_row_start + copied_width * 4];
+        let source_row = &source[..copied_width * 4];
+        if bgr {
+            // Convert RGBA -> BGRA in-place while copying
+            for (dst, src) in destination_row.chunks_exact_mut(4).zip(source_row.chunks_exact(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
+            }
+        } else {
+            // Direct copy for RGB framebuffers
+            destination_row.copy_from_slice(source_row);
+        }
+        true
+    })
+}
+
 pub fn flush_rect(x: usize, y: usize, width: usize, height: usize) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         if let Some(writer) = WRITER.get() {
@@ -1740,6 +1964,67 @@ mod tests {
             &mut destination,
             TEST_WIDTH,
         ));
+    }
+
+    #[test_case]
+    fn opaque_rect_blit_respects_pitch_clips_and_swizzles_bgr() {
+        init_test_framebuffer();
+        reset_writer();
+        begin_frame();
+        let pitched_stride = TEST_STRIDE + 64;
+        {
+            let mut writer = WRITER.get().unwrap().lock();
+            writer.info.bgr = true;
+            writer.info.stride = pitched_stride;
+            writer.back_buffer = alloc::vec![0; pitched_stride * TEST_HEIGHT];
+        }
+
+        let source_width = 4;
+        let source_height = 2;
+        let mut pixels = alloc::vec![0u8; source_width * source_height * 4];
+        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[index as u8, 0x10, 0x20, 0xff]);
+        }
+
+        assert!(flush_opaque_rect(
+            TEST_WIDTH - 2,
+            TEST_HEIGHT - 1,
+            0,
+            0,
+            4,
+            2,
+            source_width,
+            source_height,
+            &pixels,
+        ));
+        assert!(!flush_opaque_rect(
+            TEST_WIDTH - 2,
+            TEST_HEIGHT - 1,
+            3,
+            0,
+            4,
+            2,
+            source_width,
+            source_height,
+            &pixels,
+        ));
+
+        {
+            let writer = WRITER.get().unwrap().lock();
+            let offset = (TEST_HEIGHT - 1) * pitched_stride + (TEST_WIDTH - 2) * 4;
+            assert_eq!(
+                &writer.back_buffer[offset..offset + 8],
+                &[0x20, 0x10, 0x00, 0xff, 0x20, 0x10, 0x01, 0xff]
+            );
+        }
+
+        {
+            let mut writer = WRITER.get().unwrap().lock();
+            writer.info.bgr = false;
+            writer.info.stride = TEST_STRIDE;
+            writer.back_buffer = alloc::vec![0; TEST_STRIDE * TEST_HEIGHT];
+        }
+        discard_pending_flush();
     }
 
     #[test_case]

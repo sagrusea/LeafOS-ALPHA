@@ -11,6 +11,7 @@ mod widgets;
 mod window_manager;
 
 pub use events::GuiEvent;
+pub use renderer::PresentSurfaceError;
 pub use renderer::flush_pending_gui_frame;
 pub use renderer::refresh_top_bar_if_due;
 pub use window_manager::Window;
@@ -893,6 +894,37 @@ pub fn draw_window_text_rows(owner: u64, id: u32, rows: &[GuiTextRow]) -> bool {
         render_window_area(owner, id, damage);
     }
     true
+}
+
+pub fn window_is_owned_by(owner: u64, window_id: u32) -> bool {
+    state()
+        .lock()
+        .windows
+        .iter()
+        .any(|window| window.visible && window.id == window_id && window.owner == owner)
+}
+
+/// Blit a clipped dirty sub-rectangle from a user pixel surface into the
+/// compositor's RAM output surface and record the screen rect in DamageTracker.
+pub fn present_user_surface(
+    owner: u64,
+    window_id: u32,
+    surface_width: usize,
+    surface_height: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
+) -> Result<Option<(usize, usize, usize, usize)>, PresentSurfaceError> {
+    renderer::present_user_surface(
+        owner,
+        window_id,
+        surface_width,
+        surface_height,
+        Rect::new(x, y, width, height),
+        copy_scanline,
+    )
 }
 
 pub fn show_desktop() {

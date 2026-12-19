@@ -260,17 +260,34 @@ fn refresh_compositor_layers_with_damage(
 
 fn present_damage(compositor: &Compositor, batch: DamageBatch) {
     let output = compositor.output();
+    let output_pixels = output.pixels();
+    let output_width = output.width();
+    let output_height = output.height();
+
     for rect in batch.iter() {
-        let _ = framebuffer::blit_rgba_snapshot_rect(
-            rect.x,
-            rect.y,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            output.width(),
-            output.height(),
-            output.pixels(),
+        // Clip to output bounds
+        let x = rect.x.min(output_width);
+        let y = rect.y.min(output_height);
+        let end_x = rect.x.saturating_add(rect.width).min(output_width);
+        let end_y = rect.y.saturating_add(rect.height).min(output_height);
+        if x >= end_x || y >= end_y {
+            continue;
+        }
+        let width = end_x - x;
+        let height = end_y - y;
+
+        // Fast path: compositor output is fully opaque (alpha=0xff), so the
+        // whole damaged rectangle can be copied without alpha blending.
+        let _ = framebuffer::flush_opaque_rect(
+            x,
+            y,
+            x,
+            y,
+            width,
+            height,
+            output_width,
+            output_height,
+            output_pixels,
         );
     }
 }
@@ -976,6 +993,84 @@ pub(super) fn append_cursor_damage(
     }
     rects[*count] = (x as usize, y as usize, POINTER_WIDTH, POINTER_ROWS.len());
     *count += 1;
+}
+
+pub(super) const WINDOW_TITLE_BAR_HEIGHT: usize = 40;
+
+pub(super) fn window_content_rect(window: &Window) -> Rect {
+    Rect::new(
+        window.x.saturating_add(1),
+        window.y.saturating_add(WINDOW_TITLE_BAR_HEIGHT),
+        window.width.saturating_sub(2),
+        window.height.saturating_sub(WINDOW_TITLE_BAR_HEIGHT + 1),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentSurfaceError {
+    InvalidWindow,
+    CopyFailed,
+}
+
+/// Blit a clipped dirty rectangle from a user-supplied pixel surface directly
+/// into the compositor's RAM output surface and record the clipped screen rect
+/// in its `DamageTracker`.
+pub(super) fn present_user_surface(
+    owner: u64,
+    window_id: u32,
+    surface_width: usize,
+    surface_height: usize,
+    dirty: Rect,
+    copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
+) -> Result<Option<(usize, usize, usize, usize)>, PresentSurfaceError> {
+    if !framebuffer::is_initialized() {
+        let gui = state().lock();
+        let exists = gui
+            .windows
+            .iter()
+            .any(|window| window.visible && window.id == window_id && window.owner == owner);
+        return if exists {
+            Ok(None)
+        } else {
+            Err(PresentSurfaceError::InvalidWindow)
+        };
+    }
+
+    let _canvas = CANVAS_LOCK.lock();
+    let Some(compositor) = compositor() else {
+        let gui = state().lock();
+        let exists = gui
+            .windows
+            .iter()
+            .any(|window| window.visible && window.id == window_id && window.owner == owner);
+        return if exists {
+            Ok(None)
+        } else {
+            Err(PresentSurfaceError::InvalidWindow)
+        };
+    };
+    let mut compositor = compositor.lock();
+    let window_content = {
+        let gui = state().lock();
+        let Some(window) = gui
+            .windows
+            .iter()
+            .find(|window| window.visible && window.id == window_id && window.owner == owner)
+        else {
+            return Err(PresentSurfaceError::InvalidWindow);
+        };
+        window_content_rect(window)
+    };
+    compositor
+        .blit_to_output(
+            window_content,
+            surface_width,
+            surface_height,
+            dirty,
+            copy_scanline,
+        )
+        .map(|clipped| clipped.map(|rect| (rect.x, rect.y, rect.width, rect.height)))
+        .map_err(|()| PresentSurfaceError::CopyFailed)
 }
 
 #[cfg(test)]

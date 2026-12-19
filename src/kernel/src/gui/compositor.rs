@@ -229,6 +229,10 @@ impl Surface {
         &self.pixels
     }
 
+    pub(super) fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
     pub(super) fn clear_transparent(&mut self) {
         self.pixels.fill(0);
     }
@@ -528,6 +532,78 @@ impl Compositor {
     pub(super) fn output(&self) -> &Surface {
         &self.output
     }
+
+    /// Clip `dirty` once against the source surface, `window_content`, and
+    /// screen/output bounds, copy scanlines directly into the compositor's RAM
+    /// `output` surface, and mark the clipped screen rect dirty.
+    pub(super) fn blit_to_output(
+        &mut self,
+        window_content: Rect,
+        surface_width: usize,
+        surface_height: usize,
+        dirty: Rect,
+        copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
+    ) -> Result<Option<Rect>, ()> {
+        blit_clipped_surface_region(
+            &mut self.output,
+            &mut self.damage,
+            self.screen,
+            window_content,
+            surface_width,
+            surface_height,
+            dirty,
+            copy_scanline,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_clipped_surface_region(
+    output: &mut Surface,
+    damage: &mut DamageTracker,
+    screen: Rect,
+    window_content: Rect,
+    surface_width: usize,
+    surface_height: usize,
+    dirty: Rect,
+    mut copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
+) -> Result<Option<Rect>, ()> {
+    if surface_width == 0 || surface_height == 0 || dirty.is_empty() || window_content.is_empty() {
+        return Ok(None);
+    }
+    let surface_bounds = Rect::new(0, 0, surface_width, surface_height);
+    let Some(local) = dirty.intersection(surface_bounds) else {
+        return Ok(None);
+    };
+    let (Some(screen_x), Some(screen_y)) = (
+        window_content.x.checked_add(local.x),
+        window_content.y.checked_add(local.y),
+    ) else {
+        return Ok(None);
+    };
+    let candidate = Rect::new(screen_x, screen_y, local.width, local.height);
+    let output_bounds = Rect::new(0, 0, output.width(), output.height());
+    let Some(clipped) = candidate
+        .intersection(window_content)
+        .and_then(|rect| rect.intersection(screen))
+        .and_then(|rect| rect.intersection(output_bounds))
+    else {
+        return Ok(None);
+    };
+
+    let source_x = clipped.x - window_content.x;
+    let source_y = clipped.y - window_content.y;
+    let destination_stride = output.width() * PIXEL_BYTES;
+    let row_bytes = clipped.width * PIXEL_BYTES;
+    let destination_pixels = output.pixels_mut();
+    for row in 0..clipped.height {
+        let destination_start = (clipped.y + row) * destination_stride + clipped.x * PIXEL_BYTES;
+        let destination_row = &mut destination_pixels[destination_start..destination_start + row_bytes];
+        copy_scanline(source_x, source_y + row, clipped.width, destination_row)?;
+    }
+
+    damage.add(clipped, screen);
+    Ok(Some(clipped))
 }
 
 #[cfg(test)]
@@ -674,5 +750,58 @@ mod tests {
         let batch = damage.take();
         let rects: Vec<_> = batch.iter().collect();
         assert_eq!(rects, [Rect::new(0, 0, 65, 1)]);
+    }
+
+    #[test_case]
+    fn blit_to_output_clips_once_and_marks_damage() {
+        let mut compositor = Compositor::new(10, 8).expect("compositor allocation");
+        let source_width = 6;
+        let source_height = 5;
+        let mut source = [0u8; 6 * 5 * PIXEL_BYTES];
+        for y in 0..source_height {
+            for x in 0..source_width {
+                let offset = (y * source_width + x) * PIXEL_BYTES;
+                source[offset] = x as u8;
+                source[offset + 1] = y as u8;
+                source[offset + 2] = 0x77;
+                source[offset + 3] = 0xff;
+            }
+        }
+
+        // Window content starts at (7, 5) with size (5, 4); screen is (10, 8).
+        // Dirty rect (1, 1, 10, 10) clips to surface (1..6, 1..5), window content
+        // (7..12, 5..9), and screen (0..10, 0..8) => screen rect (8, 6, 2, 2).
+        let window_content = Rect::new(7, 5, 5, 4);
+        let clipped = compositor
+            .blit_to_output(
+                window_content,
+                source_width,
+                source_height,
+                Rect::new(1, 1, 10, 10),
+                |sx, sy, width, dst| {
+                    let start = (sy * source_width + sx) * PIXEL_BYTES;
+                    dst.copy_from_slice(&source[start..start + width * PIXEL_BYTES]);
+                    Ok(())
+                },
+            )
+            .expect("blit succeeds");
+        assert_eq!(clipped, Some(Rect::new(8, 6, 2, 2)));
+
+        let pixels = compositor.output().pixels();
+        let pixel_at = |x: usize, y: usize| {
+            let offset = (y * 10 + x) * PIXEL_BYTES;
+            [
+                pixels[offset],
+                pixels[offset + 1],
+                pixels[offset + 2],
+                pixels[offset + 3],
+            ]
+        };
+        assert_eq!(pixel_at(8, 6), [1, 1, 0x77, 0xff]);
+        assert_eq!(pixel_at(9, 7), [2, 2, 0x77, 0xff]);
+        assert_eq!(pixel_at(7, 5), [0, 0, 0, 0]);
+
+        let batch = compositor.damage.take();
+        assert_eq!(batch.iter().collect::<Vec<_>>(), [Rect::new(8, 6, 2, 2)]);
     }
 }

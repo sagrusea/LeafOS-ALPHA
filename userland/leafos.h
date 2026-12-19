@@ -43,6 +43,9 @@ typedef long long leafos_result_t;
 #define LEAFOS_SYS_MMAP 31
 #define LEAFOS_SYS_MUNMAP 32
 #define LEAFOS_SYS_MEMORY_LIMIT 33
+#define LEAFOS_SYS_SURFACE_CREATE 34
+#define LEAFOS_SYS_SURFACE_PRESENT 35
+#define LEAFOS_SYS_SURFACE_DESTROY 36
 
 #define LEAFOS_MAX_SYSCALL_BUFFER 4096
 #define LEAFOS_MAX_SYSCALL_PATH 255
@@ -249,6 +252,22 @@ void leafos_shutdown(void) __attribute__((noreturn));
 void *leafos_mmap(void *addr, leafos_size_t length, int prot, int flags, int fd, leafos_size_t offset);
 leafos_result_t leafos_munmap(void *addr, leafos_size_t length);
 leafos_result_t leafos_memory_limit(leafos_size_t limit);
+
+/* Per-process pixel surface syscalls */
+leafos_result_t leafos_surface_create(
+    leafos_u64 window_id,
+    leafos_size_t width,
+    leafos_size_t height,
+    const void *pixel_buffer
+);
+leafos_result_t leafos_surface_present(
+    leafos_u64 surface_id,
+    leafos_size_t x,
+    leafos_size_t y,
+    leafos_size_t width,
+    leafos_size_t height
+);
+leafos_result_t leafos_surface_destroy(leafos_u64 surface_id);
 
 /* Heap allocator functions */
 void *leafos_malloc(leafos_size_t size);

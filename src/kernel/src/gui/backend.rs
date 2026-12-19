@@ -28,6 +28,19 @@ pub(super) trait DisplayRenderer: Sync {
         source_height: usize,
         pixels: &[u8],
     ) -> bool;
+    fn flush_opaque_scanline(&self, x: usize, y: usize, width: usize, source: &[u8]) -> bool;
+    fn flush_opaque_rect(
+        &self,
+        x: usize,
+        y: usize,
+        source_x: usize,
+        source_y: usize,
+        width: usize,
+        height: usize,
+        source_width: usize,
+        source_height: usize,
+        pixels: &[u8],
+    ) -> bool;
     fn begin_frame(&self);
     fn end_frame(&self);
     fn end_frame_with_rects(&self, rects: &[(usize, usize, usize, usize)]);
@@ -71,6 +84,35 @@ impl DisplayRenderer for RendererAdapter {
         pixels: &[u8],
     ) -> bool {
         framebuffer_driver::blit_rgba_snapshot_rect(
+            x,
+            y,
+            source_x,
+            source_y,
+            width,
+            height,
+            source_width,
+            source_height,
+            pixels,
+        )
+    }
+
+    fn flush_opaque_scanline(&self, x: usize, y: usize, width: usize, source: &[u8]) -> bool {
+        framebuffer_driver::flush_opaque_scanline(x, y, width, source)
+    }
+
+    fn flush_opaque_rect(
+        &self,
+        x: usize,
+        y: usize,
+        source_x: usize,
+        source_y: usize,
+        width: usize,
+        height: usize,
+        source_width: usize,
+        source_height: usize,
+        pixels: &[u8],
+    ) -> bool {
+        framebuffer_driver::flush_opaque_rect(
             x,
             y,
             source_x,
@@ -153,6 +195,30 @@ pub(super) fn blit_rgba_snapshot_rect(
     pixels: &[u8],
 ) -> bool {
     active().blit_rgba_snapshot_rect(
+        x,
+        y,
+        source_x,
+        source_y,
+        width,
+        height,
+        source_width,
+        source_height,
+        pixels,
+    )
+}
+
+pub(super) fn flush_opaque_rect(
+    x: usize,
+    y: usize,
+    source_x: usize,
+    source_y: usize,
+    width: usize,
+    height: usize,
+    source_width: usize,
+    source_height: usize,
+    pixels: &[u8],
+) -> bool {
+    active().flush_opaque_rect(
         x,
         y,
         source_x,

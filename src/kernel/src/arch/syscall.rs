@@ -86,6 +86,14 @@ pub const SYS_MMAP: u64 = 31;
 pub const SYS_MUNMAP: u64 = 32;
 /// Get/set per-task memory limit: `rdi=limit bytes` (0 to query current limit).
 pub const SYS_MEMORY_LIMIT: u64 = 33;
+/// Create a per-process pixel surface for an owned window:
+/// `rdi=window_id`, `rsi=width`, `rdx=height`, `r10=user_pixel_buf`.
+pub const SYS_SURFACE_CREATE: u64 = 34;
+/// Present a dirty sub-rectangle of an owned pixel surface:
+/// `rdi=surface_id`, `rsi=x`, `rdx=y`, `r10=w`, `r8=h`.
+pub const SYS_SURFACE_PRESENT: u64 = 35;
+/// Destroy an owned pixel surface: `rdi=surface_id`.
+pub const SYS_SURFACE_DESTROY: u64 = 36;
 pub const MAX_USER_TASK_RECORDS: usize = 8 * MAX_CPUS;
 
 pub const O_RDONLY: u64 = 0;
@@ -327,6 +335,9 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_MMAP => sys_mmap(frame),
         SYS_MUNMAP => sys_munmap(frame),
         SYS_MEMORY_LIMIT => sys_memory_limit(frame),
+        SYS_SURFACE_CREATE => sys_surface_create(frame),
+        SYS_SURFACE_PRESENT => sys_surface_present(frame),
+        SYS_SURFACE_DESTROY => sys_surface_destroy(frame),
         SYS_SHUTDOWN => crate::shutdown(),
         _ => SYSCALL_NOT_IMPLEMENTED,
     }
@@ -1391,6 +1402,138 @@ fn sys_memory_limit(frame: &SyscallFrame) -> u64 {
         Ok(current_limit) => current_limit,
         Err(crate::tasking::scheduler::SchedulerError::InvalidContext) => SYS_ERR_EINVAL,
         Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_surface_create(frame: &SyscallFrame) -> u64 {
+    if frame.rdi == 0
+        || frame.rdi > u32::MAX as u64
+        || frame.rsi == 0
+        || frame.rdx == 0
+        || frame.rsi > usize::MAX as u64
+        || frame.rdx > usize::MAX as u64
+    {
+        return SYS_ERR_EINVAL;
+    }
+
+    let window_id = frame.rdi as u32;
+    let width = frame.rsi as usize;
+    let height = frame.rdx as usize;
+    let user_buf = frame.r10;
+
+    let Some(byte_len) = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return SYS_ERR_EINVAL;
+    };
+
+    if user_buf < USER_SPACE_START
+        || user_buf >= USER_SPACE_END
+        || user_buf
+            .checked_add(byte_len as u64)
+            .is_none_or(|end| end > USER_SPACE_END)
+    {
+        return SYS_ERR_EFAULT;
+    }
+
+    if crate::tasking::scheduler::validate_current_user_range(user_buf, byte_len, false).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+
+    let owner = crate::tasking::scheduler::current_task_id()
+        .map(|task| task.get())
+        .unwrap_or(0);
+    if !crate::gui::window_is_owned_by(owner, window_id) {
+        return SYS_ERR_EINVAL;
+    }
+
+    match crate::tasking::scheduler::create_surface_current(
+        window_id, width, height, user_buf, byte_len,
+    ) {
+        Ok(surface_id) => surface_id,
+        Err(crate::tasking::scheduler::SchedulerError::Full) => SYS_ERR_ENOMEM,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidContext)
+        | Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_surface_present(frame: &SyscallFrame) -> u64 {
+    if frame.rdi == 0
+        || frame.rsi > usize::MAX as u64
+        || frame.rdx > usize::MAX as u64
+        || frame.r10 > usize::MAX as u64
+        || frame.r8 > usize::MAX as u64
+    {
+        return SYS_ERR_EINVAL;
+    }
+
+    let surface = match crate::tasking::scheduler::get_surface_current(frame.rdi) {
+        Ok(surface) => surface,
+        Err(_) => return SYS_ERR_EINVAL,
+    };
+
+    if crate::tasking::scheduler::validate_current_user_range(
+        surface.user_buf,
+        surface.byte_len,
+        false,
+    )
+    .is_err()
+    {
+        return SYS_ERR_EFAULT;
+    }
+
+    let x = frame.rsi as usize;
+    let y = frame.rdx as usize;
+    let w = frame.r10 as usize;
+    let h = frame.r8 as usize;
+    let owner = crate::tasking::scheduler::current_task_id()
+        .map(|task| task.get())
+        .unwrap_or(0);
+
+    match crate::gui::present_user_surface(
+        owner,
+        surface.window_id,
+        surface.width,
+        surface.height,
+        x,
+        y,
+        w,
+        h,
+        |sx, sy, _width, dst| {
+            let row_offset = sy
+                .checked_mul(surface.width)
+                .and_then(|n| n.checked_add(sx))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(())?;
+            let end_offset = row_offset.checked_add(dst.len()).ok_or(())?;
+            if end_offset > surface.byte_len {
+                return Err(());
+            }
+            let src_addr = surface.user_buf.checked_add(row_offset as u64).ok_or(())?;
+            crate::tasking::scheduler::copy_from_current_user(src_addr, dst).map_err(|_| ())
+        },
+    ) {
+        Ok(_) => 0,
+        Err(crate::gui::PresentSurfaceError::InvalidWindow) => SYS_ERR_EINVAL,
+        Err(crate::gui::PresentSurfaceError::CopyFailed) => SYS_ERR_EFAULT,
+    }
+}
+
+#[inline(never)]
+fn sys_surface_destroy(frame: &SyscallFrame) -> u64 {
+    if frame.rdi == 0 {
+        return SYS_ERR_EINVAL;
+    }
+    match crate::tasking::scheduler::destroy_surface_current(frame.rdi) {
+        Ok(()) => 0,
+        Err(crate::tasking::scheduler::SchedulerError::UnknownTask)
+        | Err(crate::tasking::scheduler::SchedulerError::InvalidContext)
+        | Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
         Err(_) => SYS_ERR_EIO,
     }
 }
@@ -2892,5 +3035,160 @@ mod tests {
         });
 
         // If we get here without panic, cleanup worked correctly
+    }
+
+    #[test_case]
+    fn surface_syscalls_validate_bounds_ownership_and_lifecycle() {
+        assert_eq!(
+            [SYS_SURFACE_CREATE, SYS_SURFACE_PRESENT, SYS_SURFACE_DESTROY],
+            [34, 35, 36]
+        );
+
+        let dispatch = |frame: SyscallFrame| -> u64 {
+            syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+        };
+
+        assert_eq!(
+            dispatch(SyscallFrame {
+                rax: SYS_SURFACE_CREATE,
+                rdi: 1,
+                rsi: 0,
+                rdx: 4,
+                r10: mm::USER_SPACE_START + 0x2000,
+                ..SyscallFrame::default()
+            }),
+            SYS_ERR_EINVAL
+        );
+        assert_eq!(
+            dispatch(SyscallFrame {
+                rax: SYS_SURFACE_CREATE,
+                rdi: 1,
+                rsi: (usize::MAX / 2) as u64,
+                rdx: 4,
+                r10: mm::USER_SPACE_START + 0x2000,
+                ..SyscallFrame::default()
+            }),
+            SYS_ERR_EINVAL
+        );
+        assert_eq!(
+            dispatch(SyscallFrame {
+                rax: SYS_SURFACE_CREATE,
+                rdi: 1,
+                rsi: 4,
+                rdx: 4,
+                r10: 0xffff_8000_0000_0000,
+                ..SyscallFrame::default()
+            }),
+            SYS_ERR_EFAULT
+        );
+        assert_eq!(
+            dispatch(SyscallFrame {
+                rax: SYS_SURFACE_DESTROY,
+                rdi: 0,
+                ..SyscallFrame::default()
+            }),
+            SYS_ERR_EINVAL
+        );
+
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let owner = crate::tasking::scheduler::current_task_id()
+                .expect("test user task id")
+                .get();
+            let window_id = crate::gui::create_window(owner, 10, 10, 200, 150, b"surf")
+                .expect("create test window");
+            let buf_addr = mm::USER_SPACE_START + 0x2000;
+            let pixels = [0xaa_u8; 4 * 4 * 4];
+            crate::tasking::scheduler::copy_to_current_user(buf_addr, &pixels)
+                .expect("write test pixels");
+
+            // Unowned window id must be rejected.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SURFACE_CREATE,
+                    rdi: u64::from(window_id.wrapping_add(1)),
+                    rsi: 4,
+                    rdx: 4,
+                    r10: buf_addr,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Buffer extending past mapped test page fails validation.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SURFACE_CREATE,
+                    rdi: u64::from(window_id),
+                    rsi: 64,
+                    rdx: 64,
+                    r10: buf_addr,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EFAULT
+            );
+
+            let surface_id = dispatch(SyscallFrame {
+                rax: SYS_SURFACE_CREATE,
+                rdi: u64::from(window_id),
+                rsi: 4,
+                rdx: 4,
+                r10: buf_addr,
+                ..SyscallFrame::default()
+            });
+            assert!(surface_id > 0 && (surface_id as i64) > 0);
+
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SURFACE_PRESENT,
+                    rdi: surface_id,
+                    rsi: 0,
+                    rdx: 0,
+                    r10: 4,
+                    r8: 4,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SURFACE_PRESENT,
+                    rdi: surface_id + 1,
+                    rsi: 0,
+                    rdx: 0,
+                    r10: 4,
+                    r8: 4,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SURFACE_DESTROY,
+                    rdi: surface_id,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SURFACE_DESTROY,
+                    rdi: surface_id,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Leave one surface created so task exit cleans it up.
+            let leaked_surface = dispatch(SyscallFrame {
+                rax: SYS_SURFACE_CREATE,
+                rdi: u64::from(window_id),
+                rsi: 2,
+                rdx: 2,
+                r10: buf_addr,
+                ..SyscallFrame::default()
+            });
+            assert!(leaked_surface > 0 && (leaked_surface as i64) > 0);
+            assert!(crate::gui::close_window_owned(window_id, owner));
+        });
     }
 }

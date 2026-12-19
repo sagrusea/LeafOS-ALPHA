@@ -40,6 +40,8 @@ impl EventQueue {
     }
 
     pub(super) fn push(&mut self, owner: u64, event: GuiEvent) {
+        // Coalesce consecutive mouse motion events for the same owner into the latest position.
+        // This prevents fast cursor movement from flooding the queue with redundant frames.
         if let GuiEvent::Mouse {
             buttons,
             wheel_delta: 0,
@@ -54,13 +56,15 @@ impl EventQueue {
                 if event_owner != owner {
                     continue;
                 }
-                if let GuiEvent::Mouse {
-                    buttons: previous_buttons,
-                    wheel_delta: 0,
-                    ..
-                } = previous
-                    && previous_buttons == buttons
-                {
+                if matches!(
+                    previous,
+                    GuiEvent::Mouse {
+                        buttons: previous_buttons,
+                        wheel_delta: 0,
+                        ..
+                    } if previous_buttons == buttons
+                ) {
+                    // Replace the previous mouse motion with the latest one
                     self.entries[index] = Some((owner, event));
                     return;
                 }
@@ -875,6 +879,87 @@ mod tests {
                 x: 15,
                 y: 25,
                 button: 1,
+            })
+        );
+        assert_eq!(events.pop(3), None);
+    }
+
+    #[test_case]
+    fn mouse_coalescing_preserves_button_release_transitions() {
+        let mut events = EventQueue::new();
+        events.push(
+            3,
+            GuiEvent::Mouse {
+                x: 10,
+                y: 20,
+                buttons: 1,
+                wheel_delta: 0,
+            },
+        );
+        events.push(
+            3,
+            GuiEvent::Mouse {
+                x: 11,
+                y: 21,
+                buttons: 1,
+                wheel_delta: 0,
+            },
+        );
+        events.push(
+            3,
+            GuiEvent::Mouse {
+                x: 12,
+                y: 22,
+                buttons: 0,
+                wheel_delta: 0,
+            },
+        );
+
+        assert_eq!(
+            events.pop(3),
+            Some(GuiEvent::Mouse {
+                x: 11,
+                y: 21,
+                buttons: 1,
+                wheel_delta: 0,
+            })
+        );
+        assert_eq!(
+            events.pop(3),
+            Some(GuiEvent::Mouse {
+                x: 12,
+                y: 22,
+                buttons: 0,
+                wheel_delta: 0,
+            })
+        );
+        assert_eq!(events.pop(3), None);
+
+        events.push(
+            3,
+            GuiEvent::Mouse {
+                x: 13,
+                y: 23,
+                buttons: 0,
+                wheel_delta: 0,
+            },
+        );
+        events.push(
+            3,
+            GuiEvent::Mouse {
+                x: 14,
+                y: 24,
+                buttons: 0,
+                wheel_delta: 0,
+            },
+        );
+        assert_eq!(
+            events.pop(3),
+            Some(GuiEvent::Mouse {
+                x: 14,
+                y: 24,
+                buttons: 0,
+                wheel_delta: 0,
             })
         );
         assert_eq!(events.pop(3), None);

@@ -266,3 +266,26 @@ leafos_memory_limit:
     mov eax, 33
     syscall
     ret
+
+.global leafos_surface_create
+.type leafos_surface_create, @function
+leafos_surface_create:
+    mov r10, rcx
+    mov eax, 34
+    syscall
+    ret
+
+.global leafos_surface_present
+.type leafos_surface_present, @function
+leafos_surface_present:
+    mov r10, rcx
+    mov eax, 35
+    syscall
+    ret
+
+.global leafos_surface_destroy
+.type leafos_surface_destroy, @function
+leafos_surface_destroy:
+    mov eax, 36
+    syscall
+    ret
