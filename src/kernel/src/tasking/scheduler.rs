@@ -1,5 +1,6 @@
 use crate::arch::user::{UserContext, UserContextError};
 use crate::mm::{self, AddressSpace, PAGE_SIZE};
+use crate::tasking::user_program::{USER_STACK_SIZE, USER_STACK_TOP};
 #[cfg(test)]
 use crate::serial_println;
 use crate::sync::Mutex;
@@ -2151,6 +2152,11 @@ pub fn mmap_current(
         }
     }
 
+    // Reject MAP_FIXED for addresses outside user space (including 0x0)
+    if _flags & 16 != 0 && (addr < crate::mm::USER_SPACE_START || addr >= crate::mm::USER_SPACE_END) {
+        return Err(SchedulerError::InvalidContext);
+    }
+
     // Find a suitable address range
     let start_page = if addr == 0 {
         // Kernel chooses: find first available range
@@ -2170,16 +2176,41 @@ pub fn mmap_current(
             x86_64::VirtAddr::new(addr)
         );
         // Check for overlaps with existing mappings
+        let is_map_fixed = _flags & 16 != 0;
         for i in 0..page_count {
             let check_page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
                 x86_64::VirtAddr::new(addr + i as u64 * PAGE_SIZE)
             );
             if user.address_space.user_page_access(check_page).is_some() {
-                return Err(SchedulerError::InvalidState);
+                if is_map_fixed {
+                    // MAP_FIXED: unmap overlapping dynamic pages and decrement dynamic_pages
+                    user.address_space.unmap_user_page(check_page)
+                        .map_err(|_| SchedulerError::InvalidState)?;
+                    user.dynamic_pages = user.dynamic_pages.saturating_sub(1);
+                } else {
+                    return Err(SchedulerError::InvalidState);
+                }
             }
         }
         page
     };
+
+    // Stack overlap check: reject mappings that overlap with the user stack
+    let mapping_start = start_page.start_address().as_u64();
+    // Round length up to page boundary with checked arithmetic
+    let rounded_len = length
+        .checked_add(PAGE_SIZE - 1)
+        .and_then(|v| v.checked_div(PAGE_SIZE))
+        .and_then(|v| v.checked_mul(PAGE_SIZE))
+        .ok_or(SchedulerError::InvalidContext)?;
+    let mapping_end = mapping_start
+        .checked_add(rounded_len)
+        .ok_or(SchedulerError::InvalidContext)?;
+    let stack_top = USER_STACK_TOP;
+    let stack_bottom = stack_top.saturating_sub(USER_STACK_SIZE as u64);
+    if mapping_start < stack_top && mapping_end > stack_bottom {
+        return Err(SchedulerError::InvalidContext);
+    }
 
     // Map the pages
     for i in 0..page_count {
@@ -2224,6 +2255,16 @@ pub fn munmap_current(addr: u64, length: u64) -> Result<(), SchedulerError> {
     }
 
     let page_count = (length / PAGE_SIZE) as usize;
+
+    // Pre-check: verify every page in [addr, end) is currently mapped as an owned dynamic user mapping
+    for i in 0..page_count {
+        let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            x86_64::VirtAddr::new(addr + i as u64 * PAGE_SIZE)
+        );
+        if user.address_space.user_page_access(page).is_none() {
+            return Err(SchedulerError::InvalidState);
+        }
+    }
 
     for i in 0..page_count {
         let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
@@ -2467,6 +2508,9 @@ pub(crate) fn with_test_user_task<R>(
                 address_space,
                 context,
                 syscall_user_rsp: 0,
+                dynamic_pages: 0,
+                memory_limit: 0,
+                user_stack_size: crate::tasking::user_program::USER_STACK_SIZE,
             }),
             _stack: None,
             stack_top: None,

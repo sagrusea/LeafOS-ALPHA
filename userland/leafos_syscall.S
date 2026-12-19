@@ -244,3 +244,25 @@ leafos_shutdown:
     mov eax, 26
     syscall
     ud2
+
+.global leafos_mmap
+.type leafos_mmap, @function
+leafos_mmap:
+    mov r10, r8
+    mov eax, 31
+    syscall
+    ret
+
+.global leafos_munmap
+.type leafos_munmap, @function
+leafos_munmap:
+    mov eax, 32
+    syscall
+    ret
+
+.global leafos_memory_limit
+.type leafos_memory_limit, @function
+leafos_memory_limit:
+    mov eax, 33
+    syscall
+    ret

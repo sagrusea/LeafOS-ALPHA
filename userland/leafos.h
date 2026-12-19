@@ -5,6 +5,10 @@ typedef unsigned long leafos_size_t;
 typedef unsigned long long leafos_u64;
 typedef long long leafos_result_t;
 
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+
 #define LEAFOS_SYS_GET_TICKS 0
 #define LEAFOS_SYS_EXIT 1
 #define LEAFOS_SYS_WRITE 2
@@ -36,6 +40,9 @@ typedef long long leafos_result_t;
 #define LEAFOS_SYS_TASK_LIST 28
 #define LEAFOS_SYS_OPEN 29
 #define LEAFOS_SYS_SEEK 30
+#define LEAFOS_SYS_MMAP 31
+#define LEAFOS_SYS_MUNMAP 32
+#define LEAFOS_SYS_MEMORY_LIMIT 33
 
 #define LEAFOS_MAX_SYSCALL_BUFFER 4096
 #define LEAFOS_MAX_SYSCALL_PATH 255
@@ -62,6 +69,18 @@ typedef long long leafos_result_t;
 #define LEAFOS_SEEK_SET 0
 #define LEAFOS_SEEK_CUR 1
 #define LEAFOS_SEEK_END 2
+
+/* Memory protection flags for mmap */
+#define LEAFOS_PROT_READ 1
+#define LEAFOS_PROT_WRITE 2
+#define LEAFOS_PROT_EXEC 4
+
+/* Memory mapping flags for mmap */
+#define LEAFOS_MAP_SHARED 1
+#define LEAFOS_MAP_PRIVATE 2
+#define LEAFOS_MAP_FIXED 16
+#define LEAFOS_MAP_ANONYMOUS 32
+#define LEAFOS_MAP_ANON LEAFOS_MAP_ANONYMOUS
 
 /*
  * GUI events: 1=key, 2=window-local mouse state, 3=window closed,
@@ -225,5 +244,15 @@ leafos_result_t leafos_remove(
 leafos_result_t leafos_kill(leafos_u64 task_id);
 leafos_result_t leafos_sysinfo(leafos_sysinfo_t *info, leafos_size_t buffer_length);
 void leafos_shutdown(void) __attribute__((noreturn));
+
+/* Memory management syscalls */
+void *leafos_mmap(void *addr, leafos_size_t length, int prot, int flags, int fd, leafos_size_t offset);
+leafos_result_t leafos_munmap(void *addr, leafos_size_t length);
+leafos_result_t leafos_memory_limit(leafos_size_t limit);
+
+/* Heap allocator functions */
+void *leafos_malloc(leafos_size_t size);
+void leafos_free(void *ptr);
+void *leafos_realloc(void *ptr, leafos_size_t size);
 
 #endif

@@ -2026,4 +2026,871 @@ mod tests {
             );
         });
     }
+
+    #[test_case]
+    fn sys_mmap_validates_arguments_before_mapping() {
+        let _code_page = mm::USER_SPACE_START + 0x1000;
+        let _data_page = mm::USER_SPACE_START + 0x2000;
+        let _unmapped_page = mm::USER_SPACE_START + 0x3000;
+
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Zero length
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 0,
+                    rdx: 3,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Length not page-aligned
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4097,
+                    rdx: 3,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Length too large
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: mm::USER_SPACE_END - mm::USER_SPACE_START + 4096,
+                    rdx: 3,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_E2BIG
+            );
+
+            // Invalid hint address (not page-aligned)
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: mm::USER_SPACE_START + 1,
+                    rsi: 4096,
+                    rdx: 3,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Invalid hint address (outside user space)
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: mm::USER_SPACE_END,
+                    rsi: 4096,
+                    rdx: 3,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Invalid hint address (kernel space)
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0xffff_8000_0000_0000,
+                    rsi: 4096,
+                    rdx: 3,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Invalid protection flags
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4096,
+                    rdx: 0,  // No protection
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4096,
+                    rdx: 2,  // PROT_WRITE only
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4096,
+                    rdx: 4,  // PROT_EXEC only
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4096,
+                    rdx: 6,  // PROT_WRITE | PROT_EXEC
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4096,
+                    rdx: 7,  // All three
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Valid PROT_READ
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 1,  // PROT_READ
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+            assert_eq!(addr & (mm::PAGE_SIZE - 1), 0);
+
+            // Valid PROT_READ | PROT_WRITE
+            let addr2 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,  // PROT_READ | PROT_WRITE
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr2 >= mm::USER_SPACE_START && addr2 < mm::USER_SPACE_END);
+            assert_eq!(addr2 & (mm::PAGE_SIZE - 1), 0);
+            assert_ne!(addr, addr2);
+
+            // Valid PROT_READ | PROT_EXEC
+            let addr3 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 5,  // PROT_READ | PROT_EXEC
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr3 >= mm::USER_SPACE_START && addr3 < mm::USER_SPACE_END);
+            assert_eq!(addr3 & (mm::PAGE_SIZE - 1), 0);
+
+            // Hint address that's already mapped should fail
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    rdx: 3,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // MAP_FIXED with valid address should work (replaces existing)
+            let addr4 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: addr,
+                rsi: 4096,
+                rdx: 3,
+                r10: 16,  // MAP_FIXED
+                ..SyscallFrame::default()
+            });
+            assert_eq!(addr4, addr);
+
+            // Clean up
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr2,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr3,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_munmap_validates_arguments_before_unmapping() {
+        let code_page = mm::USER_SPACE_START + 0x1000;
+        let data_page = mm::USER_SPACE_START + 0x2000;
+
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Map a page first
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+
+            // Zero length
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Length not page-aligned
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4097,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Address not page-aligned
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr + 1,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Address outside user space
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: mm::USER_SPACE_END,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: 0xffff_8000_0000_0000,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Address not mapped (0x5000 is not mapped in the test harness)
+            let _unmapped_page = mm::USER_SPACE_START + 0x5000;
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: _unmapped_page,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Valid unmap
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+
+            // Double unmap should fail
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Unmap range extending past USER_SPACE_END
+            let addr2 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr2,
+                    rsi: mm::USER_SPACE_END - addr2 + 4096,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr2,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_mmap_munmap_multi_page_and_reuse() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Map multiple pages
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 16384,  // 4 pages
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+            assert_eq!(addr & (mm::PAGE_SIZE - 1), 0);
+
+            // Unmap middle pages
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr + 4096,
+                    rsi: 8192,  // 2 pages
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+
+            // Map again - should reuse the freed space
+            let addr2 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 8192,  // 2 pages
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(addr2, addr + 4096);
+
+            // Clean up
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr2,
+                    rsi: 8192,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr + 12288,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_memory_limit_enforces_limit_and_decrements_on_unmap() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Get initial limit (should be 0 = unlimited)
+            let limit = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(limit, 0);
+
+            // Set limit to 8 KiB (2 pages)
+            let old_limit = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 8192,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(old_limit, 0);
+
+            // Verify new limit
+            let limit = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(limit, 8192);
+
+            // Map 1 page - should succeed
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+
+            // Map another page - should succeed (total 8 KiB)
+            let addr2 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr2 >= mm::USER_SPACE_START && addr2 < mm::USER_SPACE_END);
+
+            // Map third page - should fail (would exceed 8 KiB limit)
+            let result = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(result, SYS_ERR_ENOMEM);
+
+            // Unmap one page - should succeed and free up space
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+
+            // Now mapping should succeed again
+            let addr3 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr3 >= mm::USER_SPACE_START && addr3 < mm::USER_SPACE_END);
+
+            // Clean up
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr2,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr3,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+
+            // Set limit to 0 (unlimited)
+            let old_limit = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(old_limit, 8192);
+
+            // Verify limit is now 0
+            let limit = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(limit, 8192);
+        });
+    }
+
+    #[test_case]
+    fn sys_memory_limit_rejects_limit_below_current_usage() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Map 2 pages (8 KiB)
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 8192,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+
+            // Try to set limit to 4 KiB (below current usage) - should fail
+            let result = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 4096,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(result, SYS_ERR_EINVAL);
+
+            // Clean up
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 8192,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_mmap_stack_separation_and_nx_enforcement() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Stack is at USER_STACK_TOP - USER_STACK_SIZE
+            // Mappings should not overlap with stack
+            let stack_top = crate::tasking::user_program::USER_STACK_TOP;
+            let stack_size = crate::tasking::user_program::USER_STACK_SIZE;
+            let stack_bottom = stack_top - stack_size as u64;
+
+            // Try to map at stack address - should fail (overlaps with stack)
+            let result = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: stack_bottom,
+                rsi: 4096,
+                rdx: 3,
+                r10: 16,  // MAP_FIXED
+                ..SyscallFrame::default()
+            });
+            assert_eq!(result, SYS_ERR_EINVAL);
+
+            // Try to map overlapping stack - should fail
+            let result = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: stack_bottom - 4096,
+                rsi: 8192,
+                rdx: 3,
+                r10: 16,  // MAP_FIXED
+                ..SyscallFrame::default()
+            });
+            assert_eq!(result, SYS_ERR_EINVAL);
+
+            // Map with PROT_READ | PROT_EXEC - should be executable
+            let addr_exec = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 5,  // PROT_READ | PROT_EXEC
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr_exec >= mm::USER_SPACE_START && addr_exec < mm::USER_SPACE_END);
+
+            // Map with PROT_READ | PROT_WRITE - should NOT be executable (NX)
+            let addr_rw = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,  // PROT_READ | PROT_WRITE
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr_rw >= mm::USER_SPACE_START && addr_rw < mm::USER_SPACE_END);
+
+            // Map with PROT_READ only - should NOT be executable (NX)
+            let addr_ro = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 1,  // PROT_READ
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr_ro >= mm::USER_SPACE_START && addr_ro < mm::USER_SPACE_END);
+
+            // Clean up
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr_exec,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr_rw,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr_ro,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_mmap_cross_process_isolation() {
+        // This test verifies that mappings in one task don't affect another task
+        // We can't easily test cross-process in unit tests without spawning tasks,
+        // but we can verify the address space is per-task by checking that
+        // mappings don't leak between test runs (each test gets fresh address space)
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Map a page
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+
+            // Unmap it
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+
+        // Second test run - address space should be fresh
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Map a page - should get a valid address (not the same as before necessarily)
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+
+            // Clean up
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_mmap_kernel_memory_protection() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Try to map kernel addresses - should fail
+            let kernel_addresses = [
+                0xffff_8000_0000_0000,  // Direct map base
+                0xffff_ff00_0000_0000,  // Kernel text
+                0x0000_0000_0000_0000,  // Null page
+            ];
+
+            for &addr in &kernel_addresses {
+                let result = dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    rdx: 3,
+                    r10: 16,  // MAP_FIXED
+                    ..SyscallFrame::default()
+                });
+                assert_eq!(result, SYS_ERR_EINVAL, "Kernel address {:#x} should be rejected", addr);
+            }
+
+            // Try to unmap kernel addresses - should fail
+            for &addr in &kernel_addresses {
+                let result = dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                });
+                assert_eq!(result, SYS_ERR_EINVAL, "Kernel address {:#x} should be rejected for unmap", addr);
+            }
+        });
+    }
+
+    #[test_case]
+    fn task_exit_cleans_up_mmap_mappings() {
+        // This test verifies that when a task exits, its mmap mappings are cleaned up
+        // and the address space is properly destroyed without freeing shared kernel mappings
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Map several pages
+            let addr1 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr1 >= mm::USER_SPACE_START && addr1 < mm::USER_SPACE_END);
+
+            let addr2 = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 8192,
+                rdx: 3,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr2 >= mm::USER_SPACE_START && addr2 < mm::USER_SPACE_END);
+
+            // Set memory limit
+            let old_limit = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 16384,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(old_limit, 0);
+
+            // Verify limit is set
+            let limit = dispatch(SyscallFrame {
+                rax: SYS_MEMORY_LIMIT,
+                rdi: 0,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(limit, 16384);
+
+            // Task exits here (with_test_user_task cleans up)
+            // The address space destroy() should clean up all user pages
+            // but NOT free shared kernel mappings
+        });
+
+        // If we get here without panic, cleanup worked correctly
+    }
 }

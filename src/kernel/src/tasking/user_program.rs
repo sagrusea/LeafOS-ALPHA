@@ -636,12 +636,12 @@ mod tests {
     #[test_case]
     fn raw_image_bounds_reject_empty_and_oversized_images() {
         assert!(matches!(
-            load_raw_image(&[], "empty.bin", &[]),
+            load_raw_image(&[], "empty.bin", &[], USER_STACK_SIZE),
             Err(ProgramError::EmptyImage)
         ));
         let oversized = alloc::vec![0; RAW_PROGRAM_MAX_SIZE + 1];
         assert!(matches!(
-            load_raw_image(&oversized, "large.bin", &[]),
+            load_raw_image(&oversized, "large.bin", &[], USER_STACK_SIZE),
             Err(ProgramError::ImageTooLarge)
         ));
     }
