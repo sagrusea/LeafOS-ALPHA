@@ -1,9 +1,10 @@
 use super::events::EventQueue;
 use super::widgets::{TerminalBuffer, TerminalKeyBuffer, WindowRect, WindowText};
 use super::{
-    GuiEvent, MAX_TEXT_BYTES, MAX_WINDOW_RECTS, MAX_WINDOW_TEXT, MAX_WINDOWS, TASKBAR_DOCK_GAP,
-    TASKBAR_ITEM_GAP, TASKBAR_ITEM_HEIGHT, TASKBAR_ITEM_WIDTH, TERMINAL_CELL_WIDTH,
-    bottom_dock_bounds,
+    GuiEvent, LAUNCHER_TRIGGER_WIDTH, MAX_TEXT_BYTES, MAX_WINDOW_RECTS, MAX_WINDOW_TEXT,
+    MAX_WINDOWS, STATUS_BAR_HEIGHT, SWITCHER_DOCK_GAP, SWITCHER_PADDING_BOTTOM,
+    SWITCHER_PADDING_TOP, SWITCHER_ROW_HEIGHT, SWITCHER_WIDTH, TERMINAL_CELL_WIDTH,
+    bottom_dock_bounds, dock_button_bounds,
 };
 use crate::sync::Mutex;
 use core::sync::atomic::AtomicBool;
@@ -209,6 +210,77 @@ mod tests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowSwitcher {
+    TopBar,
+    DockApp(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SwitcherItem {
+    Window(u32),
+    Launch(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DockAppSummary {
+    pub(super) open_count: usize,
+    pub(super) has_visible: bool,
+    pub(super) has_focused: bool,
+    pub(super) single_window_id: Option<u32>,
+}
+
+pub(super) fn dock_index_for_title(title: &[u8]) -> usize {
+    if title.eq_ignore_ascii_case(b"Terminal") || title.eq_ignore_ascii_case(b"Shell") {
+        0
+    } else if title.eq_ignore_ascii_case(b"Edit")
+        || title.eq_ignore_ascii_case(b"Editor")
+        || title.eq_ignore_ascii_case(b"Text editor")
+    {
+        1
+    } else if title.eq_ignore_ascii_case(b"Calculator") || title.eq_ignore_ascii_case(b"Calc") {
+        3
+    } else {
+        2
+    }
+}
+
+pub(super) fn dock_app_summary(gui: &GuiState, dock_index: usize) -> DockAppSummary {
+    let mut open_count = 0;
+    let mut has_visible = false;
+    let mut has_focused = false;
+    let mut single_window_id = None;
+    for &slot in &gui.z_order {
+        let window = &gui.windows[slot];
+        if !(window.visible || window.minimized) {
+            continue;
+        }
+        if dock_index_for_title(&window.title[..window.title_length]) != dock_index {
+            continue;
+        }
+        open_count += 1;
+        has_visible |= window.visible;
+        has_focused |= gui.focused == Some(window.id);
+        single_window_id = Some(window.id);
+    }
+    DockAppSummary {
+        open_count,
+        has_visible,
+        has_focused,
+        single_window_id: (open_count == 1).then_some(single_window_id).flatten(),
+    }
+}
+
+pub(super) fn open_window_count(gui: &GuiState) -> usize {
+    gui.z_order
+        .iter()
+        .filter(|&&slot| {
+            let window = &gui.windows[slot];
+            window.visible || window.minimized
+        })
+        .count()
+}
+
 pub(super) struct GuiState {
     pub(super) active: bool,
     pub(super) next_window_id: u32,
@@ -218,7 +290,9 @@ pub(super) struct GuiState {
     pub(super) cursor: (i32, i32),
     pub(super) mouse_buttons: u8,
     pub(super) mouse_inverse: bool,
+    pub(super) show_cpu_usage: bool,
     pub(super) launcher_open: bool,
+    pub(super) switcher: Option<WindowSwitcher>,
     pub(super) dragging: Option<(u32, i32, i32)>,
     pub(super) resizing: Option<(u32, i32, i32, usize, usize)>,
     pub(super) pending_cursor_old: Option<(i32, i32)>,
@@ -240,7 +314,9 @@ impl GuiState {
             cursor: (640, 400),
             mouse_buttons: 0,
             mouse_inverse: false,
+            show_cpu_usage: true,
             launcher_open: false,
+            switcher: None,
             dragging: None,
             resizing: None,
             pending_cursor_old: None,
@@ -347,6 +423,11 @@ impl GuiState {
         self.mouse_inverse
     }
 
+    pub(super) fn toggle_cpu_usage(&mut self) -> bool {
+        self.show_cpu_usage = !self.show_cpu_usage;
+        self.show_cpu_usage
+    }
+
     pub(super) fn scroll_delta(&self, delta: i32) -> i32 {
         if self.mouse_inverse {
             delta.saturating_neg()
@@ -414,63 +495,90 @@ impl GuiState {
     }
 }
 
-pub(super) fn taskbar_window_at(
+pub(super) fn collect_switcher_items(
+    gui: &GuiState,
+    switcher: WindowSwitcher,
+) -> ([Option<SwitcherItem>; MAX_WINDOWS + 1], usize) {
+    let mut items = [None; MAX_WINDOWS + 1];
+    let mut count = 0;
+    for &slot in &gui.z_order {
+        let window = &gui.windows[slot];
+        if !(window.visible || window.minimized) {
+            continue;
+        }
+        let matches = match switcher {
+            WindowSwitcher::TopBar => true,
+            WindowSwitcher::DockApp(dock_index) => {
+                dock_index_for_title(&window.title[..window.title_length]) == dock_index
+            }
+        };
+        if matches && count < MAX_WINDOWS {
+            items[count] = Some(SwitcherItem::Window(window.id));
+            count += 1;
+        }
+    }
+    if let WindowSwitcher::DockApp(dock_index) = switcher {
+        items[count] = Some(SwitcherItem::Launch(dock_index));
+        count += 1;
+    }
+    (items, count)
+}
+
+pub(super) fn window_switcher_bounds(
+    gui: &GuiState,
+    screen_width: usize,
+    screen_height: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let switcher = gui.switcher?;
+    let (_, row_count) = collect_switcher_items(gui, switcher);
+    if row_count == 0 {
+        return None;
+    }
+    let width = SWITCHER_WIDTH.min(screen_width.saturating_sub(16).max(1));
+    let height = SWITCHER_PADDING_TOP + row_count * SWITCHER_ROW_HEIGHT + SWITCHER_PADDING_BOTTOM;
+    match switcher {
+        WindowSwitcher::TopBar => {
+            let x = (LAUNCHER_TRIGGER_WIDTH + 1)
+                .min(screen_width.saturating_sub(width).saturating_sub(8));
+            let y = STATUS_BAR_HEIGHT;
+            Some((x, y, width, height))
+        }
+        WindowSwitcher::DockApp(dock_index) => {
+            let dock = bottom_dock_bounds(screen_width, screen_height);
+            let button = dock_button_bounds(dock_index.min(3), dock);
+            let center_x = button.0 + button.2 / 2;
+            let ideal_x = center_x.saturating_sub(width / 2);
+            let max_x = screen_width.saturating_sub(width).saturating_sub(8);
+            let x = ideal_x.clamp(8.min(max_x), max_x);
+            let y = dock.1.saturating_sub(height + SWITCHER_DOCK_GAP);
+            Some((x, y, width, height))
+        }
+    }
+}
+
+pub(super) fn switcher_item_at(
     gui: &GuiState,
     x: i32,
     y: i32,
     screen_width: usize,
     screen_height: usize,
-) -> Option<u32> {
-    let (start_x, start_y, first_item, item_count) =
-        taskbar_layout(gui, screen_width, screen_height)?;
-    if x < start_x as i32
-        || y < start_y as i32
-        || y >= start_y.saturating_add(TASKBAR_ITEM_HEIGHT) as i32
+) -> Option<SwitcherItem> {
+    let switcher = gui.switcher?;
+    let bounds = window_switcher_bounds(gui, screen_width, screen_height)?;
+    if x < bounds.0 as i32
+        || y < bounds.1 as i32
+        || x >= bounds.0.saturating_add(bounds.2) as i32
+        || y >= bounds.1.saturating_add(bounds.3) as i32
     {
         return None;
     }
-    let relative_x = x as usize - start_x;
-    let stride = TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP;
-    let item_index = relative_x / stride;
-    if item_index >= item_count || relative_x % stride >= TASKBAR_ITEM_WIDTH {
+    let relative_y = (y as usize).checked_sub(bounds.1 + SWITCHER_PADDING_TOP)?;
+    let row_index = relative_y / SWITCHER_ROW_HEIGHT;
+    let (items, count) = collect_switcher_items(gui, switcher);
+    if row_index >= count {
         return None;
     }
-    gui.z_order
-        .iter()
-        .map(|&slot| &gui.windows[slot])
-        .filter(|window| window.visible || window.minimized)
-        .nth(first_item + item_index)
-        .map(|window| window.id)
-}
-
-pub(super) fn taskbar_layout(
-    gui: &GuiState,
-    screen_width: usize,
-    screen_height: usize,
-) -> Option<(usize, usize, usize, usize)> {
-    let window_count = gui
-        .z_order
-        .iter()
-        .filter(|&&slot| {
-            let window = &gui.windows[slot];
-            window.visible || window.minimized
-        })
-        .count();
-    let max_items = screen_width
-        .saturating_sub(16)
-        .saturating_add(TASKBAR_ITEM_GAP)
-        / (TASKBAR_ITEM_WIDTH + TASKBAR_ITEM_GAP);
-    let item_count = window_count.min(max_items);
-    if item_count == 0 {
-        return None;
-    }
-    let width = item_count * TASKBAR_ITEM_WIDTH + (item_count - 1) * TASKBAR_ITEM_GAP;
-    let start_x = screen_width.saturating_sub(width) / 2;
-    let dock = bottom_dock_bounds(screen_width, screen_height);
-    let start_y = dock
-        .1
-        .saturating_sub(TASKBAR_ITEM_HEIGHT + TASKBAR_DOCK_GAP);
-    Some((start_x, start_y, window_count - item_count, item_count))
+    items[row_index]
 }
 
 static GUI: Mutex<GuiState> = Mutex::new(GuiState::new());

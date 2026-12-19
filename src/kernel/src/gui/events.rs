@@ -1,9 +1,10 @@
-use super::renderer::queue_pending_gui_frame;
-use super::window_manager::GuiState;
+use super::renderer::{WINDOW_TITLE_BAR_HEIGHT, queue_pending_gui_frame};
+use super::window_manager::{GuiState, SwitcherItem, WindowSwitcher};
 use super::{
-    EVENT_CAPACITY, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RESIZE_GRIP_SIZE, STATUS_BAR_HEIGHT,
-    TERMINAL_LINE_STRIDE, TERMINAL_ROWS, bottom_dock_bounds, dock_button_bounds, framebuffer,
-    state,
+    EVENT_CAPACITY, LAUNCHER_MENU_ROW_HEIGHT, LAUNCHER_TRIGGER_WIDTH, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH, RESIZE_GRIP_SIZE, STATUS_BAR_HEIGHT, TERMINAL_LINE_STRIDE, TERMINAL_ROWS,
+    bottom_dock_bounds, dock_button_bounds, framebuffer, launcher_menu_bounds, state,
+    top_bar_switcher_trigger_bounds,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +186,25 @@ fn point_in_window_control(window: &super::Window, x: i32, y: i32, index: usize)
     })
 }
 
+fn dock_action_for_index(index: usize) -> Option<DockAction> {
+    match index {
+        0 => Some(DockAction::Terminal),
+        1 => Some(DockAction::Edit),
+        2 => Some(DockAction::Info),
+        3 => Some(DockAction::Calculator),
+        _ => None,
+    }
+}
+
+fn dock_index_for_action(action: DockAction) -> usize {
+    match action {
+        DockAction::Terminal => 0,
+        DockAction::Edit => 1,
+        DockAction::Info => 2,
+        DockAction::Calculator => 3,
+    }
+}
+
 pub(super) fn dock_action_at(
     x: i32,
     y: i32,
@@ -289,7 +309,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
     let mut close_terminal_owner = None;
     let mut launch_action = None;
     let mut launcher_changed = false;
-    let mut taskbar_changed = false;
+    let mut ui_changed = false;
     {
         let mut gui = state().lock();
         if !gui.active {
@@ -300,22 +320,35 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         let old_buttons = gui.mouse_buttons;
         let screen = framebuffer::dimensions().unwrap_or((1280, 800));
         let dock = bottom_dock_bounds(screen.0, screen.1);
+        let launcher_rect = launcher_menu_bounds();
+        let switcher_trigger = top_bar_switcher_trigger_bounds(screen.0, gui.show_cpu_usage);
         let pointer_in_top_bar = (0..STATUS_BAR_HEIGHT as i32).contains(&y);
+        let pointer_in_launcher_trigger =
+            pointer_in_top_bar && (0..LAUNCHER_TRIGGER_WIDTH as i32).contains(&x);
+        let pointer_in_switcher_trigger = point_in_rect(x, y, switcher_trigger);
         let pointer_in_dock = point_in_rect(x, y, dock);
-        let pointer_in_taskbar = super::running_taskbar_bounds(&gui, screen.0, screen.1)
+        let pointer_in_switcher = super::window_manager::window_switcher_bounds(&gui, screen.0, screen.1)
             .is_some_and(|bounds| point_in_rect(x, y, bounds));
-        let pointer_in_launcher_menu =
-            gui.launcher_open && point_in_rect(x, y, (8, STATUS_BAR_HEIGHT, 192, 88));
+        let pointer_in_launcher_menu = gui.launcher_open && point_in_rect(x, y, launcher_rect);
         let system_layer_pointer =
-            pointer_in_top_bar || pointer_in_dock || pointer_in_taskbar || pointer_in_launcher_menu;
+            pointer_in_top_bar || pointer_in_dock || pointer_in_switcher || pointer_in_launcher_menu;
         let click_started = buttons & 1 != 0 && old_buttons & 1 == 0;
         if click_started
             && !pointer_in_launcher_menu
             && gui.launcher_open
-            && !(pointer_in_top_bar && (0..72).contains(&x))
+            && !pointer_in_launcher_trigger
         {
             gui.launcher_open = false;
             launcher_changed = true;
+        }
+        if click_started
+            && !pointer_in_switcher
+            && !pointer_in_switcher_trigger
+            && !pointer_in_dock
+            && gui.switcher.is_some()
+        {
+            gui.switcher = None;
+            ui_changed = true;
         }
         let dock_action = if click_started && pointer_in_dock {
             dock_action_at(x, y, screen.0, screen.1)
@@ -330,26 +363,27 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             gui.dragging = None;
             gui.resizing = None;
             if pointer_in_launcher_menu {
-                if y < (STATUS_BAR_HEIGHT + 28) as i32 {
-                    launch_action = Some(DockAction::Calculator);
-                } else if y < (STATUS_BAR_HEIGHT + 56) as i32 {
-                    launch_action = Some(DockAction::Terminal);
-                } else {
-                    gui.toggle_mouse_inverse();
+                let row = (y as usize)
+                    .saturating_sub(launcher_rect.1)
+                    / LAUNCHER_MENU_ROW_HEIGHT;
+                match row {
+                    0 => launch_action = Some(DockAction::Calculator),
+                    1 => launch_action = Some(DockAction::Terminal),
+                    2 => {
+                        gui.toggle_mouse_inverse();
+                    }
+                    _ => {
+                        gui.toggle_cpu_usage();
+                    }
                 }
                 gui.launcher_open = false;
                 launcher_changed = true;
-            } else if pointer_in_top_bar && (0..72).contains(&x) {
-                gui.launcher_open = !gui.launcher_open;
-                launcher_changed = true;
-            } else {
-                match dock_action {
-                    Some(action) => launch_action = Some(action),
-                    None => {
-                        if let Some(id) =
-                            super::window_manager::taskbar_window_at(&gui, x, y, screen.0, screen.1)
-                        {
-                            taskbar_changed = true;
+            } else if pointer_in_switcher {
+                if let Some(item) = super::window_manager::switcher_item_at(
+                    &gui, x, y, screen.0, screen.1,
+                ) {
+                    match item {
+                        SwitcherItem::Window(id) => {
                             if let Some(window) =
                                 gui.windows.iter_mut().find(|window| window.id == id)
                             {
@@ -363,7 +397,66 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                                 gui.raise_window(slot);
                             }
                         }
+                        SwitcherItem::Launch(dock_index) => {
+                            launch_action = dock_action_for_index(dock_index);
+                        }
                     }
+                }
+                gui.switcher = None;
+                ui_changed = true;
+            } else if pointer_in_launcher_trigger {
+                gui.launcher_open = !gui.launcher_open;
+                if gui.launcher_open && gui.switcher.take().is_some() {
+                    ui_changed = true;
+                }
+                launcher_changed = true;
+            } else if pointer_in_switcher_trigger {
+                if gui.switcher == Some(WindowSwitcher::TopBar) {
+                    gui.switcher = None;
+                } else if super::window_manager::open_window_count(&gui) > 0 {
+                    gui.switcher = Some(WindowSwitcher::TopBar);
+                } else {
+                    gui.switcher = None;
+                }
+                ui_changed = true;
+            } else if let Some(action) = dock_action {
+                let dock_index = dock_index_for_action(action);
+                let summary = super::window_manager::dock_app_summary(&gui, dock_index);
+                if summary.open_count > 1 {
+                    let target = WindowSwitcher::DockApp(dock_index);
+                    gui.switcher = if gui.switcher == Some(target) {
+                        None
+                    } else {
+                        Some(target)
+                    };
+                    ui_changed = true;
+                } else if let Some(id) = summary.single_window_id {
+                    if gui.switcher.take().is_some() {
+                        ui_changed = true;
+                    }
+                    let already_active = summary.has_visible && gui.focused == Some(id);
+                    if already_active {
+                        launch_action = Some(action);
+                    } else {
+                        if let Some(window) =
+                            gui.windows.iter_mut().find(|window| window.id == id)
+                        {
+                            window.visible = true;
+                            window.minimized = false;
+                            gui.focused = Some(id);
+                        }
+                        if let Some(slot) =
+                            gui.windows.iter().position(|window| window.id == id)
+                        {
+                            gui.raise_window(slot);
+                        }
+                        ui_changed = true;
+                    }
+                } else {
+                    if gui.switcher.take().is_some() {
+                        ui_changed = true;
+                    }
+                    launch_action = Some(action);
                 }
             }
         } else if buttons & 1 == 0 {
@@ -479,7 +572,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     .map(|window| window.id)
             });
             if let Some(id) = close_id {
-                taskbar_changed = true;
+                ui_changed = true;
                 let (owner, terminal) = gui
                     .windows
                     .iter()
@@ -505,7 +598,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                 gui.dragging = None;
                 gui.resizing = None;
             } else if let Some(id) = minimize_id {
-                taskbar_changed = true;
+                ui_changed = true;
                 if let Some(window) = gui.windows.iter().find(|window| window.id == id) {
                     let bounds = (window.x, window.y, window.width, window.height);
                     damage = Some((bounds, bounds));
@@ -538,7 +631,9 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     {
                         gui.resizing = Some((window_id, x, y, ww, wh));
                         gui.dragging = None;
-                    } else if y >= wy as i32 && y < wy.saturating_add(36) as i32 {
+                    } else if y >= wy as i32
+                        && y < wy.saturating_add(WINDOW_TITLE_BAR_HEIGHT) as i32
+                    {
                         gui.dragging = Some((window_id, x - wx as i32, y - wy as i32));
                         gui.resizing = None;
                     } else {
@@ -571,13 +666,13 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             || drag_ended
             || scroll_owner.is_some()
             || launcher_changed
-            || taskbar_changed
+            || ui_changed
             || launch_action.is_some();
         if needs_render {
             queue_pending_gui_frame(
                 &mut gui,
                 old_cursor,
-                focus_changed || launcher_changed || taskbar_changed,
+                focus_changed || launcher_changed || ui_changed,
             );
         }
     }
@@ -635,6 +730,10 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
 
 pub(super) fn toggle_mouse_inverse() -> bool {
     state().lock().toggle_mouse_inverse()
+}
+
+pub(super) fn toggle_cpu_usage() -> bool {
+    state().lock().toggle_cpu_usage()
 }
 
 pub(super) fn poll_event(owner: u64) -> Option<GuiEvent> {

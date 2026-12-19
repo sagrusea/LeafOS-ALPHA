@@ -56,6 +56,8 @@ typedef long long leafos_result_t;
 #define LEAFOS_GUI_CENTER ((leafos_size_t)-1)
 #define LEAFOS_MAX_SLEEP_SECONDS \
     (LEAFOS_MAX_SYSCALL_SLEEP_TICKS / LEAFOS_TICKS_PER_SECOND)
+#define LEAFOS_KERNEL_VERSION "0.4.3"
+#define LEAFOS_SHELL_VERSION "Ring 3 userland"
 #define LEAFOS_GUI_EVENT_KEY 1
 #define LEAFOS_GUI_EVENT_MOUSE 2
 #define LEAFOS_GUI_EVENT_CLOSED 3

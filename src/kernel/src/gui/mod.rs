@@ -41,9 +41,20 @@ const DOCK_HEIGHT: usize = 56;
 const DOCK_BOTTOM_OFFSET: usize = 72;
 const DOCK_BUTTON_MARGIN: usize = 14;
 const DOCK_BUTTON_GAP: usize = 8;
-const TASKBAR_ITEM_WIDTH: usize = 112;
-const TASKBAR_ITEM_GAP: usize = 6;
-const TASKBAR_ITEM_HEIGHT: usize = 28;
+const LAUNCHER_TRIGGER_WIDTH: usize = 92;
+const LAUNCHER_MENU_WIDTH: usize = 204;
+const LAUNCHER_MENU_ROW_HEIGHT: usize = 28;
+const LAUNCHER_MENU_HEIGHT: usize = 116;
+const SWITCHER_WIDTH: usize = 264;
+const SWITCHER_ROW_HEIGHT: usize = 28;
+const SWITCHER_PADDING_TOP: usize = 4;
+const SWITCHER_PADDING_BOTTOM: usize = 2;
+const SWITCHER_DOCK_GAP: usize = 8;
+const TOP_BAR_CPU_CORES: usize = 3;
+const TOP_BAR_CPU_WIDTH: usize = 46;
+const TOP_BAR_CLOCK_WIDTH: usize = 80;
+const TOP_BAR_RIGHT_MARGIN: usize = 6;
+const TOP_BAR_STATUS_GAP: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -64,25 +75,34 @@ impl GuiTextRow {
         text: [0; MAX_TEXT_BYTES],
     };
 }
-const TASKBAR_DOCK_GAP: usize = 8;
 const WINDOW_CONTROL_SIZE: usize = 18;
 const WINDOW_CONTROL_GAP: usize = 6;
 const WINDOW_CONTROL_RIGHT_MARGIN: usize = 12;
 const WINDOW_CONTROL_TOP: usize = 9;
 
-const DESKTOP: (u8, u8, u8) = (15, 24, 40);
-const PANEL: (u8, u8, u8) = (22, 34, 51);
-const CARD: (u8, u8, u8) = (30, 45, 65);
-const DOCK: (u8, u8, u8) = (22, 33, 49);
-const DOCK_BUTTON: (u8, u8, u8) = (36, 52, 73);
-const WINDOW_BODY: (u8, u8, u8) = (17, 27, 41);
-const WINDOW_HEADER: (u8, u8, u8) = (28, 42, 60);
-const WINDOW_HEADER_FOCUSED: (u8, u8, u8) = (34, 58, 69);
-const WINDOW_BORDER: (u8, u8, u8) = (47, 66, 85);
-const CONTROL: (u8, u8, u8) = (54, 72, 92);
-const ACCENT: (u8, u8, u8) = (80, 196, 160);
-const TEXT: (u8, u8, u8) = (235, 244, 255);
-const MUTED: (u8, u8, u8) = (153, 172, 192);
+const DESKTOP: (u8, u8, u8) = (13, 21, 34);
+const PANEL: (u8, u8, u8) = (20, 31, 46);
+const CARD: (u8, u8, u8) = (28, 43, 61);
+const DOCK: (u8, u8, u8) = (19, 30, 44);
+const DOCK_BUTTON: (u8, u8, u8) = (30, 45, 63);
+const DOCK_BUTTON_OPEN: (u8, u8, u8) = (36, 54, 73);
+const WINDOW_BODY: (u8, u8, u8) = (16, 25, 38);
+const WINDOW_HEADER: (u8, u8, u8) = (25, 37, 53);
+const WINDOW_HEADER_FOCUSED: (u8, u8, u8) = (30, 52, 63);
+const WINDOW_BORDER: (u8, u8, u8) = (45, 63, 82);
+const WINDOW_BORDER_FOCUSED: (u8, u8, u8) = (64, 124, 128);
+const WINDOW_HEADER_HIGHLIGHT: (u8, u8, u8) = (44, 74, 86);
+const CONTROL: (u8, u8, u8) = (58, 79, 100);
+const CONTROL_BG_FOCUSED: (u8, u8, u8) = (41, 61, 76);
+const CONTROL_BG_UNFOCUSED: (u8, u8, u8) = (34, 48, 65);
+const CLOSE_BG_FOCUSED: (u8, u8, u8) = (128, 52, 64);
+const CLOSE_BG_UNFOCUSED: (u8, u8, u8) = (70, 48, 58);
+const ACCENT: (u8, u8, u8) = (80, 198, 166);
+const ACCENT_DIM: (u8, u8, u8) = (62, 134, 126);
+const ACCENT_GLOW: (u8, u8, u8) = (46, 108, 102);
+const BADGE_TEXT: (u8, u8, u8) = (12, 22, 32);
+const TEXT: (u8, u8, u8) = (234, 243, 252);
+const MUTED: (u8, u8, u8) = (148, 168, 188);
 const STATUS_BAR_HEIGHT: usize = 32;
 
 pub fn initialize() {
@@ -161,18 +181,42 @@ pub(super) fn window_control_bounds(
     ))
 }
 
-fn running_taskbar_bounds(
-    gui: &window_manager::GuiState,
+pub(super) fn top_bar_cpu_rect(screen_width: usize) -> (usize, usize, usize, usize) {
+    let width = TOP_BAR_CPU_WIDTH.min(screen_width);
+    let x = screen_width
+        .saturating_sub(TOP_BAR_RIGHT_MARGIN)
+        .saturating_sub(width);
+    (x, 0, width, STATUS_BAR_HEIGHT)
+}
+
+pub(super) fn top_bar_clock_rect(
     screen_width: usize,
-    screen_height: usize,
-) -> Option<(usize, usize, usize, usize)> {
-    let (x, y, _, count) = window_manager::taskbar_layout(gui, screen_width, screen_height)?;
-    Some((
-        x,
-        y,
-        count * TASKBAR_ITEM_WIDTH + count.saturating_sub(1) * TASKBAR_ITEM_GAP,
-        TASKBAR_ITEM_HEIGHT,
-    ))
+    show_cpu_usage: bool,
+) -> (usize, usize, usize, usize) {
+    let width = TOP_BAR_CLOCK_WIDTH.min(screen_width);
+    let right_anchor = if show_cpu_usage {
+        top_bar_cpu_rect(screen_width)
+            .0
+            .saturating_sub(TOP_BAR_STATUS_GAP)
+    } else {
+        screen_width.saturating_sub(TOP_BAR_RIGHT_MARGIN)
+    };
+    let x = right_anchor.saturating_sub(width);
+    (x, 0, width, STATUS_BAR_HEIGHT)
+}
+
+pub(super) fn top_bar_switcher_trigger_bounds(
+    screen_width: usize,
+    show_cpu_usage: bool,
+) -> (usize, usize, usize, usize) {
+    let start_x = LAUNCHER_TRIGGER_WIDTH + 1;
+    let clock_x = top_bar_clock_rect(screen_width, show_cpu_usage).0;
+    let end_x = clock_x.saturating_sub(8).max(start_x);
+    (start_x, 0, end_x.saturating_sub(start_x), STATUS_BAR_HEIGHT)
+}
+
+pub(super) fn launcher_menu_bounds() -> (usize, usize, usize, usize) {
+    (8, STATUS_BAR_HEIGHT, LAUNCHER_MENU_WIDTH, LAUNCHER_MENU_HEIGHT)
 }
 
 fn dock_button_bounds(
@@ -206,6 +250,10 @@ pub fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
 
 pub fn toggle_mouse_inverse() -> bool {
     events::toggle_mouse_inverse()
+}
+
+pub fn toggle_cpu_usage() -> bool {
+    events::toggle_cpu_usage()
 }
 
 pub fn poll_event(owner: u64) -> Option<GuiEvent> {
@@ -1224,30 +1272,71 @@ mod tests {
     #[test_case]
     fn bottom_taskbar_hitboxes_follow_visible_and_minimized_windows() {
         let mut state = GuiState::new();
-        for (slot, id, minimized) in [(0, 10, false), (1, 11, true)] {
+        for (slot, id, title, minimized) in [
+            (0, 10, b"Shell".as_slice(), false),
+            (1, 11, b"Shell".as_slice(), true),
+            (2, 12, b"Calculator".as_slice(), false),
+        ] {
             let mut window = Window::empty();
             window.id = id;
+            window.title_length = title.len();
+            window.title[..title.len()].copy_from_slice(title);
             window.visible = !minimized;
             window.minimized = minimized;
             state.windows[slot] = window;
         }
+        state.focused = Some(10);
 
+        let shell_summary = window_manager::dock_app_summary(&state, 0);
+        assert_eq!(shell_summary.open_count, 2);
+        assert!(shell_summary.has_visible);
+        assert!(shell_summary.has_focused);
+        assert_eq!(window_manager::dock_app_summary(&state, 3).open_count, 1);
+
+        state.switcher = Some(window_manager::WindowSwitcher::DockApp(0));
+        let bounds = window_manager::window_switcher_bounds(&state, 1280, 800).unwrap();
         assert_eq!(
-            window_manager::taskbar_window_at(&state, 530, 700, 1280, 800),
-            Some(10)
+            window_manager::switcher_item_at(&state, bounds.0 as i32 + 12, bounds.1 as i32 + 10, 1280, 800),
+            Some(window_manager::SwitcherItem::Window(10))
         );
         assert_eq!(
-            window_manager::taskbar_window_at(&state, 650, 700, 1280, 800),
-            Some(11)
+            window_manager::switcher_item_at(
+                &state,
+                bounds.0 as i32 + 12,
+                bounds.1 as i32 + 10 + SWITCHER_ROW_HEIGHT as i32,
+                1280,
+                800,
+            ),
+            Some(window_manager::SwitcherItem::Window(11))
         );
         assert_eq!(
-            window_manager::taskbar_window_at(&state, 640, 700, 1280, 800),
+            window_manager::switcher_item_at(
+                &state,
+                bounds.0 as i32 + 12,
+                bounds.1 as i32 + 10 + (SWITCHER_ROW_HEIGHT * 2) as i32,
+                1280,
+                800,
+            ),
+            Some(window_manager::SwitcherItem::Launch(0))
+        );
+        assert_eq!(
+            window_manager::switcher_item_at(&state, 0, 0, 1280, 800),
             None
         );
-        assert_eq!(
-            running_taskbar_bounds(&state, 1280, 800),
-            Some((525, 692, 230, TASKBAR_ITEM_HEIGHT))
-        );
+    }
+
+    #[test_case]
+    fn cpu_usage_toggle_and_top_bar_status_rects_work() {
+        let mut state = GuiState::new();
+        assert!(state.show_cpu_usage);
+        assert!(!state.toggle_cpu_usage());
+        assert!(state.toggle_cpu_usage());
+
+        let cpu = top_bar_cpu_rect(1280);
+        let clock_with_cpu = top_bar_clock_rect(1280, true);
+        let clock_without_cpu = top_bar_clock_rect(1280, false);
+        assert!(clock_with_cpu.0 + clock_with_cpu.2 <= cpu.0);
+        assert!(clock_without_cpu.0 > clock_with_cpu.0);
     }
 
     #[test_case]

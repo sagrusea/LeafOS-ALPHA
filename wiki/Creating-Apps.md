@@ -6,12 +6,15 @@ LeafOS user applications are freestanding 64-bit (`x86_64`) programs packaged in
 
 Before writing code, keep the current user-mode runtime limits in mind:
 
-- **No libc or dynamic allocator**: Standard headers (`stdio.h`, `stdlib.h`, `malloc`, etc.) are not available. Use `userland/leafos.h` for all OS interactions and allocate buffers on the stack or in static/global arrays.
-- **64 KiB image limit**: Combined `.text` + `.rodata` + `.data` + `.bss` size cannot exceed `65536` bytes (`64 KiB`).
+- **No libc**: Standard headers (`stdio.h`, `stdlib.h`, etc.) are not available. Use `userland/leafos.h` for all OS interactions. Buffers can live on the stack, in static/global arrays, or in memory obtained from the optional freestanding heap allocator in `userland/heap.c` (`leafos_malloc`, `leafos_free`, `leafos_realloc`), which grows the heap with `leafos_mmap`.
+- **64 KiB image limit**: Combined `.text` + `.rodata` + `.data` + `.bss` size cannot exceed `65536` bytes (`64 KiB`). Dynamically mapped memory (`mmap`) is not part of the image and is limited only by available RAM and the optional per-task `leafos_memory_limit`.
 - **Fixed virtual load address**: Code and read-only data load at `0x7f8000001000`. Initialized data and BSS load on the next 4 KiB page boundary. There are no relocations or dynamic libraries.
 - **32 KiB stack**: Each user task gets a 32 KiB non-executable stack. Keep large buffers out of deep call stacks.
 - **Argument limits**: Up to `16` additional arguments (`argv[1..]` excluding `argv[0]`) and `1024` bytes of total argument strings.
 - **Syscall transfer limits**: Console, pipe, and file I/O calls accept at most `4096` bytes (`LEAFOS_MAX_SYSCALL_BUFFER`) per call, and paths are limited to `255` bytes (`LEAFOS_MAX_SYSCALL_PATH`).
+- **Descriptor limit**: Each task has at most `16` descriptors (`LEAFOS_MAX_FDS`), including stdin/stdout/stderr.
+
+For the full ABI reference of every syscall, see [Syscalls.md](./Syscalls.md).
 
 ## Prerequisites
 
@@ -33,6 +36,7 @@ All files needed to build an app live in `userland/`:
 | `userland/leafos_start.S` | `_start` entry point; calls `main(argc, argv)` and passes the return code to `leafos_exit` |
 | `userland/leafos_syscall.S` | Freestanding `x86_64` `syscall` wrappers |
 | `userland/apps/runtime.c` | Freestanding `memset`, `memcpy`, and `memmove` implementations (link this if the compiler emits implicit memory intrinsic calls) |
+| `userland/heap.c` | Optional freestanding heap allocator (`leafos_malloc`, `leafos_free`, `leafos_realloc`) backed by `leafos_mmap` |
 | `userland/app.ld` | Linker script placing `.text`/`.rodata` at `0x7f8000001000`, page-aligning `.data`, and placing `.bss` contiguously |
 
 ---
@@ -111,6 +115,25 @@ for (;;) {
 
 Using `leafos_fd_write(LEAFOS_STDOUT, ...)` instead of `leafos_write(...)` ensures your output works with shell pipes (`|`) and file redirection (`>`).
 
+### Reading files and directories
+
+- `leafos_open(path, path_length, LEAFOS_O_RDONLY)` opens an ext2 file for reading and returns a descriptor. Read it with `leafos_fd_read` and reposition it with `leafos_seek(fd, offset, LEAFOS_SEEK_SET | LEAFOS_SEEK_CUR | LEAFOS_SEEK_END)`.
+- `leafos_read_file(path, path_length, buffer, capacity)` reads up to `4096` bytes in one call without managing a descriptor.
+- `leafos_list_dir(path, path_length, buffer, capacity)` writes newline-separated `<size> <name>` entries (directories end with `/`).
+- `leafos_mkdir` and `leafos_remove(path, path_length, kind)` (`0` = file, `1` = empty directory) modify the ext2 data disk.
+
+### Dynamic memory
+
+If your app needs heap allocation, compile and link `userland/heap.c` and use `leafos_malloc`, `leafos_free`, and `leafos_realloc`. The allocator requests pages from the kernel with `leafos_mmap`. You can also call `leafos_mmap` / `leafos_munmap` directly for page-aligned anonymous memory, and `leafos_memory_limit(bytes)` to cap (or query, with `0`) how many dynamically mapped bytes the task may use. `mmap` returns `(void *)-1` on failure.
+
+### Spawning child apps
+
+- `leafos_spawn(path, path_length)` starts a child `.app` from ext2 with only `argv[0]`.
+- `leafos_spawn_with_arguments(path, path_length, argv, argc)` passes additional arguments (up to `16` arguments and `1024` bytes total).
+- `leafos_spawn_with_arguments_and_fd_closes(..., close_mask)` also closes descriptors selected by a bitmask in the child; `LEAFOS_CLOEXEC_ALL_NONSTANDARD_FDS` closes every descriptor above `2`.
+- `leafos_wait(child_task, &exit_status)` blocks until a child (or any child when `0`) exits and reaps it.
+- `leafos_kill(task_id)` terminates a non-running task with status `137`.
+
 For complete CLI examples in the repository, see:
 
 - `tests/fixtures/echo_app.c`
@@ -135,6 +158,20 @@ LeafOS includes a retained-mode window compositor exposed through `leafos.h`:
    - Colors use `0x00RRGGBB` format (for example, `0x18263c`).
 3. Poll `leafos_gui_event_t` in a loop with `leafos_gui_poll_event(&event, sizeof(event))`, sleeping (`leafos_sleep(1)`) or yielding (`leafos_yield()`) when it returns `LEAFOS_EAGAIN`.
 4. Close the window on exit with `leafos_gui_close_window(window)`.
+
+Event kinds are `LEAFOS_GUI_EVENT_KEY` (`x_or_key` holds the key byte), `LEAFOS_GUI_EVENT_MOUSE` (window-local `x`, `y`, `buttons`, and signed `wheel_delta`), `LEAFOS_GUI_EVENT_CLICK` (window-local `x`, `y`, and pressed button), and `LEAFOS_GUI_EVENT_CLOSED`. Mouse button bits are `LEAFOS_MOUSE_BUTTON_LEFT`, `LEAFOS_MOUSE_BUTTON_RIGHT`, and `LEAFOS_MOUSE_BUTTON_MIDDLE`.
+
+### Pixel surfaces
+
+For apps that render their own pixels instead of retained rectangles and text:
+
+1. Create a window with `leafos_gui_create_window`.
+2. Allocate a `width * height * 4` byte RGBA buffer (for example with `leafos_malloc` or `leafos_mmap`).
+3. Register it with `leafos_surface_create(window, width, height, pixels)`, which returns a surface ID (up to `8` surfaces per task).
+4. Fill the buffer and call `leafos_surface_present(surface, x, y, width, height)` to blit a dirty sub-rectangle into the window. The rectangle is clipped to the surface, window, and screen.
+5. Release the surface with `leafos_surface_destroy(surface)` before closing the window.
+
+The pixel buffer must stay mapped while the surface exists; destroying the surface does not free it.
 
 Minimal GUI template:
 
@@ -313,17 +350,24 @@ All declarations live in `userland/leafos.h`. Negative return values use negativ
 ### Console and file descriptors
 
 - `leafos_write(buffer, length)` / `leafos_read(buffer, capacity)` — Direct console write and nonblocking keyboard read.
-- `leafos_fd_read(fd, buffer, capacity)` / `leafos_fd_write(fd, buffer, length)` — Read/write standard descriptors (`LEAFOS_STDIN` = `0`, `LEAFOS_STDOUT` = `1`, `LEAFOS_STDERR` = `2`) or pipe descriptors (up to `LEAFOS_MAX_FDS` = `16`).
-- `leafos_pipe(&read_fd, &write_fd)` — Create a bounded in-memory pipe.
+- `leafos_fd_read(fd, buffer, capacity)` / `leafos_fd_write(fd, buffer, length)` — Read/write standard descriptors (`LEAFOS_STDIN` = `0`, `LEAFOS_STDOUT` = `1`, `LEAFOS_STDERR` = `2`), pipe descriptors, or file descriptors (up to `LEAFOS_MAX_FDS` = `16`).
+- `leafos_pipe(&read_fd, &write_fd)` — Create a bounded in-memory pipe (4096 bytes).
 - `leafos_dup2(source_fd, target_fd)` / `leafos_close(fd)` — Duplicate or close descriptors. Always close unused inherited pipe write ends so readers receive EOF.
 
 ### Filesystem (ext2 data disk)
 
+- `leafos_open(path, path_len, LEAFOS_O_RDONLY)` / `leafos_seek(fd, offset, whence)` — Open a file for reading and reposition its offset (`LEAFOS_SEEK_SET`, `LEAFOS_SEEK_CUR`, `LEAFOS_SEEK_END`).
 - `leafos_read_file(path, path_len, buffer, capacity)`
 - `leafos_write_file(path, path_len, buffer, length)`
 - `leafos_list_dir(path, path_len, buffer, capacity)`
 - `leafos_mkdir(path, path_len)`
 - `leafos_remove(path, path_len, kind)` (`0` for file, `1` for empty directory)
+
+### Memory
+
+- `leafos_mmap(addr, length, prot, flags, fd, offset)` / `leafos_munmap(addr, length)` — Map or unmap page-aligned anonymous pages in the task's address space. `prot` must be `LEAFOS_PROT_READ`, `LEAFOS_PROT_READ | LEAFOS_PROT_WRITE`, or `LEAFOS_PROT_READ | LEAFOS_PROT_EXEC`. `LEAFOS_MAP_FIXED` replaces overlapping mappings; `fd` and `offset` are ignored.
+- `leafos_memory_limit(limit)` — Query (`0`) or set the per-task limit on dynamically mapped bytes.
+- `leafos_malloc(size)` / `leafos_free(ptr)` / `leafos_realloc(ptr, size)` — Heap allocator from `userland/heap.c` (link it if used).
 
 ### Processes, scheduling, and system
 
@@ -346,6 +390,7 @@ All declarations live in `userland/leafos.h`. Negative return values use negativ
 - `leafos_gui_draw_text(window_id, x, y, text, length, rgb)`
 - `leafos_gui_draw_text_rows(window_id, rows, count)`
 - `leafos_gui_close_window(window_id)`
+- `leafos_surface_create(window_id, width, height, pixel_buffer)` / `leafos_surface_present(surface_id, x, y, width, height)` / `leafos_surface_destroy(surface_id)` — Per-task RGBA pixel surfaces (up to `8` per task).
 
 ### Error codes
 
@@ -355,9 +400,13 @@ All declarations live in `userland/leafos.h`. Negative return values use negativ
 | `LEAFOS_EIO` | `-5` | I/O error |
 | `LEAFOS_E2BIG` | `-7` | Request exceeds size, path, argument, or sleep limit |
 | `LEAFOS_EAGAIN` | `-11` | No input or GUI event available (or window limit reached) |
+| `LEAFOS_ENOMEM` | `-12` | Out of memory or memory limit exceeded (kernel value; not defined in `leafos.h`) |
 | `LEAFOS_EFAULT` | `-14` | Invalid or unmapped user buffer pointer |
 | `LEAFOS_EEXIST` | `-17` | Directory already exists |
 | `LEAFOS_EINVAL` | `-22` | Invalid argument, descriptor, geometry, or format |
+| `LEAFOS_EMFILE` | `-24` | Descriptor table full |
 | `LEAFOS_EPIPE` | `-32` | Write to a pipe with no open read ends |
 | `LEAFOS_ENOSYS` | `-38` | Unknown syscall number |
 | `LEAFOS_ENOTEMPTY` | `-39` | Directory is not empty |
+
+For the complete per-syscall reference (arguments, return values, limits, and struct layouts), see [Syscalls.md](./Syscalls.md).
