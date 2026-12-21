@@ -6,6 +6,8 @@ use backend as framebuffer;
 mod backend;
 mod compositor;
 mod events;
+pub mod fonts;
+pub mod lockscreen;
 mod renderer;
 mod widgets;
 mod window_manager;
@@ -44,7 +46,7 @@ const DOCK_BUTTON_GAP: usize = 8;
 const LAUNCHER_TRIGGER_WIDTH: usize = 92;
 const LAUNCHER_MENU_WIDTH: usize = 204;
 const LAUNCHER_MENU_ROW_HEIGHT: usize = 28;
-const LAUNCHER_MENU_HEIGHT: usize = 116;
+const LAUNCHER_MENU_HEIGHT: usize = 200;
 const SWITCHER_WIDTH: usize = 264;
 const SWITCHER_ROW_HEIGHT: usize = 28;
 const SWITCHER_PADDING_TOP: usize = 4;
@@ -216,7 +218,12 @@ pub(super) fn top_bar_switcher_trigger_bounds(
 }
 
 pub(super) fn launcher_menu_bounds() -> (usize, usize, usize, usize) {
-    (8, STATUS_BAR_HEIGHT, LAUNCHER_MENU_WIDTH, LAUNCHER_MENU_HEIGHT)
+    (
+        8,
+        STATUS_BAR_HEIGHT,
+        LAUNCHER_MENU_WIDTH,
+        LAUNCHER_MENU_HEIGHT,
+    )
 }
 
 fn dock_button_bounds(
@@ -1296,7 +1303,13 @@ mod tests {
         state.switcher = Some(window_manager::WindowSwitcher::DockApp(0));
         let bounds = window_manager::window_switcher_bounds(&state, 1280, 800).unwrap();
         assert_eq!(
-            window_manager::switcher_item_at(&state, bounds.0 as i32 + 12, bounds.1 as i32 + 10, 1280, 800),
+            window_manager::switcher_item_at(
+                &state,
+                bounds.0 as i32 + 12,
+                bounds.1 as i32 + 10,
+                1280,
+                800
+            ),
             Some(window_manager::SwitcherItem::Window(10))
         );
         assert_eq!(

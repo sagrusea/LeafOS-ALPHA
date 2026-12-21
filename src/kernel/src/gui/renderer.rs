@@ -5,6 +5,7 @@
 //! to the framebuffer driver.
 
 use super::backend as framebuffer;
+use super::fonts::{FontId, draw_text_ttf, measure_text_ttf};
 use super::window_manager::{GuiState, SwitcherItem, focused_title};
 use super::*;
 use crate::sync::{Mutex, Once};
@@ -15,6 +16,77 @@ static LAST_GUI_FRAME_SLOT: AtomicU64 = AtomicU64::new(u64::MAX);
 static CPU_USAGE: Mutex<CpuUsageTracker> = Mutex::new(CpuUsageTracker::new());
 pub(super) static CANVAS_LOCK: Mutex<()> = Mutex::new(());
 static COMPOSITOR: Once<Option<Mutex<Compositor>>> = Once::new();
+
+const TOP_BAR_BRAND_FONT_SIZE: u16 = 14;
+const TOP_BAR_TITLE_FONT_SIZE: u16 = 13;
+const TOP_BAR_CLOCK_FONT_SIZE: u16 = 13;
+const TOP_BAR_CPU_FONT_SIZE: u16 = 13;
+const MENU_ITEM_FONT_SIZE: u16 = 13;
+const WINDOW_TITLE_FONT_SIZE: u16 = 14;
+const DOCK_LABEL_FONT_SIZE: u16 = 13;
+const DOCK_BADGE_FONT_SIZE: u16 = 12;
+
+fn bytes_to_str(bytes: &[u8]) -> &str {
+    core::str::from_utf8(bytes).unwrap_or("")
+}
+
+fn fit_text<'a>(font: FontId, px: u16, text: &'a str, max_width: usize) -> &'a str {
+    if max_width == 0 || text.is_empty() {
+        return "";
+    }
+    if measure_text_ttf(font, px, text).0 <= max_width {
+        return text;
+    }
+    let mut end = text.len();
+    while end > 0 {
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if measure_text_ttf(font, px, &text[..end]).0 <= max_width {
+            return &text[..end];
+        }
+        if end == 0 {
+            break;
+        }
+        end -= 1;
+    }
+    ""
+}
+
+fn draw_framebuffer_text(
+    x: usize,
+    y: usize,
+    font: FontId,
+    px: u16,
+    text: &str,
+    color: (u8, u8, u8),
+    background: (u8, u8, u8),
+) {
+    if text.is_empty() {
+        return;
+    }
+    let (width, height) = measure_text_ttf(font, px, text);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let surface_width = width.saturating_add(2);
+    let Some(mut surface) = Surface::new(surface_width, height) else {
+        return;
+    };
+    surface.fill_rect(Rect::new(0, 0, surface_width, height), background);
+    draw_text_ttf(&mut surface, 1, 0, font, px, color, text);
+    let _ = framebuffer::flush_opaque_rect(
+        x.saturating_sub(1),
+        y,
+        0,
+        0,
+        surface_width,
+        height,
+        surface_width,
+        height,
+        surface.pixels(),
+    );
+}
 
 #[derive(Clone, Copy)]
 struct CpuUsageSnapshot {
@@ -48,7 +120,11 @@ impl CpuUsageTracker {
         }
     }
 
-    fn sample(&mut self, total_ticks: u64, stats: &crate::scheduler::SchedulerStats) -> (CpuUsageSnapshot, bool) {
+    fn sample(
+        &mut self,
+        total_ticks: u64,
+        stats: &crate::scheduler::SchedulerStats,
+    ) -> (CpuUsageSnapshot, bool) {
         let prev_snapshot = self.snapshot;
         let delta_total = total_ticks.saturating_sub(self.last_total_ticks);
         let mut online_mask = 0u8;
@@ -59,7 +135,9 @@ impl CpuUsageTracker {
             if let Some(Some(cpu_stats)) = stats.cpus.get(core) {
                 online_mask |= 1 << core;
                 let pct = if self.initialized && delta_total > 0 {
-                    let delta_idle = cpu_stats.idle_ticks.saturating_sub(self.last_idle_ticks[core]);
+                    let delta_idle = cpu_stats
+                        .idle_ticks
+                        .saturating_sub(self.last_idle_ticks[core]);
                     compute_core_usage_pct(delta_total, delta_idle)
                 } else if crate::scheduler::cpu_is_idle(core).unwrap_or(true) {
                     0
@@ -103,13 +181,10 @@ pub(super) fn compute_core_usage_pct(delta_total: u64, delta_idle: u64) -> u8 {
 }
 
 fn cpu_bar_height(usage_pct: u8) -> usize {
-    2 + (usize::from(usage_pct.min(100)) * 10) / 100
+    1 + (usize::from(usage_pct.min(100)) * 9) / 100
 }
 
-fn rects_intersect(
-    a: (usize, usize, usize, usize),
-    b: (usize, usize, usize, usize),
-) -> bool {
+fn rects_intersect(a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)) -> bool {
     a.0 < b.0.saturating_add(b.2)
         && b.0 < a.0.saturating_add(a.2)
         && a.1 < b.1.saturating_add(b.3)
@@ -258,14 +333,16 @@ fn draw_surface_bitmap(
     }
 }
 
-fn compositor() -> Option<&'static Mutex<Compositor>> {
+pub(super) fn compositor() -> Option<&'static Mutex<Compositor>> {
     if !framebuffer::is_initialized() {
         return None;
     }
     let (width, height) = framebuffer::dimensions()?;
-    COMPOSITOR
+    let compositor = COMPOSITOR
         .call_once(|| Compositor::new(width, height).map(Mutex::new))
-        .as_ref()
+        .as_ref()?;
+    compositor.lock().ensure_dimensions(width, height);
+    Some(compositor)
 }
 
 pub(super) fn initialize() {
@@ -475,6 +552,11 @@ fn render_desktop_contents(draw_cursor: bool) {
     }
 
     let (screen_width, screen_height) = framebuffer::dimensions().unwrap_or((1280, 800));
+    if super::lockscreen::is_visible() {
+        let cursor = state().lock().cursor;
+        render_lock_screen_full(cursor);
+        return;
+    }
     let Some(compositor) = compositor() else {
         return;
     };
@@ -484,6 +566,7 @@ fn render_desktop_contents(draw_cursor: bool) {
     let cursor = gui.cursor;
     let show_cpu_usage = gui.show_cpu_usage;
     let open_count = window_manager::open_window_count(&gui);
+    compositor.set_wallpaper_preset(gui.wallpaper_preset);
     refresh_compositor_layers(&mut compositor, &gui);
     drop(gui);
 
@@ -499,7 +582,12 @@ fn render_desktop_contents(draw_cursor: bool) {
 
     framebuffer::begin_frame();
     present_damage(&compositor, batch);
-    draw_top_bar(screen_width, &title[..title_length], show_cpu_usage, open_count);
+    draw_top_bar(
+        screen_width,
+        &title[..title_length],
+        show_cpu_usage,
+        open_count,
+    );
     draw_bottom_dock(screen_width, screen_height);
     draw_launcher_menu();
     draw_window_switcher_menu(screen_width, screen_height);
@@ -510,12 +598,12 @@ fn render_desktop_contents(draw_cursor: bool) {
 }
 
 fn draw_launcher_menu() {
-    let (mouse_inverse, show_cpu_usage) = {
+    let (mouse_inverse, show_cpu_usage, wallpaper_preset) = {
         let gui = state().lock();
         if !gui.launcher_open {
             return;
         }
-        (gui.mouse_inverse, gui.show_cpu_usage)
+        (gui.mouse_inverse, gui.show_cpu_usage, gui.wallpaper_preset)
     };
     let bounds = launcher_menu_bounds();
     framebuffer::draw_rect(bounds.0, bounds.1, bounds.2, bounds.3, WINDOW_BORDER);
@@ -527,7 +615,7 @@ fn draw_launcher_menu() {
         PANEL,
     );
     framebuffer::draw_rect(bounds.0, bounds.1, bounds.2, 2, ACCENT);
-    for row in 1..4 {
+    for row in 1..7 {
         framebuffer::draw_rect(
             bounds.0 + 10,
             bounds.1 + row * LAUNCHER_MENU_ROW_HEIGHT,
@@ -536,6 +624,12 @@ fn draw_launcher_menu() {
             WINDOW_BORDER,
         );
     }
+    let mut wallpaper_label = [0u8; 32];
+    let prefix = b"Wallpaper: ";
+    wallpaper_label[..prefix.len()].copy_from_slice(prefix);
+    let preset_label = wallpaper_preset.label();
+    let label_len = prefix.len() + preset_label.len();
+    wallpaper_label[prefix.len()..label_len].copy_from_slice(preset_label);
     for (row, label, icon, color) in [
         (0, b"Calculator".as_slice(), 3, ACCENT),
         (1, b"Open terminal".as_slice(), 0, TEXT),
@@ -559,10 +653,31 @@ fn draw_launcher_menu() {
             2,
             if show_cpu_usage { ACCENT } else { MUTED },
         ),
+        (4, &wallpaper_label[..label_len], 1, ACCENT),
+        (5, b"Lock Screen".as_slice(), 1, TEXT),
+        (6, b"Set Password".as_slice(), 3, TEXT),
     ] {
         let y = bounds.1 + row * LAUNCHER_MENU_ROW_HEIGHT + 6;
         draw_app_icon(bounds.0 + 10, y, &APP_ICONS[icon]);
-        framebuffer::draw_text(bounds.0 + 34, y + 4, label, color);
+        let label_text = fit_text(
+            FontId::Regular,
+            MENU_ITEM_FONT_SIZE,
+            bytes_to_str(label),
+            bounds.2.saturating_sub(60),
+        );
+        let (_, label_height) = measure_text_ttf(FontId::Regular, MENU_ITEM_FONT_SIZE, label_text);
+        let text_y = bounds.1
+            + row * LAUNCHER_MENU_ROW_HEIGHT
+            + LAUNCHER_MENU_ROW_HEIGHT.saturating_sub(label_height) / 2;
+        draw_framebuffer_text(
+            bounds.0 + 34,
+            text_y,
+            FontId::Regular,
+            MENU_ITEM_FONT_SIZE,
+            label_text,
+            color,
+            PANEL,
+        );
         if row == 3 {
             let pill_x = bounds.0 + bounds.2.saturating_sub(22);
             let pill_y = y + 5;
@@ -571,8 +686,15 @@ fn draw_launcher_menu() {
                 pill_y,
                 10,
                 6,
-                if show_cpu_usage { ACCENT } else { WINDOW_BORDER },
+                if show_cpu_usage {
+                    ACCENT
+                } else {
+                    WINDOW_BORDER
+                },
             );
+        } else if row == 4 {
+            let swatch = wallpaper_preset.swatch();
+            framebuffer::draw_rect(bounds.0 + bounds.2.saturating_sub(22), y + 5, 10, 6, swatch);
         }
     }
 }
@@ -588,7 +710,13 @@ fn draw_window_switcher_menu(screen_width: usize, screen_height: usize) {
     };
     let (items, count) = window_manager::collect_switcher_items(&gui, switcher);
 
-    framebuffer::draw_rect(bounds.0, bounds.1, bounds.2, bounds.3, WINDOW_BORDER_FOCUSED);
+    framebuffer::draw_rect(
+        bounds.0,
+        bounds.1,
+        bounds.2,
+        bounds.3,
+        WINDOW_BORDER_FOCUSED,
+    );
     framebuffer::draw_rect(
         bounds.0 + 1,
         bounds.1 + 1,
@@ -598,7 +726,6 @@ fn draw_window_switcher_menu(screen_width: usize, screen_height: usize) {
     );
     framebuffer::draw_rect(bounds.0, bounds.1, bounds.2, 2, ACCENT);
 
-    let max_chars = bounds.2.saturating_sub(56) / TERMINAL_CELL_WIDTH;
     for row in 0..count {
         let Some(item) = items[row] else {
             continue;
@@ -663,13 +790,29 @@ fn draw_window_switcher_menu(screen_width: usize, screen_height: usize) {
                     label[label_len + 2] = b'0' + dup_rank as u8;
                     label_len += 3;
                 }
-                let draw_len = label_len.min(max_chars);
-                let text_color = if window.minimized {
-                    MUTED
-                } else {
-                    TEXT
-                };
-                framebuffer::draw_text(bounds.0 + 34, row_y + 10, &label[..draw_len], text_color);
+                let text_color = if window.minimized { MUTED } else { TEXT };
+                let label_text = fit_text(
+                    FontId::Regular,
+                    MENU_ITEM_FONT_SIZE,
+                    bytes_to_str(&label[..label_len]),
+                    bounds.2.saturating_sub(56),
+                );
+                let (_, label_height) =
+                    measure_text_ttf(FontId::Regular, MENU_ITEM_FONT_SIZE, label_text);
+                let text_y = row_y + SWITCHER_ROW_HEIGHT.saturating_sub(label_height) / 2;
+                draw_framebuffer_text(
+                    bounds.0 + 34,
+                    text_y,
+                    FontId::Regular,
+                    MENU_ITEM_FONT_SIZE,
+                    label_text,
+                    text_color,
+                    if is_focused {
+                        WINDOW_HEADER_FOCUSED
+                    } else {
+                        PANEL
+                    },
+                );
 
                 if window.minimized {
                     framebuffer::draw_rect(
@@ -696,11 +839,23 @@ fn draw_window_switcher_menu(screen_width: usize, screen_height: usize) {
                     2 => b"+ New Info",
                     _ => b"+ New Calc",
                 };
-                framebuffer::draw_text(
+                let label_text = fit_text(
+                    FontId::Regular,
+                    MENU_ITEM_FONT_SIZE,
+                    bytes_to_str(label),
+                    bounds.2.saturating_sub(28),
+                );
+                let (_, label_height) =
+                    measure_text_ttf(FontId::Regular, MENU_ITEM_FONT_SIZE, label_text);
+                let text_y = row_y + SWITCHER_ROW_HEIGHT.saturating_sub(label_height) / 2;
+                draw_framebuffer_text(
                     bounds.0 + 14,
-                    row_y + 10,
-                    &label[..label.len().min(max_chars + 2)],
+                    text_y,
+                    FontId::Regular,
+                    MENU_ITEM_FONT_SIZE,
+                    label_text,
                     ACCENT,
+                    PANEL,
                 );
             }
         }
@@ -722,7 +877,12 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
     surface.clear_transparent();
     surface.fill_rect(Rect::new(0, 0, window.width, window.height), WINDOW_BODY);
     surface.fill_rect(
-        Rect::new(0, 0, window.width, WINDOW_TITLE_BAR_HEIGHT.min(window.height)),
+        Rect::new(
+            0,
+            0,
+            window.width,
+            WINDOW_TITLE_BAR_HEIGHT.min(window.height),
+        ),
         header_color,
     );
     if focused {
@@ -751,7 +911,10 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
     }
     surface.fill_rect(Rect::new(0, 0, 1, window.height), border_color);
     if window.width > 1 {
-        surface.fill_rect(Rect::new(window.width - 1, 0, 1, window.height), border_color);
+        surface.fill_rect(
+            Rect::new(window.width - 1, 0, 1, window.height),
+            border_color,
+        );
     }
     if window.height > 1 {
         surface.fill_rect(
@@ -763,10 +926,32 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
     let icon_idx = icon_for_title(&window.title[..window.title_length]);
     draw_surface_app_icon(surface, 12, 12, &APP_ICONS[icon_idx]);
     let max_title_right = window_control_bounds(window.width, 0)
-        .map_or(window.width.saturating_sub(12), |(x, _, _, _)| x.saturating_sub(8));
-    let max_title_chars = max_title_right.saturating_sub(34) / TERMINAL_CELL_WIDTH;
-    let title_len = window.title_length.min(max_title_chars);
-    surface.draw_text(34, 16, &window.title[..title_len], title_color);
+        .map_or(window.width.saturating_sub(12), |(x, _, _, _)| {
+            x.saturating_sub(8)
+        });
+    let title_font = if focused {
+        FontId::SemiBold
+    } else {
+        FontId::Regular
+    };
+    let title_text = bytes_to_str(&window.title[..window.title_length]);
+    let title_text = fit_text(
+        title_font,
+        WINDOW_TITLE_FONT_SIZE,
+        title_text,
+        max_title_right.saturating_sub(34),
+    );
+    let (_, title_height) = measure_text_ttf(title_font, WINDOW_TITLE_FONT_SIZE, title_text);
+    let title_y = WINDOW_TITLE_BAR_HEIGHT.saturating_sub(title_height) / 2;
+    draw_text_ttf(
+        surface,
+        34,
+        title_y,
+        title_font,
+        WINDOW_TITLE_FONT_SIZE,
+        title_color,
+        title_text,
+    );
 
     for index in 0..3 {
         let Some((x, y, width, height)) = window_control_bounds(window.width, index) else {
@@ -1020,7 +1205,7 @@ fn terminal_damage(window: TerminalDamageInfo, rows: Option<(usize, usize)>) -> 
 }
 
 pub(super) fn render_terminal_rows(owner: u64, rows: Option<(usize, usize)>) {
-    if !framebuffer::is_initialized() {
+    if !framebuffer::is_initialized() || super::lockscreen::is_visible() {
         return;
     }
     let _canvas = CANVAS_LOCK.lock();
@@ -1082,7 +1267,10 @@ pub(super) fn render_terminal_rows_locked(owner: u64, rows: Option<(usize, usize
 /// This is used for widget drawing so an unrelated part of the desktop is not
 /// recomposed or copied to the physical framebuffer.
 pub(super) fn render_window_area(owner: u64, id: u32, local_damage: Rect) {
-    if !framebuffer::is_initialized() || local_damage.is_empty() {
+    if !framebuffer::is_initialized()
+        || local_damage.is_empty()
+        || super::lockscreen::is_visible()
+    {
         return;
     }
     let _canvas = CANVAS_LOCK.lock();
@@ -1128,6 +1316,10 @@ pub(super) fn render_mouse_update_locked(old: (i32, i32), new: (i32, i32)) {
     if !framebuffer::is_initialized() {
         return;
     }
+    if super::lockscreen::is_visible() {
+        render_lock_screen_update(old, new);
+        return;
+    }
     let Some(compositor) = compositor() else {
         return;
     };
@@ -1168,16 +1360,34 @@ fn draw_top_bar_chrome_slice(x: usize, width: usize) {
     framebuffer::draw_rect(x, STATUS_BAR_HEIGHT - 1, width, 1, WINDOW_BORDER);
 }
 
-fn draw_top_bar_clock_section(screen_width: usize, show_cpu_usage: bool, ticks: u64) -> (usize, usize, usize, usize) {
+fn draw_top_bar_clock_section(
+    screen_width: usize,
+    show_cpu_usage: bool,
+    ticks: u64,
+) -> (usize, usize, usize, usize) {
     let rect = top_bar_clock_rect(screen_width, show_cpu_usage);
     draw_top_bar_chrome_slice(rect.0, rect.2);
     let mut clock = [0; 8];
     format_clock(&mut clock, ticks);
-    framebuffer::draw_text(rect.0 + 4, 12, &clock, TEXT);
+    let clock_text = bytes_to_str(&clock);
+    let (_, clock_height) = measure_text_ttf(FontId::Mono, TOP_BAR_CLOCK_FONT_SIZE, clock_text);
+    let clock_y = STATUS_BAR_HEIGHT.saturating_sub(clock_height) / 2;
+    draw_framebuffer_text(
+        rect.0 + 4,
+        clock_y,
+        FontId::Mono,
+        TOP_BAR_CLOCK_FONT_SIZE,
+        clock_text,
+        TEXT,
+        PANEL,
+    );
     rect
 }
 
-fn draw_top_bar_cpu_section(screen_width: usize, snapshot: CpuUsageSnapshot) -> (usize, usize, usize, usize) {
+fn draw_top_bar_cpu_section(
+    screen_width: usize,
+    snapshot: CpuUsageSnapshot,
+) -> (usize, usize, usize, usize) {
     let rect = top_bar_cpu_rect(screen_width);
     draw_top_bar_chrome_slice(rect.0, rect.2);
     for core in 0..TOP_BAR_CPU_CORES {
@@ -1194,41 +1404,68 @@ fn draw_top_bar_cpu_section(screen_width: usize, snapshot: CpuUsageSnapshot) -> 
             ACCENT_DIM
         };
         framebuffer::draw_rect(x + 1, 19 - load_height, 6, load_height, bar_color);
-        framebuffer::draw_text(x, 22, &[b'0' + core as u8], MUTED);
+        let digit = [b'0' + core as u8];
+        let digit_text = bytes_to_str(&digit);
+        let (_, digit_height) = measure_text_ttf(FontId::Mono, TOP_BAR_CPU_FONT_SIZE, digit_text);
+        let digit_y = STATUS_BAR_HEIGHT.saturating_sub(digit_height) / 2;
+        draw_framebuffer_text(
+            x,
+            digit_y,
+            FontId::Mono,
+            TOP_BAR_CPU_FONT_SIZE,
+            digit_text,
+            MUTED,
+            PANEL,
+        );
     }
     rect
 }
 
-fn draw_top_bar(
-    screen_width: usize,
-    active_title: &[u8],
-    show_cpu_usage: bool,
-    open_count: usize,
-) {
+fn draw_top_bar(screen_width: usize, active_title: &[u8], show_cpu_usage: bool, open_count: usize) {
     draw_top_bar_chrome_slice(0, screen_width);
     framebuffer::draw_rect(12, 7, 18, 18, ACCENT);
     framebuffer::draw_rect(16, 11, 10, 3, BADGE_TEXT);
     framebuffer::draw_rect(16, 17, 7, 3, BADGE_TEXT);
-    framebuffer::draw_text(38, 12, b"LeafOS", TEXT);
+    let (_, brand_height) = measure_text_ttf(FontId::SemiBold, TOP_BAR_BRAND_FONT_SIZE, "LeafOS");
+    let brand_y = STATUS_BAR_HEIGHT.saturating_sub(brand_height) / 2;
+    draw_framebuffer_text(
+        38,
+        brand_y,
+        FontId::SemiBold,
+        TOP_BAR_BRAND_FONT_SIZE,
+        "LeafOS",
+        TEXT,
+        PANEL,
+    );
     framebuffer::draw_rect(LAUNCHER_TRIGGER_WIDTH, 7, 1, 18, WINDOW_BORDER);
 
     let trigger = top_bar_switcher_trigger_bounds(screen_width, show_cpu_usage);
     let title_x = trigger.0 + 11;
     let chevron_space = if open_count > 0 { 16 } else { 0 };
-    let max_title_chars = trigger
+    let max_title_width = trigger
         .0
         .saturating_add(trigger.2)
-        .saturating_sub(title_x + chevron_space)
-        / TERMINAL_CELL_WIDTH;
-    let shown_len = active_title.len().min(max_title_chars);
-    framebuffer::draw_text(
+        .saturating_sub(title_x + chevron_space);
+    let title_text = fit_text(
+        FontId::Regular,
+        TOP_BAR_TITLE_FONT_SIZE,
+        bytes_to_str(active_title),
+        max_title_width,
+    );
+    let (title_width, title_height) =
+        measure_text_ttf(FontId::Regular, TOP_BAR_TITLE_FONT_SIZE, title_text);
+    let title_y = STATUS_BAR_HEIGHT.saturating_sub(title_height) / 2;
+    draw_framebuffer_text(
         title_x,
-        12,
-        &active_title[..shown_len],
+        title_y,
+        FontId::Regular,
+        TOP_BAR_TITLE_FONT_SIZE,
+        title_text,
         if open_count > 0 { TEXT } else { MUTED },
+        PANEL,
     );
     if open_count > 0 {
-        let chevron_x = title_x + shown_len * TERMINAL_CELL_WIDTH + 4;
+        let chevron_x = title_x + title_width + 4;
         if chevron_x + 8 < trigger.0.saturating_add(trigger.2) {
             draw_top_bar_chevron(chevron_x, 12, MUTED);
         }
@@ -1317,14 +1554,30 @@ fn draw_bottom_dock(screen_width: usize, screen_height: usize) {
         let icon_y = button.1 + button.3.saturating_sub(16) / 2;
         draw_app_icon(button.0 + 10, icon_y, &APP_ICONS[index]);
         let text_x = button.0 + 34;
-        let text_y = button.1 + button.3.saturating_sub(8) / 2;
-        framebuffer::draw_text(text_x, text_y, label, label_color);
+        let label_text = bytes_to_str(label);
+        let (_, label_height) = measure_text_ttf(FontId::SemiBold, DOCK_LABEL_FONT_SIZE, label_text);
+        let text_y = button.1 + button.3.saturating_sub(label_height) / 2;
+        draw_framebuffer_text(
+            text_x,
+            text_y,
+            FontId::SemiBold,
+            DOCK_LABEL_FONT_SIZE,
+            label_text,
+            label_color,
+            bg_color,
+        );
 
         if summary.has_focused {
             let bar_width = button.2.saturating_sub(24);
             let bar_x = button.0 + (button.2.saturating_sub(bar_width)) / 2;
             let bar_y = button.1 + button.3.saturating_sub(3);
-            framebuffer::draw_rect(bar_x.saturating_sub(2), bar_y.saturating_sub(1), bar_width + 4, 1, ACCENT_GLOW);
+            framebuffer::draw_rect(
+                bar_x.saturating_sub(2),
+                bar_y.saturating_sub(1),
+                bar_width + 4,
+                1,
+                ACCENT_GLOW,
+            );
             framebuffer::draw_rect(bar_x, bar_y, bar_width, 2, ACCENT);
         } else if summary.has_visible {
             let bar_width = 20.min(button.2.saturating_sub(20));
@@ -1344,8 +1597,19 @@ fn draw_bottom_dock(screen_width: usize, screen_height: usize) {
             let badge_x = button.0 + button.2.saturating_sub(badge_w + 3);
             let badge_y = button.1 + 3;
             framebuffer::draw_rect(badge_x, badge_y, badge_w, badge_h, ACCENT);
-            let digit = b'0' + summary.open_count.min(9) as u8;
-            framebuffer::draw_text(badge_x + 3, badge_y + 3, &[digit], BADGE_TEXT);
+            let digit = [b'0' + summary.open_count.min(9) as u8];
+            let digit_text = bytes_to_str(&digit);
+            let (digit_width, digit_height) =
+                measure_text_ttf(FontId::Mono, DOCK_BADGE_FONT_SIZE, digit_text);
+            draw_framebuffer_text(
+                badge_x + badge_w.saturating_sub(digit_width) / 2,
+                badge_y + badge_h.saturating_sub(digit_height) / 2,
+                FontId::Mono,
+                DOCK_BADGE_FONT_SIZE,
+                digit_text,
+                BADGE_TEXT,
+                ACCENT,
+            );
         }
     }
 }
@@ -1377,11 +1641,22 @@ pub fn refresh_top_bar_if_due() {
     }
 
     let _canvas = CANVAS_LOCK.lock();
-    let (active, cursor, show_cpu_usage) = {
+    let (active, cursor, show_cpu_usage, pending_old) = {
         let gui = state().lock();
-        (gui.active, gui.cursor, gui.show_cpu_usage)
+        (
+            gui.active,
+            gui.cursor,
+            gui.show_cpu_usage,
+            gui.pending_cursor_old,
+        )
     };
     if !active {
+        return;
+    }
+    if super::lockscreen::is_visible() {
+        // Restore from the position the cursor was last drawn at, not from the
+        // coalesced motion target, so no trail is left behind.
+        render_lock_screen_update(pending_old.unwrap_or(cursor), cursor);
         return;
     }
     let (screen_width, _) = framebuffer::dimensions().unwrap_or((1280, 800));
@@ -1426,6 +1701,125 @@ pub(super) fn draw_cursor_locked((x, y): (i32, i32)) {
         return;
     }
     framebuffer::draw_bitmap(x as usize, y as usize, POINTER_WIDTH, &POINTER_ROWS, TEXT);
+}
+
+pub(super) fn render_lock_screen_full(cursor: (i32, i32)) {
+    if !framebuffer::is_initialized() {
+        return;
+    }
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let mut compositor = compositor.lock();
+    // The whole screen is repainted below, so pending compositor damage from
+    // the unlocked desktop must not be replayed by later locked-frame updates.
+    let _ = compositor.take_damage();
+    let wallpaper = compositor.wallpaper();
+    let width = wallpaper.width();
+    let height = wallpaper.height();
+    framebuffer::begin_frame();
+    let _ = framebuffer::flush_opaque_rect(
+        0,
+        0,
+        0,
+        0,
+        width,
+        height,
+        width,
+        height,
+        wallpaper.pixels(),
+    );
+    super::lockscreen::draw_overlay(wallpaper);
+    draw_cursor_locked(cursor);
+    framebuffer::end_frame_with_rects(&[(0, 0, width, height)]);
+}
+
+/// Presents one locked-frame update. Both the previous and the new cursor
+/// bounds are marked in the compositor's `DamageTracker` (coalescing overlaps),
+/// restored from the cached wallpaper `Surface`, and only then is the cursor
+/// drawn at its new position. The lock overlay is repainted only when a damaged
+/// rect intersects it or its content is stale.
+pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
+    if !framebuffer::is_initialized() {
+        return;
+    }
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let mut compositor = compositor.lock();
+    let (width, height) = {
+        let wallpaper = compositor.wallpaper();
+        (wallpaper.width(), wallpaper.height())
+    };
+    let screen = Rect::new(0, 0, width, height);
+
+    for (x, y) in [old, new] {
+        if x >= 0
+            && y >= 0
+            && let Some(rect) = Rect::new(
+                x as usize,
+                y as usize,
+                POINTER_WIDTH,
+                POINTER_ROWS.len(),
+            )
+            .intersection(screen)
+        {
+            compositor.mark_damage(rect);
+        }
+    }
+    let batch = compositor.take_damage();
+
+    let card = super::lockscreen::card_damage(width, height);
+    let card_rect = Rect::new(card.0, card.1, card.2, card.3);
+    let floating = super::lockscreen::floating_damage(width, height);
+    let floating_rect = Rect::new(floating.0, floating.1, floating.2, floating.3);
+    let mut redraw_card = super::lockscreen::card_is_stale();
+    let mut redraw_floating = super::lockscreen::floating_is_stale();
+    for rect in batch.iter() {
+        redraw_card |= rect.intersection(card_rect).is_some();
+        redraw_floating |= rect.intersection(floating_rect).is_some();
+    }
+    if batch.is_empty() && !redraw_card && !redraw_floating {
+        return;
+    }
+
+    framebuffer::begin_frame();
+    {
+        let wallpaper = compositor.wallpaper();
+        let wallpaper_pixels = wallpaper.pixels();
+        for rect in batch.iter() {
+            let _ = framebuffer::flush_opaque_rect(
+                rect.x,
+                rect.y,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                width,
+                height,
+                wallpaper_pixels,
+            );
+        }
+        if redraw_floating {
+            super::lockscreen::draw_floating(wallpaper);
+        }
+    }
+    if redraw_card {
+        super::lockscreen::draw_card(width, height);
+    }
+    draw_cursor_locked(new);
+
+    let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS + 2];
+    let mut count = batch.copy_rects(&mut rects);
+    if redraw_floating {
+        rects[count] = floating;
+        count += 1;
+    }
+    if redraw_card {
+        rects[count] = card;
+        count += 1;
+    }
+    framebuffer::end_frame_with_rects(&rects[..count]);
 }
 
 pub(super) fn append_cursor_damage(

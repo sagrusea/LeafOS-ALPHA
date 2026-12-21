@@ -1,3 +1,4 @@
+use super::compositor::WallpaperPreset;
 use super::events::EventQueue;
 use super::widgets::{TerminalBuffer, TerminalKeyBuffer, WindowRect, WindowText};
 use super::{
@@ -291,6 +292,7 @@ pub(super) struct GuiState {
     pub(super) mouse_buttons: u8,
     pub(super) mouse_inverse: bool,
     pub(super) show_cpu_usage: bool,
+    pub(super) wallpaper_preset: WallpaperPreset,
     pub(super) launcher_open: bool,
     pub(super) switcher: Option<WindowSwitcher>,
     pub(super) dragging: Option<(u32, i32, i32)>,
@@ -315,6 +317,7 @@ impl GuiState {
             mouse_buttons: 0,
             mouse_inverse: false,
             show_cpu_usage: true,
+            wallpaper_preset: WallpaperPreset::AuroraSlate,
             launcher_open: false,
             switcher: None,
             dragging: None,
@@ -426,6 +429,16 @@ impl GuiState {
     pub(super) fn toggle_cpu_usage(&mut self) -> bool {
         self.show_cpu_usage = !self.show_cpu_usage;
         self.show_cpu_usage
+    }
+
+    pub(super) fn cycle_wallpaper_preset(&mut self) -> WallpaperPreset {
+        let index = WallpaperPreset::ALL
+            .iter()
+            .position(|&preset| preset == self.wallpaper_preset)
+            .unwrap_or(0);
+        let next = WallpaperPreset::ALL[(index + 1) % WallpaperPreset::ALL.len()];
+        self.wallpaper_preset = next;
+        next
     }
 
     pub(super) fn scroll_delta(&self, delta: i32) -> i32 {

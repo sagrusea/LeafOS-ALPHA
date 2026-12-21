@@ -266,6 +266,9 @@ fn pointer_event_owner(gui: &GuiState, hit_slot: Option<usize>, wheel_delta: i32
 }
 
 pub(super) fn push_key(byte: u8) -> bool {
+    if super::lockscreen::handle_key(byte) {
+        return true;
+    }
     state().lock().push_focused_key(byte)
 }
 
@@ -303,11 +306,16 @@ fn enqueue_pointer_events(
 }
 
 pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
+    if super::lockscreen::handle_mouse(x, y, buttons) {
+        return;
+    }
     let (old_cursor, focus_changed, geometry_damage, effective_wheel_delta);
     let mut drag_ended = false;
     let mut scroll_owner = None;
     let mut close_terminal_owner = None;
     let mut launch_action = None;
+    let mut lock_screen = false;
+    let mut set_password = false;
     let mut launcher_changed = false;
     let mut ui_changed = false;
     {
@@ -327,11 +335,14 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             pointer_in_top_bar && (0..LAUNCHER_TRIGGER_WIDTH as i32).contains(&x);
         let pointer_in_switcher_trigger = point_in_rect(x, y, switcher_trigger);
         let pointer_in_dock = point_in_rect(x, y, dock);
-        let pointer_in_switcher = super::window_manager::window_switcher_bounds(&gui, screen.0, screen.1)
-            .is_some_and(|bounds| point_in_rect(x, y, bounds));
+        let pointer_in_switcher =
+            super::window_manager::window_switcher_bounds(&gui, screen.0, screen.1)
+                .is_some_and(|bounds| point_in_rect(x, y, bounds));
         let pointer_in_launcher_menu = gui.launcher_open && point_in_rect(x, y, launcher_rect);
-        let system_layer_pointer =
-            pointer_in_top_bar || pointer_in_dock || pointer_in_switcher || pointer_in_launcher_menu;
+        let system_layer_pointer = pointer_in_top_bar
+            || pointer_in_dock
+            || pointer_in_switcher
+            || pointer_in_launcher_menu;
         let click_started = buttons & 1 != 0 && old_buttons & 1 == 0;
         if click_started
             && !pointer_in_launcher_menu
@@ -363,25 +374,29 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             gui.dragging = None;
             gui.resizing = None;
             if pointer_in_launcher_menu {
-                let row = (y as usize)
-                    .saturating_sub(launcher_rect.1)
-                    / LAUNCHER_MENU_ROW_HEIGHT;
+                let row = (y as usize).saturating_sub(launcher_rect.1) / LAUNCHER_MENU_ROW_HEIGHT;
                 match row {
                     0 => launch_action = Some(DockAction::Calculator),
                     1 => launch_action = Some(DockAction::Terminal),
                     2 => {
                         gui.toggle_mouse_inverse();
                     }
-                    _ => {
+                    3 => {
                         gui.toggle_cpu_usage();
                     }
+                    4 => {
+                        gui.cycle_wallpaper_preset();
+                    }
+                    5 => lock_screen = true,
+                    6 => set_password = true,
+                    _ => {}
                 }
                 gui.launcher_open = false;
                 launcher_changed = true;
             } else if pointer_in_switcher {
-                if let Some(item) = super::window_manager::switcher_item_at(
-                    &gui, x, y, screen.0, screen.1,
-                ) {
+                if let Some(item) =
+                    super::window_manager::switcher_item_at(&gui, x, y, screen.0, screen.1)
+                {
                     match item {
                         SwitcherItem::Window(id) => {
                             if let Some(window) =
@@ -438,16 +453,13 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     if already_active {
                         launch_action = Some(action);
                     } else {
-                        if let Some(window) =
-                            gui.windows.iter_mut().find(|window| window.id == id)
+                        if let Some(window) = gui.windows.iter_mut().find(|window| window.id == id)
                         {
                             window.visible = true;
                             window.minimized = false;
                             gui.focused = Some(id);
                         }
-                        if let Some(slot) =
-                            gui.windows.iter().position(|window| window.id == id)
-                        {
+                        if let Some(slot) = gui.windows.iter().position(|window| window.id == id) {
                             gui.raise_window(slot);
                         }
                         ui_changed = true;
@@ -685,6 +697,11 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             owner,
             error
         );
+    }
+    if lock_screen {
+        super::lockscreen::lock_screen();
+    } else if set_password {
+        super::lockscreen::begin_password_setup();
     }
     if let Some(action) = launch_action {
         let path = match action {
