@@ -5,14 +5,20 @@ use alloc::vec::Vec;
 pub const STDIN: usize = 0;
 pub const STDOUT: usize = 1;
 pub const STDERR: usize = 2;
-pub const MAX_FDS: usize = 16;
+pub const MAX_FDS: usize = 64;
 pub const SEEK_SET: u64 = 0;
 pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
+pub const O_RDONLY: u64 = 0;
+pub const O_WRONLY: u64 = 1;
+pub const O_RDWR: u64 = 2;
+pub const O_CREAT: u64 = 0x40;
+pub const O_TRUNC: u64 = 0x200;
 const PIPE_CAPACITY: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenError {
+    InvalidFlags,
     InvalidPath,
     NotFound,
     Io,
@@ -52,6 +58,16 @@ pub struct FileRead {
     test_contents: Option<Vec<u8>>,
 }
 
+/// A seekable file opened through `open` with write access; `readable` is only
+/// set for `O_RDWR` handles.
+pub struct File {
+    path: [u8; 255],
+    path_len: usize,
+    inode: u32,
+    offset: u64,
+    readable: bool,
+}
+
 pub enum FileDescriptor {
     Stdin,
     Console,
@@ -59,6 +75,7 @@ pub enum FileDescriptor {
     PipeWrite(Arc<Mutex<Pipe>>),
     FileWrite(Arc<Mutex<FileWrite>>),
     FileRead(Arc<Mutex<FileRead>>),
+    File(Arc<Mutex<File>>),
 }
 
 impl Clone for FileDescriptor {
@@ -76,6 +93,7 @@ impl Clone for FileDescriptor {
             }
             Self::FileWrite(file) => Self::FileWrite(file.clone()),
             Self::FileRead(file) => Self::FileRead(file.clone()),
+            Self::File(file) => Self::File(file.clone()),
         }
     }
 }
@@ -91,7 +109,7 @@ impl Drop for FileDescriptor {
                 let mut pipe = pipe.lock();
                 pipe.writers = pipe.writers.saturating_sub(1);
             }
-            Self::Stdin | Self::Console | Self::FileWrite(_) | Self::FileRead(_) => {}
+            Self::Stdin | Self::Console | Self::FileWrite(_) | Self::FileRead(_) | Self::File(_) => {}
         }
     }
 }
@@ -187,6 +205,69 @@ pub fn create_file_read(path: &str) -> Result<FileDescriptor, ()> {
     open_file_read(path).map_err(|_| ())
 }
 
+/// Reject unknown flag bits, the `O_WRONLY | O_RDWR` access combination, and
+/// `O_TRUNC` without write access.
+pub fn valid_open_flags(flags: u64) -> bool {
+    if flags & !(O_WRONLY | O_RDWR | O_CREAT | O_TRUNC) != 0 {
+        return false;
+    }
+    let access = flags & (O_WRONLY | O_RDWR);
+    if access == O_WRONLY | O_RDWR {
+        return false;
+    }
+    flags & O_TRUNC == 0 || access != 0
+}
+
+pub fn open(path: &str, flags: u64) -> Result<FileDescriptor, OpenError> {
+    if !valid_open_flags(flags) {
+        return Err(OpenError::InvalidFlags);
+    }
+    let path_bytes = path.as_bytes();
+    if path_bytes.is_empty() || path_bytes.len() > 255 {
+        return Err(OpenError::InvalidPath);
+    }
+    let access = flags & (O_WRONLY | O_RDWR);
+    let writable = access != O_RDONLY;
+    let readable = access == O_RDWR;
+    let inode = match crate::fs::ext2::open_read_only(path) {
+        Ok(inode) => {
+            if writable && flags & O_TRUNC != 0 {
+                crate::fs::ext2::write_file(path, &[]).map_err(|_| OpenError::Io)?;
+            }
+            inode
+        }
+        Err(crate::fs::ext2::Ext2Error::NotFound) => {
+            if flags & O_CREAT == 0 {
+                return Err(OpenError::NotFound);
+            }
+            crate::fs::ext2::write_file(path, &[]).map_err(|error| match error {
+                crate::fs::ext2::Ext2Error::NotFound => OpenError::NotFound,
+                _ => OpenError::Io,
+            })?;
+            crate::fs::ext2::open_read_only(path).map_err(|_| OpenError::Io)?
+        }
+        Err(crate::fs::ext2::Ext2Error::InvalidPath) => return Err(OpenError::InvalidPath),
+        Err(_) => return Err(OpenError::Io),
+    };
+    if !writable {
+        return Ok(FileDescriptor::FileRead(Arc::new(Mutex::new(FileRead {
+            inode,
+            offset: 0,
+            #[cfg(test)]
+            test_contents: None,
+        }))));
+    }
+    let mut stored_path = [0; 255];
+    stored_path[..path_bytes.len()].copy_from_slice(path_bytes);
+    Ok(FileDescriptor::File(Arc::new(Mutex::new(File {
+        path: stored_path,
+        path_len: path_bytes.len(),
+        inode,
+        offset: 0,
+        readable,
+    }))))
+}
+
 pub fn close(descriptor: FileDescriptor) {
     drop(descriptor);
 }
@@ -230,6 +311,19 @@ pub fn seek(descriptor: &FileDescriptor, offset: i64, whence: u64) -> Result<u64
                 file.offset = next_offset;
                 return Ok(next_offset);
             }
+            let file_size = match whence {
+                SEEK_SET | SEEK_CUR => 0,
+                SEEK_END => {
+                    crate::fs::ext2::file_size_by_inode(file.inode).map_err(|_| SeekError::Io)?
+                }
+                _ => return Err(SeekError::Invalid),
+            };
+            let next_offset = compute_seek_offset(file.offset, offset, whence, file_size)?;
+            file.offset = next_offset;
+            Ok(next_offset)
+        }
+        FileDescriptor::File(file) => {
+            let mut file = file.lock();
             let file_size = match whence {
                 SEEK_SET | SEEK_CUR => 0,
                 SEEK_END => {
@@ -288,6 +382,19 @@ pub fn read(descriptor: &FileDescriptor, output: &mut [u8]) -> Result<usize, Rea
                 output[..count].copy_from_slice(&remaining[..count]);
                 file.offset += count as u64;
                 return Ok(count);
+            }
+            let (count, _) = crate::fs::ext2::read_inode_at(file.inode, file.offset, output)
+                .map_err(|_| ReadError::Io)?;
+            file.offset = file.offset.checked_add(count as u64).ok_or(ReadError::Io)?;
+            Ok(count)
+        }
+        FileDescriptor::File(file) => {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            let mut file = file.lock();
+            if !file.readable {
+                return Err(ReadError::Invalid);
             }
             let (count, _) = crate::fs::ext2::read_inode_at(file.inode, file.offset, output)
                 .map_err(|_| ReadError::Io)?;
@@ -355,6 +462,28 @@ fn write_inner(
             crate::fs::ext2::write_file(path, &file.contents).map_err(|_| WriteError::Io)?;
             Ok(input.len())
         }
+        FileDescriptor::File(file) => {
+            let mut file = file.lock();
+            let path =
+                core::str::from_utf8(&file.path[..file.path_len]).map_err(|_| WriteError::Io)?;
+            let mut contents = crate::fs::ext2::read_file_vec(path, usize::MAX)
+                .map_err(|_| WriteError::Io)?
+                .unwrap_or_default();
+            let start = usize::try_from(file.offset).map_err(|_| WriteError::Io)?;
+            let end = start
+                .checked_add(input.len())
+                .and_then(|end| u64::try_from(end).ok())
+                .ok_or(WriteError::Io)?;
+            if end > contents.len() as u64 {
+                contents.resize(start, 0);
+                contents.extend_from_slice(input);
+            } else {
+                contents[start..end as usize].copy_from_slice(input);
+            }
+            crate::fs::ext2::write_file(path, &contents).map_err(|_| WriteError::Io)?;
+            file.offset = end;
+            Ok(input.len())
+        }
         FileDescriptor::Stdin | FileDescriptor::PipeRead(_) | FileDescriptor::FileRead(_) => {
             Err(WriteError::Invalid)
         }
@@ -364,6 +493,20 @@ fn write_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn open_flag_validation_rejects_unknown_bits_and_conflicting_modes() {
+        assert!(valid_open_flags(O_RDONLY));
+        assert!(valid_open_flags(O_WRONLY));
+        assert!(valid_open_flags(O_RDWR));
+        assert!(valid_open_flags(O_WRONLY | O_CREAT));
+        assert!(valid_open_flags(O_RDWR | O_CREAT | O_TRUNC));
+        assert!(valid_open_flags(O_RDONLY | O_CREAT));
+        assert!(!valid_open_flags(O_WRONLY | O_RDWR));
+        assert!(!valid_open_flags(O_RDONLY | O_TRUNC));
+        assert!(!valid_open_flags(0x400));
+        assert!(!valid_open_flags(u64::MAX));
+    }
 
     #[test_case]
     fn pipe_transfers_bytes_without_blocking() {

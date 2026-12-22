@@ -76,20 +76,8 @@ leafos_fd_write:
 .global leafos_pipe
 .type leafos_pipe, @function
 leafos_pipe:
-    mov r8, rdi
-    mov r9, rsi
     mov eax, 13
     syscall
-    test rax, rax
-    js leafos_pipe_error
-    mov rcx, rax
-    mov edx, eax
-    mov [r8], rdx
-    shr rcx, 32
-    mov [r9], rcx
-    xor eax, eax
-    ret
-leafos_pipe_error:
     ret
 
 .global leafos_close

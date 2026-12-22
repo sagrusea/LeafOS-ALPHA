@@ -2510,6 +2510,7 @@ pub fn open_file_read_for_current(path: &str) -> Result<usize, SchedulerError> {
         find_free_fd(&task.fds).ok_or(SchedulerError::Full)?
     };
     let descriptor = fd::open_file_read(path).map_err(|error| match error {
+        fd::OpenError::InvalidFlags => SchedulerError::InvalidPath,
         fd::OpenError::InvalidPath => SchedulerError::InvalidPath,
         fd::OpenError::NotFound => SchedulerError::FileNotFound,
         fd::OpenError::Io => SchedulerError::Io,
@@ -2531,6 +2532,34 @@ pub fn create_file_read_for_current(path: &str) -> Result<usize, SchedulerError>
         SchedulerError::Full | SchedulerError::NotStarted | SchedulerError::UnknownTask => error,
         _ => SchedulerError::Io,
     })
+}
+
+pub fn open_file_for_current(path: &str, flags: u64) -> Result<usize, SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let file_fd = {
+        let scheduler = current_runqueue().lock();
+        let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
+        let task = scheduler.tasks[current]
+            .as_ref()
+            .ok_or(SchedulerError::UnknownTask)?;
+        find_free_fd(&task.fds).ok_or(SchedulerError::Full)?
+    };
+    let descriptor = fd::open(path, flags).map_err(|error| match error {
+        fd::OpenError::InvalidFlags => SchedulerError::InvalidPath,
+        fd::OpenError::InvalidPath => SchedulerError::InvalidPath,
+        fd::OpenError::NotFound => SchedulerError::FileNotFound,
+        fd::OpenError::Io => SchedulerError::Io,
+    })?;
+    let mut scheduler = current_runqueue().lock();
+    let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    if task.fds[file_fd].is_some() {
+        return Err(SchedulerError::Full);
+    }
+    task.fds[file_fd] = Some(descriptor);
+    Ok(file_fd)
 }
 
 #[cfg(test)]

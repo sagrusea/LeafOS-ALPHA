@@ -43,6 +43,7 @@ pub const SYS_FD_READ: u64 = 11;
 /// Write to a descriptor: `RDI=fd`, `RSI=buffer`, `RDX=length`.
 pub const SYS_FD_WRITE: u64 = 12;
 /// Create a pipe. Returns read and write descriptors packed into RAX.
+/// Returns zero on success or a negative errno on failure.
 pub const SYS_PIPE: u64 = 13;
 /// Close a descriptor: `RDI=fd`.
 pub const SYS_CLOSE: u64 = 14;
@@ -96,7 +97,11 @@ pub const SYS_SURFACE_PRESENT: u64 = 35;
 pub const SYS_SURFACE_DESTROY: u64 = 36;
 pub const MAX_USER_TASK_RECORDS: usize = 8 * MAX_CPUS;
 
-pub const O_RDONLY: u64 = 0;
+pub const O_RDONLY: u64 = crate::tasking::fd::O_RDONLY;
+pub const O_WRONLY: u64 = crate::tasking::fd::O_WRONLY;
+pub const O_RDWR: u64 = crate::tasking::fd::O_RDWR;
+pub const O_CREAT: u64 = crate::tasking::fd::O_CREAT;
+pub const O_TRUNC: u64 = crate::tasking::fd::O_TRUNC;
 pub const SEEK_SET: u64 = crate::tasking::fd::SEEK_SET;
 pub const SEEK_CUR: u64 = crate::tasking::fd::SEEK_CUR;
 pub const SEEK_END: u64 = crate::tasking::fd::SEEK_END;
@@ -745,10 +750,10 @@ fn sys_task_list(frame: &SyscallFrame) -> u64 {
 
 #[inline(never)]
 fn sys_fd_read(frame: &SyscallFrame) -> u64 {
-    if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 || frame.rdx > MAX_SYSCALL_BUFFER as u64 {
+    if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 {
         return SYS_ERR_EINVAL;
     }
-    let length = frame.rdx as usize;
+    let length = (frame.rdx as usize).min(MAX_SYSCALL_BUFFER);
     if length != 0
         && crate::tasking::scheduler::validate_current_user_range(frame.rsi, length, true).is_err()
     {
@@ -785,7 +790,7 @@ fn sys_fd_read(frame: &SyscallFrame) -> u64 {
 
 #[inline(never)]
 fn sys_open(frame: &SyscallFrame) -> u64 {
-    if frame.rdx != O_RDONLY {
+    if !crate::tasking::fd::valid_open_flags(frame.rdx) {
         return SYS_ERR_EINVAL;
     }
     let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
@@ -793,7 +798,7 @@ fn sys_open(frame: &SyscallFrame) -> u64 {
         Ok(path) => path,
         Err(error) => return error,
     };
-    match crate::tasking::scheduler::open_file_read_for_current(path) {
+    match crate::tasking::scheduler::open_file_for_current(path, frame.rdx) {
         Ok(fd) => fd as u64,
         Err(crate::tasking::scheduler::SchedulerError::Full) => SYS_ERR_EMFILE,
         Err(crate::tasking::scheduler::SchedulerError::FileNotFound) => SYS_ERR_ENOENT,
@@ -823,10 +828,10 @@ fn sys_seek(frame: &SyscallFrame) -> u64 {
 
 #[inline(never)]
 fn sys_fd_write(frame: &SyscallFrame) -> u64 {
-    if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 || frame.rdx > MAX_SYSCALL_BUFFER as u64 {
+    if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 {
         return SYS_ERR_EINVAL;
     }
-    let length = frame.rdx as usize;
+    let length = (frame.rdx as usize).min(MAX_SYSCALL_BUFFER);
     if length == 0 {
         return 0;
     }
@@ -855,15 +860,39 @@ fn sys_fd_write(frame: &SyscallFrame) -> u64 {
 
 #[inline(never)]
 fn sys_pipe(frame: &SyscallFrame) -> u64 {
-    if crate::tasking::scheduler::validate_current_user_range(frame.rdi, 8, true).is_err()
-        || crate::tasking::scheduler::validate_current_user_range(frame.rsi, 8, true).is_err()
+    if crate::tasking::scheduler::validate_current_user_range(
+        frame.rdi, 8, true
+    ).is_err()
+        || crate::tasking::scheduler::validate_current_user_range(
+            frame.rsi, 8, true
+        ).is_err()
     {
         return SYS_ERR_EFAULT;
     }
-    match crate::tasking::scheduler::create_pipe_for_current() {
-        Ok((read_fd, write_fd)) => (read_fd as u64) | ((write_fd as u64) << 32),
-        Err(_) => SYS_ERR_EIO,
+
+    let (read_fd, write_fd) =
+        match crate::tasking::scheduler::create_pipe_for_current() {
+            Ok(fds) => fds,
+            Err(_) => return SYS_ERR_EIO,
+        };
+
+    let read_bytes = (read_fd as u64).to_le_bytes();
+    let write_bytes = (write_fd as u64).to_le_bytes();
+
+    if crate::tasking::scheduler::copy_to_current_user(
+        frame.rdi, &read_bytes
+    ).is_err()
+        || crate::tasking::scheduler::copy_to_current_user(
+            frame.rsi, &write_bytes
+        ).is_err()
+    {
+        let _ = crate::tasking::scheduler::close_current_fd(read_fd);
+        let _ = crate::tasking::scheduler::close_current_fd(write_fd);
+
+        return SYS_ERR_EFAULT;
     }
+
+    0
 }
 
 #[inline(never)]
@@ -954,11 +983,11 @@ fn sys_spawn(frame: &SyscallFrame) -> u64 {
 
 #[inline(never)]
 fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
-    let fd_mask = frame.r8;
-    let valid_fd_mask = (1u64 << crate::tasking::fd::MAX_FDS) - 1;
-    let standard_fd_mask = (1u64 << crate::tasking::fd::STDIN)
-        | (1u64 << crate::tasking::fd::STDOUT)
-        | (1u64 << crate::tasking::fd::STDERR);
+    let fd_mask = frame.r8 as u128;
+    let valid_fd_mask = (1u128 << crate::tasking::fd::MAX_FDS) - 1;
+    let standard_fd_mask = (1u128 << crate::tasking::fd::STDIN)
+        | (1u128 << crate::tasking::fd::STDOUT)
+        | (1u128 << crate::tasking::fd::STDERR);
     if fd_mask & !valid_fd_mask != 0 || fd_mask & standard_fd_mask != 0 {
         return SYS_ERR_EINVAL;
     }
@@ -1058,7 +1087,7 @@ fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
     let mut fd_closes = [0usize; crate::tasking::fd::MAX_FDS];
     let mut fd_close_count = 0;
     for descriptor in 0..crate::tasking::fd::MAX_FDS {
-        if fd_mask & (1u64 << descriptor) != 0 {
+        if fd_mask & (1u128 << descriptor) != 0 {
             fd_closes[fd_close_count] = descriptor;
             fd_close_count += 1;
         }
@@ -1759,11 +1788,33 @@ mod tests {
 
         let invalid_flags = SyscallFrame {
             rax: SYS_OPEN,
-            rdx: 1,
+            rdx: 0x400,
             ..SyscallFrame::default()
         };
         assert_eq!(
             syscall_dispatch(&invalid_flags as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        // O_WRONLY | O_RDWR is not a valid access mode.
+        let conflicting_access = SyscallFrame {
+            rax: SYS_OPEN,
+            rdx: O_WRONLY | O_RDWR,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&conflicting_access as *const SyscallFrame as *mut SyscallFrame),
+            SYS_ERR_EINVAL
+        );
+
+        // O_TRUNC requires write access.
+        let trunc_without_write = SyscallFrame {
+            rax: SYS_OPEN,
+            rdx: O_RDONLY | O_TRUNC,
+            ..SyscallFrame::default()
+        };
+        assert_eq!(
+            syscall_dispatch(&trunc_without_write as *const SyscallFrame as *mut SyscallFrame),
             SYS_ERR_EINVAL
         );
 
@@ -1819,7 +1870,7 @@ mod tests {
         };
         assert_eq!(
             syscall_dispatch(&oversized_fd_read as *const SyscallFrame as *mut SyscallFrame),
-            SYS_ERR_EINVAL
+            SYS_ERR_EFAULT
         );
 
         let invalid_close = SyscallFrame {
