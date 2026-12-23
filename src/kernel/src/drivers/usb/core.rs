@@ -111,7 +111,21 @@ pub fn get_descriptor(
 ) -> Result<usize, UsbError> {
     let value = (u16::from(desc_type) << 8) | u16::from(desc_index);
     let setup = setup_packet(0x80, REQ_GET_DESCRIPTOR, value, 0, buf.len() as u16);
-    xhci::with_controller(|ctrl| ctrl.control_transfer(slot_id, setup, true, Some(buf)))
+    crate::serial_println!(
+        "[USB] slot {}: GET_DESCRIPTOR type={} index={} len={}",
+        slot_id, desc_type, desc_index, buf.len()
+    );
+    let result = xhci::with_controller(|ctrl| ctrl.control_transfer(slot_id, setup, true, Some(buf)));
+    match &result {
+        Err(e) => crate::gop_println!(
+            "[USB] slot {}: GET_DESCRIPTOR type={} index={} failed: {:?}",
+            slot_id, desc_type, desc_index, e
+        ),
+        Ok(n) => {
+            crate::serial_println!("[USB] slot {}: GET_DESCRIPTOR type={} OK bytes={}", slot_id, desc_type, n);
+        }
+    }
+    result
 }
 
 pub fn set_configuration(slot_id: u8, config_value: u8) -> Result<(), UsbError> {
@@ -196,10 +210,9 @@ pub fn enumerate_all() {
     let slots = xhci::connected_slots();
     for slot in slots {
         if let Err(err) = enumerate_slot(slot.slot_id, slot.speed) {
-            crate::serial_println!(
-                "[WARN] USB enumeration failed for slot {}: {:?}",
-                slot.slot_id,
-                err
+            crate::gop_println!(
+                "[USB] enumeration failed: port={} slot={} speed={} error={:?}",
+                slot.port, slot.slot_id, slot.speed, err
             );
         }
     }
@@ -235,8 +248,8 @@ fn enumerate_slot(slot_id: u8, speed: u8) -> Result<(), UsbError> {
     let (config_value, interfaces) =
         parse_configuration(&cfg_buf).ok_or(UsbError::DescriptorError)?;
 
-    crate::serial_println!(
-        "[INFO] USB slot {}: VID={:04x} PID={:04x} cfg={} ifaces={}",
+    crate::gop_println!(
+        "[USB] slot {}: VID={:04x} PID={:04x} cfg={} ifaces={}",
         slot_id,
         dev.vendor_id,
         dev.product_id,
@@ -287,6 +300,9 @@ fn enumerate_slot(slot_id: u8, speed: u8) -> Result<(), UsbError> {
                     )
                 })?;
                 msc::attach(slot_id, iface.number, dci_in, dci_out, ep_in.address, ep_out.address);
+                if !msc::is_available() {
+                    continue;
+                }
                 crate::serial_println!(
                     "[OK] USB Mass Storage attached: slot={} iface={} in_dci={} out_dci={}",
                     slot_id,

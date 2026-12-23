@@ -11,7 +11,10 @@
 //! Implements `crate::devices::block::BlockDevice` so ext2 and GPT partitioning
 //! work transparently over USB flash drives.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::instructions::interrupts;
+
+static MSC_DETECTED: AtomicBool = AtomicBool::new(false);
 
 use crate::devices::block::{BlockDevice, BlockError};
 use crate::sync::{Mutex, Once};
@@ -56,11 +59,12 @@ struct Csw {
 
 struct MscState {
     slot_id: u8,
-    _iface_num: u8,
+    iface_num: u8,
     dci_in: u8,
     dci_out: u8,
-    _ep_in_addr: u8,
-    _ep_out_addr: u8,
+    ep_in_addr: u8,
+    ep_out_addr: u8,
+    transport_failed: bool,
     next_tag: u32,
     block_count: u32,
     block_size: u32,
@@ -73,7 +77,71 @@ impl MscState {
         tag
     }
 
+    fn phase(&mut self, op: u8, phase: &str, buf: &mut [u8], input: bool) -> Result<usize, BlockError> {
+        let dci = if input { self.dci_in } else { self.dci_out };
+        xhci::with_controller(|ctrl| ctrl.bulk_transfer(self.slot_id, dci, buf, input))
+            .map_err(|err| {
+                self.transport_failed = true;
+                crate::gop_println!("[MSC] slot {} op={:#04x} {} failed: {:?}", self.slot_id, op, phase, err);
+                map_usb_err(err)
+            })
+    }
+
+    fn recover_transport(&mut self) -> Result<(), UsbError> {
+        let slot = self.slot_id;
+        let endpoints = [self.dci_in, self.dci_out];
+        xhci::with_controller(|ctrl| ctrl.stop_bulk(slot, endpoints))?;
+        // USB Bulk-Only Transport 5.3.4, reset followed by Clear Halt IN then OUT.
+        let reset = super::core::setup_packet(0x21, 0xff, 0, u16::from(self.iface_num), 0);
+        xhci::with_controller(|ctrl| ctrl.control_transfer(slot, reset, false, None))?;
+        super::core::clear_endpoint_halt(slot, self.ep_in_addr)?;
+        super::core::clear_endpoint_halt(slot, self.ep_out_addr)?;
+        xhci::with_controller(|ctrl| ctrl.restart_bulk(slot, endpoints))?;
+        self.transport_failed = false;
+        Ok(())
+    }
+
     fn bot_command(
+        &mut self,
+        cdb: &[u8],
+        mut data: Option<&mut [u8]>,
+        dir_in: bool,
+    ) -> Result<(), BlockError> {
+        if self.transport_failed {
+            return Err(BlockError::Device);
+        }
+        let result = self.bot_once(cdb, data.as_deref_mut(), dir_in);
+        if !self.transport_failed {
+            return result;
+        }
+        if !self.reset_after_failure() {
+            return result;
+        }
+        // A missing status cannot establish whether a write reached the media.
+        if dir_in || cdb[0] == SCSI_TEST_UNIT_READY {
+            let retry = self.bot_once(cdb, data, dir_in);
+            crate::serial_println!("[MSC] recovered op={:#04x} retry={:?}", cdb[0], retry);
+            // Return the failure to this caller, but leave the next request
+            // a clean transport if possible. Never replay a second time.
+            if self.transport_failed {
+                self.reset_after_failure();
+            }
+            retry
+        } else {
+            result
+        }
+    }
+
+    fn reset_after_failure(&mut self) -> bool {
+        if let Err(err) = self.recover_transport() {
+            crate::gop_println!("[MSC] slot {} reset failed: {:?}", self.slot_id, err);
+            return false;
+        }
+        crate::gop_println!("[MSC] slot {} transport reset OK", self.slot_id);
+        true
+    }
+
+    fn bot_once(
         &mut self,
         cdb: &[u8],
         data: Option<&mut [u8]>,
@@ -81,6 +149,9 @@ impl MscState {
     ) -> Result<(), BlockError> {
         if cdb.is_empty() || cdb.len() > 16 {
             return Err(BlockError::InvalidRequest);
+        }
+        if self.transport_failed {
+            return Err(BlockError::Device);
         }
         let tag = self.alloc_tag();
         let data_len = data.as_ref().map_or(0, |b| b.len());
@@ -111,38 +182,32 @@ impl MscState {
             );
         }
 
-        let slot_id = self.slot_id;
-        let dci_out = self.dci_out;
-        let dci_in = self.dci_in;
-
-        // 1. Command phase (Bulk OUT)
-        xhci::with_controller(|ctrl| ctrl.bulk_transfer(slot_id, dci_out, &mut cbw_bytes, false))
-            .map_err(map_usb_err)?;
-
-        // 2. Optional Data phase (Bulk IN or Bulk OUT)
-        if let Some(buf) = data {
-            if !buf.is_empty() {
-                let dci = if dir_in { dci_in } else { dci_out };
-                xhci::with_controller(|ctrl| ctrl.bulk_transfer(slot_id, dci, buf, dir_in))
-                    .map_err(map_usb_err)?;
-            }
+        if self.phase(cdb[0], "command", &mut cbw_bytes, false)? != 31 {
+            self.transport_failed = true;
+            return Err(BlockError::Device);
         }
-
-        // 3. Status phase (Bulk IN)
+        let transferred = match data {
+            Some(buf) if !buf.is_empty() => self.phase(cdb[0], "data", buf, dir_in)?,
+            _ => 0,
+        };
         let mut csw_bytes = [0u8; 13];
-        let xfer = xhci::with_controller(|ctrl| {
-            ctrl.bulk_transfer(slot_id, dci_in, &mut csw_bytes, true)
-        })
-        .map_err(map_usb_err)?;
-
-        if xfer < 13 {
+        if self.phase(cdb[0], "status", &mut csw_bytes, true)? != 13 {
+            self.transport_failed = true;
             return Err(BlockError::Device);
         }
 
         let sig = u32::from_le_bytes([csw_bytes[0], csw_bytes[1], csw_bytes[2], csw_bytes[3]]);
         let csw_tag = u32::from_le_bytes([csw_bytes[4], csw_bytes[5], csw_bytes[6], csw_bytes[7]]);
         let status = csw_bytes[12];
-        if sig != CSW_SIGNATURE || csw_tag != tag || status != 0 {
+        let residue = u32::from_le_bytes([csw_bytes[8], csw_bytes[9], csw_bytes[10], csw_bytes[11]]);
+        self.transport_failed = sig != CSW_SIGNATURE || csw_tag != tag || status > 1;
+        // All supported commands have fixed-length responses. Consume the CSW
+        // before reporting a short data phase to keep the next command aligned.
+        if self.transport_failed || status != 0
+            || residue != 0 || transferred != data_len
+        {
+            crate::serial_println!("[MSC] op={:#x} status={} bytes={}/{} residue={}",
+                cdb[0], status, transferred, data_len, residue);
             return Err(BlockError::Device);
         }
 
@@ -219,6 +284,13 @@ pub static USB_MSC_DEVICE: UsbMscDevice = UsbMscDevice;
 
 pub struct UsbMscDevice;
 
+fn check_range(lba: u32, count: u8, blocks: u32) -> Result<(), BlockError> {
+    if count == 0 || lba.checked_add(u32::from(count)).is_none_or(|end| end > blocks) {
+        return Err(BlockError::InvalidRequest);
+    }
+    Ok(())
+}
+
 impl BlockDevice for UsbMscDevice {
     fn read_sectors(&self, lba: u32, count: u8, output: &mut [u8]) -> Result<(), BlockError> {
         let expected_len = usize::from(count)
@@ -233,6 +305,7 @@ impl BlockDevice for UsbMscDevice {
             if msc.block_size != SECTOR_SIZE as u32 {
                 return Err(BlockError::Device);
             }
+            check_range(lba, count, msc.block_count)?;
             msc.read_10(lba, u16::from(count), output)
         })
     }
@@ -250,9 +323,9 @@ impl BlockDevice for UsbMscDevice {
             if msc.block_size != SECTOR_SIZE as u32 {
                 return Err(BlockError::Device);
             }
+            check_range(lba, count, msc.block_count)?;
             msc.write_10(lba, u16::from(count), input)?;
-            let _ = msc.sync_cache_10();
-            Ok(())
+            msc.sync_cache_10()
         })
     }
 
@@ -273,35 +346,58 @@ pub fn attach(
     ep_in_addr: u8,
     ep_out_addr: u8,
 ) {
+    MSC_DETECTED.store(true, Ordering::Release);
     if MSC_STATE.get().is_some() {
         return;
     }
 
     let mut state = MscState {
         slot_id,
-        _iface_num: iface_num,
+        iface_num,
         dci_in,
         dci_out,
-        _ep_in_addr: ep_in_addr,
-        _ep_out_addr: ep_out_addr,
+        ep_in_addr,
+        ep_out_addr,
+        transport_failed: false,
         next_tag: 1,
         block_count: 0,
         block_size: 512,
     };
 
-    // Wait briefly for unit readiness (some USB sticks need a retry)
+    // Allow the device to settle after SET_CONFIGURATION. Only retry
+    // completed commands. A transport failure requires endpoint recovery.
+    xhci::delay_ms(100);
     let mut ready = false;
-    for _ in 0..5 {
+    for attempt in 0..20 {
         if state.test_unit_ready().is_ok() {
             ready = true;
             break;
         }
-        for _ in 0..100_000 {
-            core::hint::spin_loop();
+        if state.transport_failed {
+            return;
         }
+        let mut sense = [0u8; 18];
+        if state.bot_command(&[0x03, 0, 0, 0, 18, 0], Some(&mut sense), true).is_ok() {
+            let key = sense[2] & 0xf;
+            if attempt == 0 || attempt == 19 {
+                crate::gop_println!("[MSC] sense key={:#x} ASC={:#x} ASCQ={:#x}", key, sense[12], sense[13]);
+            }
+            if key != 2 && key != 6 {
+                break;
+            }
+        } else if state.transport_failed {
+            return;
+        }
+        xhci::delay_ms(100);
     }
 
-    if let Ok((blocks, block_size)) = state.read_capacity_10() {
+    let capacity = state.read_capacity_10();
+    if let Ok((blocks, block_size)) = capacity {
+        crate::gop_println!("[MSC] slot {}: {} blocks x {} bytes", slot_id, blocks, block_size);
+        if block_size != SECTOR_SIZE as u32 || blocks == 0 {
+            crate::gop_println!("[MSC] unsupported disk geometry");
+            return;
+        }
         state.block_count = blocks;
         state.block_size = block_size;
         crate::serial_println!(
@@ -311,10 +407,16 @@ pub fn attach(
             block_size
         );
     } else {
-        crate::serial_println!("[WARN] USB MSC READ CAPACITY(10) failed");
+        crate::gop_println!("[MSC] slot {} READ CAPACITY failed: {:?}", slot_id, capacity);
+        crate::serial_println!("[WARN] USB MSC READ CAPACITY(10) failed: {:?}", capacity);
+        return;
     }
 
     MSC_STATE.call_once(|| Mutex::new(state));
+}
+
+pub fn was_detected() -> bool {
+    MSC_DETECTED.load(Ordering::Acquire)
 }
 
 pub fn is_available() -> bool {
@@ -337,6 +439,10 @@ mod tests {
 
     #[test_case]
     fn rejects_invalid_usb_msc_requests() {
+        assert_eq!(check_range(7, 1, 8), Ok(()));
+        assert_eq!(check_range(7, 2, 8), Err(BlockError::InvalidRequest));
+        assert_eq!(check_range(8, 1, 8), Err(BlockError::InvalidRequest));
+        assert_eq!(check_range(u32::MAX, 1, u32::MAX), Err(BlockError::InvalidRequest));
         assert_eq!(
             USB_MSC_DEVICE.read_sectors(0, 0, &mut []),
             Err(BlockError::InvalidRequest)

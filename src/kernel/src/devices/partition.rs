@@ -139,9 +139,11 @@ pub fn find_gpt_partition(device: &dyn BlockDevice, label: &str) -> Option<(u32,
 /// to registering `raw_device` directly at LBA 0.
 pub fn register_with_gpt_fallback(raw_device: &'static dyn BlockDevice, label: &str) {
     if let Some(partition) = PartitionDevice::probe(raw_device, label) {
+        crate::gop_println!("[GPT] {} LBA={} sectors={}", label, partition.start_lba, partition.sector_count);
         let leaked: &'static PartitionDevice = Box::leak(Box::new(partition));
         block::register(leaked);
     } else {
+        crate::gop_println!("[GPT] {} probe failed, trying raw disk", label);
         block::register(raw_device);
     }
 }

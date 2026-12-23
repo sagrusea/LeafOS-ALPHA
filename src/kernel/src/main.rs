@@ -160,6 +160,9 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
             "LEAFOS-EXT2",
         );
         serial_println!("[OK] USB Mass Storage block device registered");
+    } else if kernel::drivers::usb::msc::was_detected() {
+        // A failed USB probe must not redirect saves to an internal disk.
+        gop_println!("[MSC] USB storage detected but unavailable");
     } else if kernel::drivers::storage::ahci::probe() {
         kernel::drivers::storage::ahci::register();
         serial_println!("[OK] AHCI SATA block device registered");
@@ -169,6 +172,20 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
 
     let ext2_status = kernel::fs::ext2::initialize();
+    if framebuffer::is_initialized() {
+        gop_println!("LEAFOS ALPHA kernel v{}", env!("CARGO_PKG_VERSION"));
+        gop_println!(
+            "USB: init={} slots={} msc={} hid={}",
+            usb_initialized,
+            kernel::drivers::usb::xhci::connected_slots().len(),
+            kernel::drivers::usb::msc::is_available(),
+            kernel::drivers::usb::hid::has_devices()
+        );
+        match &ext2_status {
+            Ok(()) => gop_println!("EXT2: mounted OK"),
+            Err(e) => gop_println!("EXT2: {:?}", e),
+        }
+    }
     match &ext2_status {
         Ok(()) => {
             serial_println!("[OK] ext2 data disk mounted");

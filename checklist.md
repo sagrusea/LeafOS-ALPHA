@@ -47,3 +47,4 @@ Phase 5: Hardware Compatibility, Polish & Build Cleanup
 [] Remember to also enable EferFlags::NO_EXECUTE_ENABLE on secondary CPUs (APs) in src/kernel/src/arch/smp.rs if your AP trampoline doesn't already copy IA32_EFER from the BSP—otherwise when CPU 1 and CPU 2 come online and touch 0xFFFF8000xxxxxxxx or W^X user pages, they will hit the same NXE == 0 reserved-bit #PF!
 [] make the touchpad and mouse feel better and less buggy
 [] • Tap-to-click / scroll: Map two-finger vertical movement (or right-edge drag) to scroll wheel events if your driver reads multi-contact or wheel bytes.
+[] battery and other misc drivers
