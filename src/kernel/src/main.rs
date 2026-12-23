@@ -200,17 +200,30 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         gop_println!("KERNEL BOOT OK");
     }
 
-    match kernel::drivers::gpu::virtio::initialize() {
-        Ok(true) => {}
-        Ok(false) => {
-            serial_println!("[INFO] No VirtIO GPU PCI device found; keeping framebuffer output");
+    if let Some((width, height)) = framebuffer::dimensions() {
+        serial_println!("[GPU] Probing VirtIO GPU, then Intel HD 620");
+        match kernel::drivers::gpu::virtio::initialize() {
+            Ok(true) => {}
+            Ok(false) => framebuffer::enable_intel(boot_info),
+            Err(error) => {
+                serial_println!("[GPU] VirtIO initialization failed: {:?}, trying Intel", error);
+                framebuffer::enable_intel(boot_info);
+            }
         }
-        Err(error) => {
-            serial_println!(
-                "[WARN] VirtIO GPU PCI discovery failed: {:?}; keeping framebuffer output",
-                error
-            );
+        let output = kernel::drivers::gpu::output_name();
+        serial_println!("[GPU] Desktop output: {} {}x{}, CPU rasterization", output, width, height);
+        gop_println!("GPU: {}  {}x{}", output, width, height);
+        if kernel::drivers::gpu::intel::single_buffer() {
+            gop_println!("Intel: RGBX plane verified, single buffer, F12 dumps statistics to serial");
+        } else if kernel::drivers::gpu::intel::is_initialized() {
+            gop_println!("Intel: RGBX hardware page flips, F12 dumps statistics to serial");
+        } else if kernel::drivers::gpu::virtio::is_initialized() {
+            gop_println!("VirtIO: ready for desktop frames");
+        } else {
+            gop_println!("GOP: software framebuffer active");
         }
+    } else {
+        serial_println!("[GPU] Desktop unavailable: {}", kernel::drivers::gpu::output_name());
     }
 
     kernel::init();
@@ -310,6 +323,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     }
 
     kernel::drivers::apic::panic_stop_other_cpus();
+    kernel::drivers::gpu::intel::restore_for_panic();
     raw_boot_bar(0x00FF0000, 0);
     serial_println!("--Kernel Panic--");
     serial_println!("{}", info);
@@ -323,6 +337,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 #[cfg(not(test))]
 #[alloc_error_handler]
 fn allocation_error(layout: core::alloc::Layout) -> ! {
+    kernel::drivers::gpu::intel::restore_for_panic();
     raw_boot_bar(0x00FF0000, 0);
     serial_println!("[FATAL] Heap allocation failed: {:?}", layout);
     kernel::hlt_loop();

@@ -125,6 +125,12 @@ impl CpuUsageTracker {
         total_ticks: u64,
         stats: &crate::scheduler::SchedulerStats,
     ) -> (CpuUsageSnapshot, bool) {
+        // Full redraws can happen several times per tick. Reuse the reading
+        // until the next clock update so redraws cannot reset the idle baseline.
+        let hz = crate::timer::TICKS_PER_SECOND;
+        if self.initialized && total_ticks / hz == self.last_total_ticks / hz {
+            return (self.snapshot, false);
+        }
         let prev_snapshot = self.snapshot;
         let delta_total = total_ticks.saturating_sub(self.last_total_ticks);
         let mut online_mask = 0u8;
@@ -246,7 +252,7 @@ struct AppIcon {
     detail_argb: u32,
 }
 
-const APP_ICONS: [AppIcon; 4] = [
+const APP_ICONS: [AppIcon; 5] = [
     AppIcon {
         base: scale_icon_mask([0x7e, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7e]),
         detail: scale_icon_mask([0x00, 0x00, 0x30, 0x18, 0x0c, 0x18, 0x18, 0x00]),
@@ -270,6 +276,12 @@ const APP_ICONS: [AppIcon; 4] = [
         detail: scale_icon_mask([0x00, 0x00, 0x24, 0x24, 0x00, 0x24, 0x24, 0x00]),
         base_argb: 0xff264f4a,
         detail_argb: 0xff67dfb2,
+    },
+    AppIcon {
+        base: scale_icon_mask([0x00, 0x70, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00]),
+        detail: scale_icon_mask([0x00, 0x00, 0x00, 0x7e, 0x7e, 0x7e, 0x7e, 0x00]),
+        base_argb: 0xffcf853a,
+        detail_argb: 0xffffce72,
     },
 ];
 
@@ -347,6 +359,7 @@ pub(super) fn compositor() -> Option<&'static Mutex<Compositor>> {
 
 pub(super) fn initialize() {
     let _ = compositor();
+    framebuffer::configure_pointer(POINTER_WIDTH, &POINTER_ROWS, TEXT);
 }
 
 pub(super) fn render_desktop() {
@@ -373,6 +386,7 @@ pub(super) fn queue_pending_gui_frame(
 
 /// Presents one coalesced GUI update from the scheduler's non-interrupt path.
 pub fn flush_pending_gui_frame() {
+    crate::framebuffer::service_intel();
     refresh_top_bar_if_due();
 
     let tick = crate::time::timer::ticks();
@@ -457,11 +471,21 @@ fn refresh_compositor_layers_with_damage(
     compositor.finish_scene_update();
 }
 
-fn present_damage(compositor: &Compositor, batch: DamageBatch) {
-    let output = compositor.output();
-    let output_pixels = output.pixels();
-    let output_width = output.width();
-    let output_height = output.height();
+fn present_damage(compositor: &mut Compositor, batch: DamageBatch) {
+    if batch.is_empty() {
+        return;
+    }
+    let output_width = compositor.output().width();
+    let output_height = compositor.output().height();
+    let screen = Rect::new(0, 0, output_width, output_height);
+    let full = batch.iter().any(|rect| rect == screen);
+    if framebuffer::paint_scanout(output_width, output_height, full, |pixels, stride| {
+        compositor.paint(batch, Some((pixels, stride)));
+    }) {
+        return;
+    }
+    compositor.paint(batch, None);
+    let output_pixels = compositor.output().pixels();
 
     for rect in batch.iter() {
         // Clip to output bounds
@@ -571,7 +595,7 @@ fn render_desktop_contents(draw_cursor: bool) {
     drop(gui);
 
     compositor.mark_full_damage();
-    let batch = compositor.compose(DESKTOP);
+    let batch = compositor.take_damage();
 
     let tick = crate::timer::ticks();
     LAST_TOP_BAR_SECOND.store(tick / crate::timer::TICKS_PER_SECOND, Ordering::Release);
@@ -581,7 +605,7 @@ fn render_desktop_contents(draw_cursor: bool) {
     }
 
     framebuffer::begin_frame();
-    present_damage(&compositor, batch);
+    present_damage(&mut compositor, batch);
     draw_top_bar(
         screen_width,
         &title[..title_length],
@@ -591,7 +615,7 @@ fn render_desktop_contents(draw_cursor: bool) {
     draw_bottom_dock(screen_width, screen_height);
     draw_launcher_menu();
     draw_window_switcher_menu(screen_width, screen_height);
-    if draw_cursor {
+    if draw_cursor && !framebuffer::move_pointer(cursor) {
         draw_cursor_locked(cursor);
     }
     framebuffer::end_frame();
@@ -837,7 +861,8 @@ fn draw_window_switcher_menu(screen_width: usize, screen_height: usize) {
                     0 => b"+ New Terminal",
                     1 => b"+ New Edit",
                     2 => b"+ New Info",
-                    _ => b"+ New Calc",
+                    3 => b"+ New Calc",
+                    _ => b"+ New Files",
                 };
                 let label_text = fit_text(
                     FontId::Regular,
@@ -1214,7 +1239,7 @@ pub(super) fn render_terminal_rows(owner: u64, rows: Option<(usize, usize)>) {
         (gui.active, gui.cursor)
     };
     render_terminal_rows_locked(owner, rows);
-    if active {
+    if active && !framebuffer::move_pointer(cursor) {
         framebuffer::begin_frame();
         draw_cursor_locked(cursor);
         let mut rects = [(0usize, 0usize, 0usize, 0usize); 2];
@@ -1254,9 +1279,9 @@ pub(super) fn render_terminal_rows_locked(owner: u64, rows: Option<(usize, usize
     refresh_compositor_layers(&mut compositor, &gui);
     compositor.mark_damage(damage);
     drop(gui);
-    let batch = compositor.compose(DESKTOP);
+    let batch = compositor.take_damage();
     framebuffer::begin_frame();
-    present_damage(&compositor, batch);
+    present_damage(&mut compositor, batch);
     restore_system_overlays(batch);
     let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS];
     let count = batch.copy_rects(&mut rects);
@@ -1296,17 +1321,18 @@ pub(super) fn render_window_area(owner: u64, id: u32, local_damage: Rect) {
     refresh_compositor_layers_with_damage(&mut compositor, &gui, Some((id, local_damage)));
     compositor.mark_damage(damage);
     drop(gui);
-    let batch = compositor.compose(DESKTOP);
+    let batch = compositor.take_damage();
     framebuffer::begin_frame();
-    present_damage(&compositor, batch);
+    present_damage(&mut compositor, batch);
     restore_system_overlays(batch);
-    if active {
+    let software_cursor = active && !framebuffer::move_pointer(cursor);
+    if software_cursor {
         draw_cursor_locked(cursor);
     }
     let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS + 2];
     let count = batch.copy_rects(&mut rects);
     let mut count = count;
-    if active {
+    if software_cursor {
         append_cursor_damage(&mut rects, &mut count, cursor);
     }
     framebuffer::end_frame_with_rects(&rects[..count]);
@@ -1326,15 +1352,25 @@ pub(super) fn render_mouse_update_locked(old: (i32, i32), new: (i32, i32)) {
     let mut compositor = compositor.lock();
     let gui = state().lock();
     refresh_compositor_layers(&mut compositor, &gui);
-    mark_cursor_damage(&mut compositor, old);
-    mark_cursor_damage(&mut compositor, new);
     drop(gui);
+    // Dragging a window can also queue a mouse update. Keep its scene
+    // damage, but let cursor-only motion skip all desktop pixel copies.
+    let software_cursor = !framebuffer::move_pointer(new);
+    if software_cursor {
+        mark_cursor_damage(&mut compositor, old);
+        mark_cursor_damage(&mut compositor, new);
+    }
 
-    let batch = compositor.compose(DESKTOP);
+    let batch = compositor.take_damage();
+    if batch.is_empty() {
+        return;
+    }
     framebuffer::begin_frame();
-    present_damage(&compositor, batch);
+    present_damage(&mut compositor, batch);
     restore_system_overlays(batch);
-    draw_cursor_locked(new);
+    if software_cursor {
+        draw_cursor_locked(new);
+    }
     let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS];
     let count = batch.copy_rects(&mut rects);
     framebuffer::end_frame_with_rects(&rects[..count]);
@@ -1391,8 +1427,11 @@ fn draw_top_bar_cpu_section(
     let rect = top_bar_cpu_rect(screen_width);
     draw_top_bar_chrome_slice(rect.0, rect.2);
     for core in 0..TOP_BAR_CPU_CORES {
-        let x = rect.0 + 6 + core * 12;
-        framebuffer::draw_rect(x, 6, 8, 14, CARD);
+        // The label blits an opaque background, so keep it beside the meter.
+        let x = rect.0 + 4 + core * TOP_BAR_CPU_SLOT_WIDTH;
+        let bar_x = x + 12;
+        let bar_y = (STATUS_BAR_HEIGHT - 14) / 2;
+        framebuffer::draw_rect(bar_x, bar_y, 8, 14, CARD);
         let online = (snapshot.online_mask & (1 << core)) != 0;
         let pct = if online { snapshot.usage_pct[core] } else { 0 };
         let load_height = cpu_bar_height(pct);
@@ -1403,7 +1442,7 @@ fn draw_top_bar_cpu_section(
         } else {
             ACCENT_DIM
         };
-        framebuffer::draw_rect(x + 1, 19 - load_height, 6, load_height, bar_color);
+        framebuffer::draw_rect(bar_x + 1, bar_y + 13 - load_height, 6, load_height, bar_color);
         let digit = [b'0' + core as u8];
         let digit_text = bytes_to_str(&digit);
         let (_, digit_height) = measure_text_ttf(FontId::Mono, TOP_BAR_CPU_FONT_SIZE, digit_text);
@@ -1508,7 +1547,7 @@ pub(super) fn format_clock(output: &mut [u8; 8], _ticks: u64) {
 
 fn draw_bottom_dock(screen_width: usize, screen_height: usize) {
     let dock = bottom_dock_bounds(screen_width, screen_height);
-    let summaries: [window_manager::DockAppSummary; 4] = {
+    let summaries: [window_manager::DockAppSummary; 5] = {
         let gui = state().lock();
         core::array::from_fn(|index| window_manager::dock_app_summary(&gui, index))
     };
@@ -1534,6 +1573,7 @@ fn draw_bottom_dock(screen_width: usize, screen_height: usize) {
         b"Edit".as_slice(),
         b"Info".as_slice(),
         b"Calc".as_slice(),
+        b"Files".as_slice(),
     ]
     .into_iter()
     .enumerate()
@@ -1689,7 +1729,7 @@ pub fn refresh_top_bar_if_due() {
         cursor_dirty |= cursor_intersects_rect(cursor, cpu_rect);
     }
 
-    if cursor_dirty {
+    if cursor_dirty && !framebuffer::move_pointer(cursor) {
         draw_cursor_locked(cursor);
         append_cursor_damage(&mut rects, &mut count, cursor);
     }
@@ -1735,15 +1775,14 @@ pub(super) fn render_lock_screen_full(cursor: (i32, i32)) {
         wallpaper.pixels(),
     );
     super::lockscreen::draw_overlay(wallpaper);
-    draw_cursor_locked(cursor);
+    if !framebuffer::move_pointer(cursor) {
+        draw_cursor_locked(cursor);
+    }
     framebuffer::end_frame_with_rects(&[(0, 0, width, height)]);
 }
 
-/// Presents one locked-frame update. Both the previous and the new cursor
-/// bounds are marked in the compositor's `DamageTracker` (coalescing overlaps),
-/// restored from the cached wallpaper `Surface`, and only then is the cursor
-/// drawn at its new position. The lock overlay is repainted only when a damaged
-/// rect intersects it or its content is stale.
+/// Software cursor motion restores the wallpaper at the old and new positions.
+/// A separate cursor plane leaves the wallpaper and lock overlay intact.
 pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
     if !framebuffer::is_initialized() {
         return;
@@ -1758,8 +1797,10 @@ pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
     };
     let screen = Rect::new(0, 0, width, height);
 
+    let software_cursor = !framebuffer::move_pointer(new);
     for (x, y) in [old, new] {
-        if x >= 0
+        if software_cursor
+            && x >= 0
             && y >= 0
             && let Some(rect) = Rect::new(
                 x as usize,
@@ -1812,7 +1853,9 @@ pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
     if redraw_card {
         super::lockscreen::draw_card(width, height);
     }
-    draw_cursor_locked(new);
+    if software_cursor {
+        draw_cursor_locked(new);
+    }
 
     let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS + 2];
     let mut count = batch.copy_rects(&mut rects);
@@ -1925,6 +1968,7 @@ mod tests {
     fn shell_window_uses_the_terminal_icon() {
         assert_eq!(icon_for_title(b"Shell"), 0);
         assert_eq!(icon_for_title(b"Calculator"), 3);
+        assert_eq!(icon_for_title(b"File Explorer"), 4);
         assert_eq!(icon_for_title(b"Calc"), 3);
     }
 

@@ -56,7 +56,7 @@ pub fn processor_index(apic_id: u32) -> Option<usize> {
     processor_ids()?.iter().position(|&id| id == apic_id)
 }
 
-unsafe fn parse(rsdp: u64, physical_offset: u64) -> Option<ApicInfo> {
+unsafe fn root_table(rsdp: u64, physical_offset: u64) -> Option<(*const u8, usize, usize)> {
     if rsdp == 0 {
         return None;
     }
@@ -91,7 +91,15 @@ unsafe fn parse(rsdp: u64, physical_offset: u64) -> Option<ApicInfo> {
     let (root_address, entry_size) = if xsdt != 0 { (xsdt, 8) } else { (rsdt, 4) };
     let (root, root_length) = unsafe { table(root_address as usize, physical_offset)? };
     let entries = (root_length - 36) / entry_size;
+    Some((root, entries, entry_size))
+}
 
+unsafe fn find_table(
+    rsdp: u64,
+    physical_offset: u64,
+    name: &[u8; 4],
+) -> Option<Option<(*const u8, usize)>> {
+    let (root, entries, entry_size) = unsafe { root_table(rsdp, physical_offset)? };
     for index in 0..entries {
         let entry_address = root as usize + 36 + index * entry_size;
         let table_address = if entry_size == 8 {
@@ -101,13 +109,118 @@ unsafe fn parse(rsdp: u64, physical_offset: u64) -> Option<ApicInfo> {
         };
         let (header, length) = unsafe { table(table_address as usize, physical_offset)? };
         let signature = unsafe { core::slice::from_raw_parts(header, 4) };
-        if signature == b"APIC" {
-            return unsafe { parse_madt(header, length) };
+        if signature == name {
+            return Some(Some((header, length)));
         }
     }
-    None
+    Some(None)
 }
 
+unsafe fn parse(rsdp: u64, physical_offset: u64) -> Option<ApicInfo> {
+    let (header, length) = unsafe { find_table(rsdp, physical_offset, b"APIC")?? };
+    unsafe { parse_madt(header, length) }
+}
+
+// Match a segment-zero root-bus endpoint. Explicit DRHD endpoint scopes
+// take precedence over the segment's INCLUDE_PCI_ALL unit.
+fn root_dma_unit(
+    mut records: &[u8],
+    device: u8,
+    function: u8,
+) -> Result<Option<u64>, &'static str> {
+    let mut explicit = None;
+    let mut default = None;
+    while !records.is_empty() {
+        if records.len() < 4 {
+            return Err("short DMAR record");
+        }
+        let size = u16::from_le_bytes([records[2], records[3]]) as usize;
+        if !(4..=records.len()).contains(&size) {
+            return Err("invalid DMAR size");
+        }
+        let record = &records[..size];
+        records = &records[size..];
+        if record[..2] != [0, 0] {
+            continue;
+        }
+        if size < 16 {
+            return Err("short VT-d unit");
+        }
+        if record[6..8] != [0, 0] {
+            continue;
+        }
+        let base = u64::from_le_bytes(record[8..16].try_into().unwrap());
+        if base == 0 || base & 4095 != 0 {
+            return Err("invalid VT-d address");
+        }
+        if record[4] & 1 != 0 && default.replace(base).is_some() {
+            return Err("ambiguous default VT-d unit");
+        }
+        let mut scopes = &record[16..];
+        while !scopes.is_empty() {
+            if scopes.len() < 6 {
+                return Err("short VT-d scope");
+            }
+            let len = scopes[1] as usize;
+            if !(6..=scopes.len()).contains(&len) {
+                return Err("invalid VT-d scope");
+            }
+            if scopes[0] == 1 && scopes[5] == 0 {
+                if len < 8 || len % 2 != 0 {
+                    return Err("invalid PCI path");
+                }
+                if len == 8
+                    && scopes[6..8] == [device, function]
+                    && explicit.replace(base).is_some()
+                {
+                    return Err("ambiguous GPU VT-d unit");
+                }
+            }
+            scopes = &scopes[len..];
+        }
+    }
+    Ok(explicit.or(default))
+}
+
+pub(crate) fn check_root_dma(
+    boot: &crate::boot_info::BootInfo,
+    device: u8,
+    function: u8,
+) -> Result<(), &'static str> {
+    let table = unsafe { find_table(boot.acpi_rsdp, boot.physical_memory_offset, b"DMAR") }
+        .ok_or("ACPI lookup failed")?;
+    let Some((header, length)) = table else {
+        return Ok(());
+    };
+    let bytes = unsafe { core::slice::from_raw_parts(header, length) };
+    let records = bytes.get(48..).ok_or("short DMAR table")?;
+    let Some(base) = root_dma_unit(records, device, function)? else {
+        return Ok(());
+    };
+    let page = crate::mm::map_mmio_page(base).map_err(|_| "VT-d register mapping failed")?;
+    // GSTS.TES, read only. Never change the system's DMA protection.
+    let status = unsafe { page.as_ptr::<u32>().add(0x1c / 4).read_volatile() };
+    if status & (1 << 31) != 0 {
+        return Err("GPU VT-d translation active");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test_case]
+fn intel_gpu_uses_its_own_dmar_scope_before_the_default_unit() {
+    let mut records = [0u8; 40];
+    records[2] = 16;
+    records[4] = 1;
+    records[9] = 0x10;
+    records[18] = 24;
+    records[25] = 0x20;
+    records[32..].copy_from_slice(&[1, 8, 0, 0, 0, 0, 2, 0]);
+    assert_eq!(root_dma_unit(&records, 2, 0), Ok(Some(0x2000)));
+    assert_eq!(root_dma_unit(&records, 3, 0), Ok(Some(0x1000)));
+    records[33] = 12;
+    assert!(root_dma_unit(&records, 2, 0).is_err());
+}
 unsafe fn parse_madt(header: *const u8, length: usize) -> Option<ApicInfo> {
     let base = header as usize;
     let local_apic_address = unsafe { read_u32(base + 36) } as u64;

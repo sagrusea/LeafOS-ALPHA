@@ -123,6 +123,7 @@ pub const SYS_CHMOD: u64 = 47;
 /// Set the calling task's file creation mask and return the previous mask:
 /// `rdi=mask`.
 pub const SYS_UMASK: u64 = 48;
+pub const SYS_HWINFO: u64 = 49;
 
 pub const GRND_NONBLOCK: u64 = 1;
 pub const GRND_RANDOM: u64 = 2;
@@ -417,6 +418,7 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_GETRANDOM => sys_getrandom(frame),
         SYS_CHMOD => sys_chmod(frame),
         SYS_UMASK => sys_umask(frame),
+        SYS_HWINFO => sys_hwinfo(frame),
         SYS_SHUTDOWN => sys_shutdown(),
         _ => SYSCALL_NOT_IMPLEMENTED,
     }
@@ -581,6 +583,62 @@ fn sys_kill(frame: &SyscallFrame) -> u64 {
         Err(crate::tasking::scheduler::SchedulerError::UnknownTask) => SYS_ERR_ENOENT,
         Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
         Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn hardware_report() -> alloc::string::String {
+    use crate::drivers::gpu;
+    use core::fmt::Write;
+    let mut report = alloc::string::String::new();
+    let online = (0..MAX_CPUS).filter(|&i| crate::smp::cpu_is_online(i)).count();
+    let _ = writeln!(report, "Online CPUs: {}", online);
+    if let Ok((total, free)) = crate::mm::with_manager(|m| m.ram_bytes()) {
+        let _ = writeln!(report, "RAM: {} MiB usable, {} MiB free", total >> 20, free >> 20);
+    }
+    let _ = writeln!(report, "GPU: {}", gpu::output_name());
+    let display = gpu::virtio::display_memory()
+        .map(|(w, h, bytes)| (w, h, bytes, 1))
+        .or_else(gpu::framebuffer::display_memory);
+    if let Some((w, h, bytes, count)) = display {
+        let _ = writeln!(report, "Display: {}x{}, {} scanout buffer(s)", w, h, count);
+        let kind = if gpu::intel::is_initialized() || gpu::virtio::is_initialized() {
+            "shared RAM"
+        } else {
+            "framebuffer"
+        };
+        let _ = writeln!(report, "GPU memory: {} KiB scanout ({})", bytes.div_ceil(1024), kind);
+    }
+    if let Some((total, free)) = crate::fs::ext2::capacity_bytes() {
+        let _ = writeln!(report, "Storage (ext2): {} KiB total, {} KiB free", total >> 10, free >> 10);
+    } else {
+        report.push_str("Storage (ext2): unavailable\n");
+    }
+    if let Some(size) = crate::fs::archive_bytes() {
+        let _ = writeln!(report, "Boot archive: {} KiB (read-only)", size.div_ceil(1024));
+    }
+    report
+}
+
+fn sys_hwinfo(frame: &SyscallFrame) -> u64 {
+    let report = hardware_report();
+    if frame.rsi < report.len() as u64 {
+        return SYS_ERR_ERANGE;
+    }
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, report.as_bytes()).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    report.len() as u64
+}
+
+#[cfg(test)]
+#[test_case]
+fn hardware_report_fits_shell_buffer() {
+    let report = hardware_report();
+    crate::serial_println!("{}", report);
+    assert!(report.len() <= 512);
+    for label in ["RAM:", "GPU:", "Storage (ext2):", "Online CPUs:"] {
+        assert!(report.contains(label));
     }
 }
 
@@ -3929,6 +3987,20 @@ mod tests {
             let active_tasks = u64::from_le_bytes(raw[16..24].try_into().unwrap());
             assert_eq!(heap_mapped, 0);
             assert_eq!(active_tasks, 1);
+
+            // Hardware summaries are available to the unprivileged shell.
+            let hw = |len| dispatch(SyscallFrame {
+                rax: SYS_HWINFO,
+                rdi: buf,
+                rsi: len,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(hw(1), SYS_ERR_ERANGE);
+            let len = hw(out_size as u64);
+            assert!((1..=out_size as u64).contains(&len));
+            let mut prefix = [0; 11];
+            scheduler::copy_from_current_user(buf, &mut prefix).expect("copy hardware info");
+            assert_eq!(&prefix, b"Online CPUs");
 
             // sys_task_list must hide privileged/other-user tasks.
             let count = dispatch(SyscallFrame {

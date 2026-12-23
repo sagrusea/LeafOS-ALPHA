@@ -1,3 +1,4 @@
+use super::intel;
 use crate::boot_info::{self, BootInfo};
 use crate::sync::{Mutex, Once};
 use alloc::collections::VecDeque;
@@ -137,9 +138,35 @@ impl TerminalLine {
     }
 }
 
+// All reads, blending and snapshots use ordinary cached memory. The Intel
+// presenter only ever consumes this image and writes inactive scanout.
+struct BackBuffer {
+    ram: Vec<u8>,
+    scanout: Option<intel::Scanout>,
+    direct: Option<intel::Direct>,
+}
+
+impl BackBuffer {
+    fn pointer(&mut self) -> Option<&mut intel::Pointer> {
+        match &mut self.scanout {
+            Some(display) => display.cursor.as_mut(),
+            None => self.direct.as_mut()?.cursor.as_mut(),
+        }
+    }
+}
+
+impl core::ops::Deref for BackBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.ram }
+}
+
+impl core::ops::DerefMut for BackBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] { &mut self.ram }
+}
+
 pub struct FramebufferWriter {
     info: FramebufferInfo,
-    back_buffer: Vec<u8>,
+    back_buffer: BackBuffer,
     defer_flush: bool,
     dirty: Option<(usize, usize, usize, usize)>,
     x: usize,
@@ -164,7 +191,11 @@ impl FramebufferWriter {
         let back_buffer_size = info.stride * info.height;
         let mut writer = Self {
             info,
-            back_buffer: vec![0; back_buffer_size],
+            back_buffer: BackBuffer {
+                ram: vec![0; back_buffer_size],
+                scanout: None,
+                direct: None,
+            },
             defer_flush: false,
             dirty: None,
             x: MARGIN,
@@ -529,6 +560,13 @@ impl FramebufferWriter {
         self.back_buffer
             .copy_within(src_offset..src_offset + count, 0);
         self.clear_rows(height - rows, rows);
+        if self.dirty.is_none() && !self.defer_flush
+            && self.back_buffer.scanout.as_mut().is_some_and(|s| s.scroll(rows))
+        {
+            self.mark_dirty(0, height - rows, self.info.width, rows);
+        } else {
+            self.mark_dirty(0, 0, self.info.width, height);
+        }
         if let Some((_, origin_y)) = self.input_origin.as_mut() {
             *origin_y = origin_y.saturating_sub(rows);
         }
@@ -659,27 +697,78 @@ impl FramebufferWriter {
         }
     }
 
-    pub fn flush_rect(&mut self, x: usize, y: usize, width: usize, height: usize) {
-        let start_x = x.min(self.info.width);
-        let start_y = y.min(self.info.height);
-        let end_x = x.saturating_add(width).min(self.info.width);
-        let end_y = y.saturating_add(height).min(self.info.height);
-        if start_x >= end_x || start_y >= end_y {
-            return;
-        }
-        let bytes = (end_x - start_x) * self.info.bytes_per_pixel;
-        for row in start_y..end_y {
-            let offset = row * self.info.stride + start_x * self.info.bytes_per_pixel;
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.back_buffer.as_ptr().add(offset),
-                    self.info.buffer.ptr.as_ptr().add(offset),
-                    bytes,
-                );
+    fn set_pixel_order(&mut self, bgr: bool) {
+        if self.info.bgr != bgr {
+            // Preserve pixels already drawn by the boot console, or the last
+            // desktop frame on fallback. Never convert on the hot path.
+            for row in self.back_buffer.chunks_exact_mut(self.info.stride) {
+                for pixel in row[..self.info.width * 4].chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
             }
+            self.info.bgr = bgr;
         }
     }
 
+    pub fn flush_rect(&mut self, x: usize, y: usize, width: usize, height: usize) {
+        self.flush_rects(&[(x, y, width, height)]);
+    }
+
+    fn flush_rects(&mut self, rects: &[(usize, usize, usize, usize)]) {
+        let mut dest = self.info.buffer;
+        if let Some(scanout) = &mut self.back_buffer.scanout {
+            if scanout.present(&self.back_buffer.ram, rects) {
+                return;
+            }
+            self.back_buffer.direct = self.back_buffer.scanout.take().map(intel::Scanout::into_direct);
+            let full = (0, 0, self.info.width, self.info.height);
+            dest.copy_rect_from(&self.info, &self.back_buffer, full);
+            intel::finish_direct();
+            return;
+        }
+        let start = intel::stats::tsc();
+        let mut copied = 0;
+        for &rect in rects {
+            dest.copy_rect_from(&self.info, &self.back_buffer, rect);
+            let width = rect.2.min(self.info.width.saturating_sub(rect.0));
+            let height = rect.3.min(self.info.height.saturating_sub(rect.1));
+            copied += (width * height * self.info.bytes_per_pixel) as u64;
+        }
+        intel::finish_direct();
+        if intel::single_buffer() {
+            intel::stats::single(start, copied);
+        }
+    }
+}
+
+impl FramebufferBuffer {
+    pub(super) fn copy_rect_from(
+        &mut self,
+        info: &FramebufferInfo,
+        pixels: &[u8],
+        (x, y, width, height): (usize, usize, usize, usize),
+    ) {
+        let start_x = x.min(info.width);
+        let start_y = y.min(info.height);
+        let end_x = x.saturating_add(width).min(info.width);
+        let end_y = y.saturating_add(height).min(info.height);
+        if start_x >= end_x || start_y >= end_y {
+            return;
+        }
+        let bytes = (end_x - start_x) * info.bytes_per_pixel;
+        for row in start_y..end_y {
+            let offset = row * info.stride + start_x * info.bytes_per_pixel;
+            let source = &pixels[offset..offset + bytes];
+            assert!(offset + bytes <= self.size);
+            unsafe {
+                let dst = self.ptr.as_ptr().add(offset);
+                core::ptr::copy_nonoverlapping(source.as_ptr(), dst, bytes);
+            }
+        }
+    }
+}
+
+impl FramebufferWriter {
     pub fn flush(&mut self) {
         self.flush_rect(0, 0, self.info.width, self.info.height);
     }
@@ -928,6 +1017,97 @@ static WRITER: Once<Mutex<FramebufferWriter>> = Once::new();
 
 pub fn init(info: FramebufferInfo) {
     WRITER.call_once(|| Mutex::new(FramebufferWriter::new(info)));
+}
+
+pub(crate) fn display_memory() -> Option<(usize, usize, usize, usize)> {
+    let writer = WRITER.get()?.lock();
+    let info = &writer.info;
+    let count = if writer.back_buffer.scanout.is_some() { 2 } else { 1 };
+    Some((info.width, info.height, info.stride * info.height * count, count))
+}
+
+pub fn enable_intel(boot: &BootInfo) {
+    if let Some(writer) = WRITER.get() {
+        let mut writer = writer.lock();
+        if intel::is_initialized() {
+            return;
+        }
+        let previous = writer.info.bgr;
+        let result = intel::initialize(&mut writer.info, boot);
+        let firmware_bgr = writer.info.bgr;
+        writer.info.bgr = previous;
+        writer.set_pixel_order(result.is_err() && firmware_bgr);
+        let result = match result {
+            Ok(intel::Output::Flipping(display)) => display.start(&writer.back_buffer.ram),
+            other => other,
+        };
+        match result {
+            Ok(intel::Output::Flipping(display)) => {
+                writer.back_buffer.scanout = Some(display);
+                drop(writer);
+                crate::gop_println!("Intel: two pinned RGBX surfaces, cached desktop buffer");
+            }
+            Ok(intel::Output::Existing(reason, direct)) => {
+                let capacity = direct.as_ref().map(|d| d.capacity(writer.info.height * writer.info.stride));
+                writer.back_buffer.direct = direct;
+                writer.flush();
+                drop(writer);
+                crate::serial_println!("[GPU] Intel single-buffer RGBX verified, page flips unavailable: {}", reason);
+                crate::gop_println!("Intel: page flips unavailable - {}", reason);
+                if let Some((largest, pages)) = capacity {
+                    crate::gop_println!("GGTT pages: largest aligned={} per RGBX frame={}", largest, pages);
+                }
+            }
+            Err(reason) => {
+                writer.set_pixel_order(firmware_bgr);
+                // Printing through GOP re-enters the writer lock.
+                drop(writer);
+                crate::serial_println!("[GPU] Intel probe: {}", reason);
+                crate::gop_println!("Intel: {}", reason);
+            }
+        }
+    }
+}
+
+/// GUI service context only. A pending frame must retire even when the
+/// compositor is idle, and never while a deferred paint is incomplete.
+pub(crate) fn service_intel() {
+    let dump = intel::stats::take_request();
+    if !dump && !intel::needs_service() {
+        return;
+    }
+    if let Some(writer) = WRITER.get() {
+        let mut writer = writer.lock();
+        if !writer.defer_flush && writer.back_buffer.scanout.is_some() {
+            writer.flush_rects(&[]);
+        }
+        if dump {
+            if let Some(scanout) = &writer.back_buffer.scanout {
+                scanout.dump();
+            } else if let Some(direct) = &writer.back_buffer.direct {
+                direct.dump();
+            }
+            drop(writer);
+            intel::stats::dump();
+        }
+    }
+}
+
+pub(crate) fn configure_pointer(width: usize, rows: &[u16], color: (u8, u8, u8)) {
+    if let Some(writer) = WRITER.get() {
+        if let Some(pointer) = writer.lock().back_buffer.pointer() {
+            pointer.configure(width, rows, color);
+        } else if intel::is_initialized() {
+            crate::serial_println!("[GPU] Intel cursor plane unavailable, using software cursor");
+        }
+    }
+}
+
+/// Returns true when the cursor plane handles this position, including hide.
+pub(crate) fn move_pointer(x: i32, y: i32) -> bool {
+    WRITER.get().is_some_and(|writer| {
+        writer.lock().back_buffer.pointer().is_some_and(|pointer| pointer.move_to(x, y))
+    })
 }
 
 pub fn is_initialized() -> bool {
@@ -1508,6 +1688,39 @@ pub fn begin_frame() {
     });
 }
 
+/// Lend an RGBX target to the compositor under the writer lock. Single-buffer
+/// Intel uses the RAM shadow so blending never reads the write-combined BAR.
+/// The callback must only paint pixels and must not re-enter this driver.
+pub(crate) fn paint_scanout(
+    width: usize,
+    height: usize,
+    replace_all: bool,
+    paint: impl FnOnce(&mut [u8], usize),
+) -> bool {
+    let Some(writer) = WRITER.get() else {
+        return false;
+    };
+    let mut writer = writer.lock();
+    if !writer.defer_flush
+        || writer.info.bgr
+        || (width, height) != (writer.info.width, writer.info.height)
+    {
+        return false;
+    }
+    let stride = writer.info.stride;
+    if writer.back_buffer.scanout.is_none() && !intel::single_buffer() {
+        return false;
+    }
+    let start = intel::stats::tsc();
+    paint(&mut writer.back_buffer.ram, stride);
+    intel::stats::draw(start);
+    // Partial desktop updates supply exact damage to end_frame_with_rects.
+    if replace_all {
+        writer.mark_dirty(0, 0, width, height);
+    }
+    true
+}
+
 pub fn end_frame() {
     x86_64::instructions::interrupts::without_interrupts(|| {
         if let Some(writer) = WRITER.get() {
@@ -1553,9 +1766,7 @@ pub fn end_frame_with_rects(rects: &[(usize, usize, usize, usize)]) {
             let mut writer = writer.lock();
             writer.defer_flush = false;
             writer.dirty = None;
-            for &(x, y, width, height) in rects {
-                writer.flush_rect(x, y, width, height);
-            }
+            writer.flush_rects(rects);
         }
     });
 }
@@ -1861,6 +2072,23 @@ mod tests {
     }
 
     #[test_case]
+    fn intel_pixel_order_round_trip_preserves_console_and_padding() {
+        let mut bytes = [0u8; 16];
+        let buffer = unsafe { FramebufferBuffer::new(bytes.as_mut_ptr(), bytes.len()) }.unwrap();
+        let mut writer = FramebufferWriter::new(FramebufferInfo {
+            buffer, width: 1, height: 2, stride: 8, bytes_per_pixel: 4, bgr: true,
+        });
+        writer.write_pixel(0, 0, 1, 2, 3);
+        writer.back_buffer[4..8].copy_from_slice(&[5, 6, 7, 8]);
+        writer.set_pixel_order(false);
+        writer.set_pixel_order(false);
+        assert_eq!(&writer.back_buffer[..8], &[1, 2, 3, 255, 5, 6, 7, 8]);
+        writer.write_pixel(0, 1, 33, 22, 11);
+        writer.set_pixel_order(true);
+        assert_eq!(&writer.back_buffer[..12], &[3, 2, 1, 255, 5, 6, 7, 8, 11, 22, 33, 255]);
+    }
+
+    #[test_case]
     fn cached_rectangles_round_trip_through_the_back_buffer() {
         init_test_framebuffer();
         reset_writer();
@@ -1961,7 +2189,7 @@ mod tests {
             let mut writer = WRITER.get().unwrap().lock();
             writer.info.bgr = true;
             writer.info.stride = pitched_stride;
-            writer.back_buffer = alloc::vec![0; pitched_stride * TEST_HEIGHT];
+            writer.back_buffer.ram = alloc::vec![0; pitched_stride * TEST_HEIGHT];
         }
 
         let source_width = 4;
@@ -2007,7 +2235,7 @@ mod tests {
             let mut writer = WRITER.get().unwrap().lock();
             writer.info.bgr = false;
             writer.info.stride = TEST_STRIDE;
-            writer.back_buffer = alloc::vec![0; TEST_STRIDE * TEST_HEIGHT];
+            writer.back_buffer.ram = alloc::vec![0; TEST_STRIDE * TEST_HEIGHT];
         }
         discard_pending_flush();
     }
@@ -2016,11 +2244,11 @@ mod tests {
     fn bitmap_draw_respects_mask_without_touching_transparent_pixels() {
         init_test_framebuffer();
         reset_writer();
-        let before = WRITER.get().unwrap().lock().back_buffer.clone();
+        let before = WRITER.get().unwrap().lock().back_buffer.to_vec();
         let rows = [0b1000, 0b1100];
         draw_bitmap(20, 30, 4, &rows, (255, 255, 255));
 
-        let after = WRITER.get().unwrap().lock().back_buffer.clone();
+        let after = WRITER.get().unwrap().lock().back_buffer.to_vec();
         let pixel = |x: usize, y: usize| (y * TEST_STRIDE) + x * 4;
         assert_ne!(after[pixel(20, 30)], before[pixel(20, 30)]);
         assert_eq!(after[pixel(21, 30)], before[pixel(21, 30)]);

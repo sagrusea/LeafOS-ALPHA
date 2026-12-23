@@ -160,6 +160,7 @@ pub(super) enum DockAction {
     Edit,
     Info,
     Calculator,
+    Files,
 }
 
 fn point_in_rect(x: i32, y: i32, rect: (usize, usize, usize, usize)) -> bool {
@@ -192,6 +193,7 @@ fn dock_action_for_index(index: usize) -> Option<DockAction> {
         1 => Some(DockAction::Edit),
         2 => Some(DockAction::Info),
         3 => Some(DockAction::Calculator),
+        4 => Some(DockAction::Files),
         _ => None,
     }
 }
@@ -202,6 +204,7 @@ fn dock_index_for_action(action: DockAction) -> usize {
         DockAction::Edit => 1,
         DockAction::Info => 2,
         DockAction::Calculator => 3,
+        DockAction::Files => 4,
     }
 }
 
@@ -217,6 +220,7 @@ pub(super) fn dock_action_at(
         DockAction::Edit,
         DockAction::Info,
         DockAction::Calculator,
+        DockAction::Files,
     ]
     .into_iter()
     .enumerate()
@@ -709,6 +713,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             DockAction::Edit => "/apps/textedit.app",
             DockAction::Info => "/apps/info.app",
             DockAction::Calculator => "/apps/calculator.app",
+            DockAction::Files => "/apps/file-explorer.app",
         };
         match crate::user_program::launch_detached_from_ext2(path) {
             Ok(task) => {

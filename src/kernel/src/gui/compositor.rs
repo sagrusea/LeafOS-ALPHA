@@ -315,16 +315,14 @@ impl Surface {
     /// touching only pixels inside the supplied destination-space clip.
     fn composite_into(
         &self,
-        destination: &mut Surface,
+        destination: &mut [u8],
+        stride: usize,
         origin_x: usize,
         origin_y: usize,
         clip: Rect,
     ) {
         let Some(target) = Rect::new(origin_x, origin_y, self.width, self.height)
             .intersection(clip)
-            .and_then(|rect| {
-                rect.intersection(Rect::new(0, 0, destination.width, destination.height))
-            })
         else {
             return;
         };
@@ -334,11 +332,11 @@ impl Surface {
         for row in 0..target.height {
             let source_row_start = ((source_y + row) * self.width + source_x) * PIXEL_BYTES;
             let destination_row_start =
-                ((target.y + row) * destination.width + target.x) * PIXEL_BYTES;
+                (target.y + row) * stride + target.x * PIXEL_BYTES;
             let row_bytes = target.width * PIXEL_BYTES;
             let source_row = &self.pixels[source_row_start..source_row_start + row_bytes];
             let destination_row =
-                &mut destination.pixels[destination_row_start..destination_row_start + row_bytes];
+                &mut destination[destination_row_start..destination_row_start + row_bytes];
             let mut column = 0;
             while column < target.width {
                 let offset = column * PIXEL_BYTES;
@@ -568,18 +566,26 @@ impl Compositor {
         self.damage.take()
     }
 
-    /// Rebuild only damaged output regions by copying cached wallpaper scanlines
-    /// and then compositing intersecting window surfaces in z order.
+    #[cfg(test)]
     pub(super) fn compose(&mut self, _background: (u8, u8, u8)) -> DamageBatch {
         let batch = self.damage.take();
+        self.paint(batch, None);
+        batch
+    }
+
+    /// Paint the same scene into either a pitched RGBX scanout or the
+    /// tightly packed compositor surface used by GOP and VirtIO.
+    pub(super) fn paint(&mut self, batch: DamageBatch, direct: Option<(&mut [u8], usize)>) {
         let output_width = self.output.width();
         let output_height = self.output.height();
         let wallpaper_width = self.wallpaper.width();
         let wallpaper_height = self.wallpaper.height();
-        let output_stride = output_width * PIXEL_BYTES;
+        let (output_pixels, output_stride) = direct
+            .unwrap_or_else(|| (self.output.pixels_mut(), output_width * PIXEL_BYTES));
+        assert!(output_stride >= output_width * PIXEL_BYTES);
+        assert!(output_pixels.len() / output_stride >= output_height);
         let wallpaper_stride = wallpaper_width * PIXEL_BYTES;
         {
-            let output_pixels = self.output.pixels_mut();
             let wallpaper_pixels = self.wallpaper.pixels();
             for damage in batch.iter() {
                 let x = damage.x.min(output_width);
@@ -606,16 +612,17 @@ impl Compositor {
             }
         }
         for damage in batch.iter() {
+            let Some(clip) = damage.intersection(self.screen) else { continue };
             for layer in &self.layers {
                 layer.surface.composite_into(
-                    &mut self.output,
+                    output_pixels,
+                    output_stride,
                     layer.bounds.x,
                     layer.bounds.y,
-                    damage,
+                    clip,
                 );
             }
         }
-        batch
     }
 
     pub(super) fn output(&self) -> &Surface {
@@ -724,6 +731,29 @@ mod tests {
         let batch = damage.take();
         let rects: Vec<_> = batch.iter().collect();
         assert_eq!(rects, [Rect::new(2, 3, 14, 10)]);
+    }
+
+    #[test_case]
+    fn pitched_scanout_matches_layer_composition_and_preserves_undamaged_pixels() {
+        let mut scene = Compositor::new(8, 8).unwrap();
+        scene.begin_scene_update();
+        let (window, _) = scene.upsert_window(1, Rect::new(3, 1, 7, 5), 1, true, 0).unwrap();
+        window.fill_rect(Rect::new(0, 0, 7, 5), (11, 33, 99));
+        window.pixels[3] = 128;
+        scene.finish_scene_update();
+        scene.mark_full_damage();
+        scene.compose((0, 0, 0));
+        scene.mark_damage(Rect::new(2, 1, 6, 4));
+        let damage = scene.take_damage();
+        let mut direct = [0x77; 8 * 64];
+        scene.paint(damage, Some((&mut direct, 64)));
+        for row in 0..8 {
+            let mut expected = [0x77; 64];
+            if (1..5).contains(&row) {
+                expected[8..32].copy_from_slice(&scene.output().pixels()[row * 32 + 8..row * 32 + 32]);
+            }
+            assert_eq!(direct[row * 64..row * 64 + 64], expected);
+        }
     }
 
     #[test_case]

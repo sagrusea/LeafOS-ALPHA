@@ -1017,19 +1017,21 @@ fn update_free_counters(
         .ok_or(Ext2Error::InvalidFilesystem)? as u16;
     let mut superblock = zeroed_block();
     read_block(metadata, metadata.first_data_block, &mut superblock)?;
-    let super_blocks = i64::from(le32(&superblock, 12))
+    // The superblock starts at byte 1024, even on 2 and 4 KiB volumes.
+    let offset = SUPERBLOCK_OFFSET as usize % metadata.block_size;
+    let super_blocks = i64::from(le32(&superblock, offset + 12))
         .checked_add(i64::from(blocks_delta))
         .filter(|count| (0..=u32::MAX as i64).contains(count))
         .ok_or(Ext2Error::InvalidFilesystem)? as u32;
-    let super_inodes = i64::from(le32(&superblock, 16))
+    let super_inodes = i64::from(le32(&superblock, offset + 16))
         .checked_add(i64::from(inodes_delta))
         .filter(|count| (0..=u32::MAX as i64).contains(count))
         .ok_or(Ext2Error::InvalidFilesystem)? as u32;
 
     descriptor[12..14].copy_from_slice(&descriptor_blocks.to_le_bytes());
     descriptor[14..16].copy_from_slice(&descriptor_inodes.to_le_bytes());
-    superblock[12..16].copy_from_slice(&super_blocks.to_le_bytes());
-    superblock[16..20].copy_from_slice(&super_inodes.to_le_bytes());
+    superblock[offset + 12..offset + 16].copy_from_slice(&super_blocks.to_le_bytes());
+    superblock[offset + 16..offset + 20].copy_from_slice(&super_inodes.to_le_bytes());
     match transaction {
         Some(transaction) => {
             transaction.write(metadata, metadata.first_data_block + 1, descriptor)?;
@@ -1678,12 +1680,20 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
     Ok(())
 }
 
+pub(crate) fn capacity_bytes() -> Option<(u64, u64)> {
+    let m = metadata().ok()?;
+    let free = free_block_count().ok()?;
+    let size = m.block_size as u64;
+    (free <= m.blocks_count).then_some((m.blocks_count as u64 * size, free as u64 * size))
+}
+
 /// Return the free data-block count recorded in the mounted ext2 superblock.
 pub fn free_block_count() -> Result<u32, Ext2Error> {
     let metadata = metadata()?;
     let mut superblock = zeroed_block();
     read_block(metadata, metadata.first_data_block, &mut superblock)?;
-    Ok(le32(&superblock, 12))
+    let offset = SUPERBLOCK_OFFSET as usize % metadata.block_size;
+    Ok(le32(&superblock, offset + 12))
 }
 
 fn for_each_child(

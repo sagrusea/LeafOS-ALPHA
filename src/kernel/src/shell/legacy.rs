@@ -1399,6 +1399,7 @@ fn print_hardware_info() {
     gop_println!("CPU: {}", brand);
     gop_println!("Vendor: {}", vendor);
     gop_println!("Physical address width: {} bits", physical_bits);
+    gop_println!("{}", crate::arch::syscall::hardware_report().trim_end());
 }
 
 fn print_system_overview() {

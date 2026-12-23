@@ -58,6 +58,7 @@ typedef long long leafos_result_t;
 #define LEAFOS_SYS_GETRANDOM 46
 #define LEAFOS_SYS_CHMOD 47
 #define LEAFOS_SYS_UMASK 48
+#define LEAFOS_SYS_HWINFO 49
 
 #define LEAFOS_GRND_NONBLOCK 1
 #define LEAFOS_GRND_RANDOM 2
@@ -77,7 +78,7 @@ typedef long long leafos_result_t;
 #define LEAFOS_GUI_CENTER ((leafos_size_t)-1)
 #define LEAFOS_MAX_SLEEP_SECONDS \
     (LEAFOS_MAX_SYSCALL_SLEEP_TICKS / LEAFOS_TICKS_PER_SECOND)
-#define LEAFOS_KERNEL_VERSION "0.4.4"
+#define LEAFOS_KERNEL_VERSION "0.5.0"
 #define LEAFOS_SHELL_VERSION "Ring 3 userland"
 #define LEAFOS_GUI_EVENT_KEY 1
 #define LEAFOS_GUI_EVENT_MOUSE 2
@@ -349,6 +350,8 @@ leafos_result_t leafos_gettimeofday(leafos_timeval_t *tv, void *tz);
 leafos_result_t leafos_getrandom(void *buf, leafos_size_t length, leafos_u64 flags);
 leafos_result_t leafos_chmod(const void *path, leafos_size_t path_length, leafos_u64 mode);
 leafos_u64 leafos_umask(leafos_u64 mask);
+/* Returns the report byte count, without a trailing NUL, or a negative error. */
+leafos_result_t leafos_hwinfo(char *buffer, leafos_size_t length);
 
 static inline const char *leafos_strerror(leafos_result_t err) {
     switch (err) {

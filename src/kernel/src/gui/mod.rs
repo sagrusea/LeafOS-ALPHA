@@ -40,7 +40,7 @@ const MIN_WINDOW_WIDTH: usize = 200;
 const MIN_WINDOW_HEIGHT: usize = 150;
 const RESIZE_GRIP_SIZE: usize = 12;
 const TERMINAL_LINE_STRIDE: usize = 20;
-const DOCK_WIDTH: usize = 488;
+const DOCK_WIDTH: usize = 606;
 const DOCK_HEIGHT: usize = 56;
 const DOCK_BOTTOM_OFFSET: usize = 72;
 const DOCK_BUTTON_MARGIN: usize = 14;
@@ -55,7 +55,8 @@ const SWITCHER_PADDING_TOP: usize = 4;
 const SWITCHER_PADDING_BOTTOM: usize = 2;
 const SWITCHER_DOCK_GAP: usize = 8;
 const TOP_BAR_CPU_CORES: usize = 3;
-const TOP_BAR_CPU_WIDTH: usize = 46;
+const TOP_BAR_CPU_SLOT_WIDTH: usize = 24;
+const TOP_BAR_CPU_WIDTH: usize = TOP_BAR_CPU_CORES * TOP_BAR_CPU_SLOT_WIDTH + 6;
 const TOP_BAR_CLOCK_WIDTH: usize = 80;
 const TOP_BAR_RIGHT_MARGIN: usize = 6;
 const TOP_BAR_STATUS_GAP: usize = 8;
@@ -84,7 +85,6 @@ const WINDOW_CONTROL_GAP: usize = 6;
 const WINDOW_CONTROL_RIGHT_MARGIN: usize = 12;
 const WINDOW_CONTROL_TOP: usize = 9;
 
-const DESKTOP: (u8, u8, u8) = (13, 21, 34);
 const PANEL: (u8, u8, u8) = (20, 31, 46);
 const CARD: (u8, u8, u8) = (28, 43, 61);
 const DOCK: (u8, u8, u8) = (19, 30, 44);
@@ -234,8 +234,8 @@ fn dock_button_bounds(
 ) -> (usize, usize, usize, usize) {
     let button_width = dock
         .2
-        .saturating_sub(DOCK_BUTTON_MARGIN * 2 + DOCK_BUTTON_GAP * 3)
-        / 4;
+        .saturating_sub(DOCK_BUTTON_MARGIN * 2 + DOCK_BUTTON_GAP * 4)
+        / 5;
     let button_height = 36.min(dock.3);
     let x = dock.0 + DOCK_BUTTON_MARGIN + index * (button_width + DOCK_BUTTON_GAP);
     let y = dock.1 + dock.3.saturating_sub(button_height) / 2;
@@ -1173,12 +1173,13 @@ mod tests {
     fn dock_shortcut_hitboxes_match_the_centered_dock() {
         use super::events::{DockAction, dock_action_at};
         let dock = bottom_dock_bounds(1920, 1080);
-        assert_eq!(dock, (716, 1008, 488, 56));
+        assert_eq!(dock, ((1920 - DOCK_WIDTH) / 2, 1008, DOCK_WIDTH, 56));
         let actions = [
             DockAction::Terminal,
             DockAction::Edit,
             DockAction::Info,
             DockAction::Calculator,
+            DockAction::Files,
         ];
         for (index, action) in actions.into_iter().enumerate() {
             let button = dock_button_bounds(index, dock);

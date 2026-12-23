@@ -1,12 +1,40 @@
 use crate::framebuffer as framebuffer_driver;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+fn log_frame() {
+    static FRAMES: AtomicUsize = AtomicUsize::new(0);
+    if FRAMES.load(Ordering::Relaxed) < 60 {
+        let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if matches!(frame, 1 | 60) {
+            crate::serial_println!(
+                "[GPU] Desktop frame {} submitted via {}",
+                frame,
+                crate::drivers::gpu::output_name()
+            );
+        }
+    }
+}
+
+pub(super) fn configure_pointer(width: usize, rows: &[u16], color: (u8, u8, u8)) {
+    if !crate::drivers::gpu::virtio::is_initialized() {
+        framebuffer_driver::configure_pointer(width, rows, color);
+    }
+}
+
+pub(super) fn move_pointer((x, y): (i32, i32)) -> bool {
+    !crate::drivers::gpu::virtio::is_initialized() && framebuffer_driver::move_pointer(x, y)
+}
 
 fn present_virtio(damage: Option<&[(usize, usize, usize, usize)]>) {
     if let Err(error) = crate::drivers::gpu::virtio::present_frame(damage) {
         crate::serial_println!(
-            "[WARN] VirtIO GPU presentation failed: {:?}; disabling GPU output",
+            "[GPU] VirtIO presentation failed: {:?}, switching to GOP framebuffer",
             error
         );
         crate::drivers::gpu::virtio::disable_presentation();
+        if let Some((width, height)) = framebuffer_driver::dimensions() {
+            framebuffer_driver::flush_rect(0, 0, width, height);
+        }
     }
 }
 
@@ -235,10 +263,29 @@ pub(super) fn begin_frame() {
     active().begin_frame();
 }
 
+pub(super) fn paint_scanout(
+    width: usize,
+    height: usize,
+    replace_all: bool,
+    paint: impl FnOnce(&mut [u8], usize),
+) -> bool {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let direct = crate::drivers::gpu::intel::is_initialized()
+        && framebuffer_driver::paint_scanout(width, height, replace_all, paint);
+    if direct && !LOGGED.load(Ordering::Relaxed) && !LOGGED.swap(true, Ordering::Relaxed) {
+        crate::serial_println!("[GPU] Desktop compositor drawing into cached RGBX RAM");
+    }
+    direct
+}
+
 pub(super) fn end_frame() {
     active().end_frame();
+    log_frame();
 }
 
 pub(super) fn end_frame_with_rects(rects: &[(usize, usize, usize, usize)]) {
     active().end_frame_with_rects(rects);
+    if !rects.is_empty() {
+        log_frame();
+    }
 }

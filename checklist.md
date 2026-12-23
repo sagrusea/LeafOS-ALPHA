@@ -48,3 +48,4 @@ Phase 5: Hardware Compatibility, Polish & Build Cleanup
 [] make the touchpad and mouse feel better and less buggy
 [] • Tap-to-click / scroll: Map two-finger vertical movement (or right-edge drag) to scroll wheel events if your driver reads multi-contact or wheel bytes.
 [] battery and other misc drivers
+[] lock shortcut

@@ -40,7 +40,6 @@ const TOUCHPAD_SPIKE_MAX_PX: i32 = 64; // max pixels per report after scaling
 const TOUCHPAD_FAST_PX: i32 = 10; // boost threshold in pixels per report
 const MOUSE_SPIKE_MAX: i32 = 48; // max relative counts per mouse report
 const MOUSE_FAST_COUNTS: i32 = 8; // boost threshold in mouse counts
-const SCROLL_DEADZONE: i32 = 4; // raw Y delta deadzone for 2-finger scroll
 const TAP_MAX_TICKS: u64 = 20; // 200 ms @ 100 Hz PIT
 const TAP_RELEASE_DELAY_TICKS: u8 = 2; // 20 ms synthetic button hold
 
@@ -80,6 +79,7 @@ const USAGE_WHEEL: u16 = 0x38;
 
 // Digitizer Usages
 const USAGE_TOUCH_PAD: u16 = 0x05;
+const USAGE_DEVICE_CONFIGURATION: u16 = 0x0E;
 const USAGE_FINGER: u16 = 0x22;
 const USAGE_TIP_SWITCH: u16 = 0x42;
 const USAGE_CONTACT_ID: u16 = 0x51;
@@ -193,6 +193,7 @@ struct ContactLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TouchpadLayout {
+    input_bytes: usize,
     report_id: u8,
     contacts: [ContactLayout; MAX_CONTACTS],
     contact_slots: usize,
@@ -205,6 +206,7 @@ struct TouchpadLayout {
 impl Default for TouchpadLayout {
     fn default() -> Self {
         Self {
+            input_bytes: 0,
             report_id: 0,
             contacts: [ContactLayout::default(); MAX_CONTACTS],
             contact_slots: 0,
@@ -218,6 +220,7 @@ impl Default for TouchpadLayout {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct MouseLayout {
+    input_bytes: usize,
     report_id: u8,
     buttons: BitField,
     x: BitField,
@@ -248,6 +251,7 @@ enum CollectionKind {
     Other,
     Mouse,
     TouchPad,
+    Configuration,
     Finger,
 }
 
@@ -295,9 +299,8 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
     let mut col_sp = 0usize;
     let mut active_finger_index: Option<usize> = None;
 
-    // Running bit offset per (report_id, is_feature)
-    let mut input_bits = [0usize; 32];
-    let mut feature_bits = [0usize; 32];
+    // Keep distinct offsets for all input IDs, including vendor reports.
+    let mut input_bits = [0u16; 256];
 
     let mut idx = 0usize;
     while idx < desc.len() {
@@ -393,6 +396,10 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                             tp_found = true;
                             CollectionKind::TouchPad
                         } else if global.usage_page == PAGE_DIGITIZER
+                            && first_usage == USAGE_DEVICE_CONFIGURATION
+                        {
+                            CollectionKind::Configuration
+                        } else if global.usage_page == PAGE_DIGITIZER
                             && first_usage == USAGE_FINGER
                             && in_touchpad
                         {
@@ -429,13 +436,8 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                     0x8 | 0xB => {
                         let is_input = item_tag == 0x8;
                         let is_const = (read_item_unsigned(item_data) & 1) != 0;
-                        let rid = usize::from(global.report_id).min(31);
-                        let start_bit = if is_input {
-                            &mut input_bits[rid]
-                        } else {
-                            &mut feature_bits[rid]
-                        };
-                        let base_offset = *start_bit;
+                        let rid = usize::from(global.report_id);
+                        let base_offset = usize::from(input_bits[rid]);
                         let field_bits = global.report_size;
                         let count = global.report_count;
 
@@ -489,7 +491,9 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                                     }
                                 }
                             }
-                        } else if !is_const && !is_input && in_touchpad {
+                        } else if !is_const && !is_input
+                            && (in_touchpad || col_stack[..col_sp].contains(&CollectionKind::Configuration))
+                        {
                             for i in 0..count {
                                 let usage = if i < local_usage_len {
                                     local_usages[i]
@@ -535,7 +539,10 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                             }
                         }
 
-                        *start_bit = start_bit.saturating_add(field_bits.saturating_mul(count));
+                        if is_input {
+                            let end = base_offset.saturating_add(field_bits.saturating_mul(count));
+                            input_bits[rid] = end.min(u16::MAX as usize) as u16;
+                        }
                     }
                     _ => {}
                 }
@@ -551,9 +558,11 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
     }
 
     if tp_found && tp.contact_slots > 0 && tp.contacts[0].x.present && tp.contacts[0].y.present {
+        tp.input_bytes = usize::from(input_bits[usize::from(tp.report_id)]).div_ceil(8);
         map.touchpad = Some(tp);
     }
     if mouse_found && mouse.valid {
+        mouse.input_bytes = usize::from(input_bits[usize::from(mouse.report_id)]).div_ceil(8);
         map.mouse = Some(mouse);
     }
     map
@@ -574,6 +583,50 @@ struct PointerUpdate {
     wheel: i32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Contact {
+    id: u32,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+}
+
+impl Contact {
+    fn track(&mut self, previous: &[Contact]) {
+        if let Some(old) = previous.iter().find(|c| c.id == self.id) {
+            // Keep the anchor within a small band of the sample. Jitter stays
+            // inside it, but a sequence of one-unit moves still makes progress.
+            self.x = old.x.clamp(self.x - TOUCHPAD_DEADZONE, self.x + TOUCHPAD_DEADZONE);
+            self.y = old.y.clamp(self.y - TOUCHPAD_DEADZONE, self.y + TOUCHPAD_DEADZONE);
+            self.dx = self.x - old.x;
+            self.dy = self.y - old.y;
+        }
+    }
+
+    fn distance(&self) -> i32 {
+        self.dx.abs() + self.dy.abs()
+    }
+}
+
+// Only motion may be replaced by a later sample. In particular, hit testing
+// must see the original press position even if a drag starts in the same poll.
+fn queue_update(
+    pending: &mut Option<PointerUpdate>,
+    old_buttons: u8,
+    event: PointerUpdate,
+    mut emit: impl FnMut(PointerUpdate),
+) {
+    if event.buttons != old_buttons || event.wheel != 0 {
+        if let Some(motion) = pending.take() {
+            emit(motion);
+        }
+        emit(event);
+    } else {
+        *pending = Some(event);
+    }
+}
+
 struct ElanState {
     bus: usize,
     addr: u8,
@@ -584,8 +637,8 @@ struct ElanState {
     // Single-finger tracking
     tracking: bool,
     tracked_id: u32,
-    prev_x: i32,
-    prev_y: i32,
+    contacts: [Contact; MAX_CONTACTS],
+    contact_len: usize,
     rem_x: i32,
     rem_y: i32,
     // Two-finger vertical scroll tracking
@@ -605,6 +658,7 @@ struct ElanState {
 impl ElanState {
     fn reset_touch_tracking(&mut self) {
         self.tracking = false;
+        self.contact_len = 0;
         self.rem_x = 0;
         self.rem_y = 0;
         self.scroll_active = false;
@@ -630,6 +684,10 @@ impl ElanState {
             } else {
                 payload
             };
+            // A short read must never turn missing button bits into a release.
+            if data.len() < tp.input_bytes {
+                return None;
+            }
             return self.process_touchpad_report(tp, data, screen_w, screen_h);
         }
 
@@ -641,6 +699,9 @@ impl ElanState {
             } else {
                 payload
             };
+            if data.len() < mouse.input_bytes {
+                return None;
+            }
             return self.process_mouse_report(mouse, data, screen_w, screen_h);
         }
 
@@ -654,15 +715,15 @@ impl ElanState {
         screen_w: usize,
         screen_h: usize,
     ) -> Option<PointerUpdate> {
-        let reported_count = if tp.contact_count.present {
-            tp.contact_count.read_unsigned(data) as usize
+        // Count includes lift records. Only tip-down contacts in valid slots move.
+        let slots = if tp.contact_count.present {
+            (tp.contact_count.read_unsigned(data) as usize).min(tp.contact_slots)
         } else {
-            0
+            tp.contact_slots
         };
-
         let mut active_count = 0usize;
-        let mut active_fingers = [(0u32, 0i32, 0i32); MAX_CONTACTS];
-        for i in 0..tp.contact_slots {
+        let mut active_fingers = [Contact::default(); MAX_CONTACTS];
+        for i in 0..slots {
             let c = tp.contacts[i];
             let tip = if c.tip.present {
                 c.tip.read_unsigned(data) != 0
@@ -677,15 +738,15 @@ impl ElanState {
                 };
                 let cx = c.x.read_unsigned(data) as i32;
                 let cy = c.y.read_unsigned(data) as i32;
-                active_fingers[active_count] = (id, cx, cy);
+                let mut contact = Contact { id, x: cx, y: cy, dx: 0, dy: 0 };
+                contact.track(&self.contacts[..self.contact_len]);
+                active_fingers[active_count] = contact;
                 active_count += 1;
             }
         }
-        let finger_count = if reported_count > 0 {
-            reported_count.min(active_count.max(reported_count))
-        } else {
-            active_count
-        };
+        let was_empty = self.contact_len == 0;
+        self.contacts = active_fingers;
+        self.contact_len = active_count;
 
         let buttons = if tp.button.present && tp.button.read_unsigned(data) != 0 {
             0x01
@@ -699,7 +760,7 @@ impl ElanState {
         let max_y = tp.logical_max_y.max(600);
         let mut wheel = 0i32;
 
-        if active_count == 0 || finger_count == 0 {
+        if active_count == 0 {
             let trigger_tap = self.tap_active
                 && buttons == 0
                 && self.tap_moved <= (max_x / 40).max(20)
@@ -730,17 +791,15 @@ impl ElanState {
         // Two-finger vertical scroll (cancels any pending single-finger tap)
         if active_count >= 2 && buttons == 0 {
             self.tap_active = false;
-            let avg_y = (active_fingers[0].2 + active_fingers[1].2) / 2;
+            let avg_y = (active_fingers[0].y + active_fingers[1].y) / 2;
             self.tracking = false;
             if self.scroll_active {
                 let raw_dy = self.prev_scroll_y - avg_y; // drag down -> scroll down
-                if raw_dy.abs() > SCROLL_DEADZONE {
-                    let clamped_dy = raw_dy.clamp(-(max_y / 3), max_y / 3);
-                    let accum = self.rem_scroll + clamped_dy * 12;
-                    let step_denom = max_y.max(1);
-                    wheel = accum / step_denom;
-                    self.rem_scroll = accum % step_denom;
-                }
+                // Contact hysteresis already filters jitter. Keep fractional scroll travel.
+                let clamped_dy = raw_dy.clamp(-(max_y / 3), max_y / 3);
+                let accum = self.rem_scroll + clamped_dy * 12;
+                wheel = accum / max_y;
+                self.rem_scroll = accum % max_y;
             } else {
                 self.scroll_active = true;
                 self.rem_scroll = 0;
@@ -760,16 +819,34 @@ impl ElanState {
         // Single-finger relative cursor movement
         self.scroll_active = false;
         self.rem_scroll = 0;
-        let (id, fx, fy) = active_fingers[0];
+        // During a click-drag the thumb can occupy either slot. Prefer the
+        // tracked ID on ties and switch only when another finger is moving.
+        let fingers = &active_fingers[..active_count];
+        let mut pointer = fingers.iter().find(|c| c.id == self.tracked_id).unwrap_or(&fingers[0]);
+        for finger in fingers {
+            if finger.distance() > pointer.distance() + TOUCHPAD_DEADZONE
+                || (pointer.distance() == 0 && finger.distance() > 0)
+            {
+                pointer = finger;
+            }
+        }
+        let id = pointer.id;
         let mut moved = false;
 
         if buttons != 0 {
             self.tap_active = false;
         }
 
-        if self.tracking && self.tracked_id == id {
-            let raw_dx = fx - self.prev_x;
-            let raw_dy = fy - self.prev_y;
+        if !self.tracking || self.tracked_id != id {
+            self.rem_x = 0;
+            self.rem_y = 0;
+            self.tap_active = was_empty && buttons == 0;
+            self.tap_start_tick = crate::time::timer::ticks();
+            self.tap_moved = 0;
+        }
+        if self.tracking {
+            let raw_dx = pointer.dx;
+            let raw_dy = pointer.dy;
 
             // Reject sudden coordinate teleport spikes by re-anchoring cleanly.
             if raw_dx.abs() > max_x / 3 || raw_dy.abs() > max_y / 3 {
@@ -784,13 +861,9 @@ impl ElanState {
                     }
                 }
 
-                // Deadzone raw sensor jitter before scaling.
-                let filt_dx = if raw_dx.abs() <= TOUCHPAD_DEADZONE { 0 } else { raw_dx };
-                let filt_dy = if raw_dy.abs() <= TOUCHPAD_DEADZONE { 0 } else { raw_dy };
-
                 // Scale touchpad travel to ~1.25x screen width/height for comfortable ergonomics.
-                let num_x = self.rem_x + filt_dx * (screen_w as i32 * 5 / 4);
-                let num_y = self.rem_y + filt_dy * (screen_h as i32 * 5 / 4);
+                let num_x = self.rem_x + raw_dx * (screen_w as i32 * 5 / 4);
+                let num_y = self.rem_y + raw_dy * (screen_h as i32 * 5 / 4);
                 let base_dx = num_x / max_x;
                 let base_dy = num_y / max_y;
                 self.rem_x = num_x % max_x;
@@ -808,19 +881,9 @@ impl ElanState {
                     self.y = new_y;
                 }
             }
-        } else {
-            self.tracking = true;
-            self.tracked_id = id;
-            self.rem_x = 0;
-            self.rem_y = 0;
-            if buttons == 0 {
-                self.tap_active = true;
-                self.tap_start_tick = crate::time::timer::ticks();
-                self.tap_moved = 0;
-            }
         }
-        self.prev_x = fx;
-        self.prev_y = fy;
+        self.tracking = true;
+        self.tracked_id = id;
 
         if moved || button_changed {
             Some(PointerUpdate {
@@ -909,7 +972,7 @@ fn send_set_input_mode_touchpad(
     let data_reg = desc.data_register.to_le_bytes();
     let payload_len = 4u16.to_le_bytes(); // len(2) + report_id(1) + mode(1)
     let low = (report_id.min(0x0F)) | ((REPORT_TYPE_FEATURE & 0x03) << 4);
-    let packet = [
+    let mut packet = [
         cmd[0],
         cmd[1],
         low,
@@ -920,8 +983,16 @@ fn send_set_input_mode_touchpad(
         payload_len[1],
         report_id,
         PTP_INPUT_MODE_TOUCHPAD,
+        0,
     ];
-    i2c_dw::write(bus, addr, &packet)
+    // The command nibble 0xF signals a full report ID before the data register.
+    if report_id >= 0x0F {
+        packet.copy_within(4..10, 5);
+        packet[4] = report_id;
+        i2c_dw::write(bus, addr, &packet)
+    } else {
+        i2c_dw::write(bus, addr, &packet[..10])
+    }
 }
 
 fn fetch_hid_descriptor(bus: usize, addr: u8) -> Option<(u16, HidDescriptor)> {
@@ -1001,7 +1072,9 @@ pub fn initialize() -> bool {
 
             let reports = fetch_report_descriptor(bus, addr, &desc);
             if let Some(mode_id) = reports.input_mode_feature_report_id {
-                let _ = send_set_input_mode_touchpad(bus, addr, &desc, mode_id);
+                if let Err(err) = send_set_input_mode_touchpad(bus, addr, &desc, mode_id) {
+                    crate::serial_println!("[WARN] ELAN touchpad mode failed: {:?}", err);
+                }
                 spin_delay_20_50ms();
             }
 
@@ -1025,8 +1098,8 @@ pub fn initialize() -> bool {
                     y: (h / 2) as i32,
                     tracking: false,
                     tracked_id: 0,
-                    prev_x: 0,
-                    prev_y: 0,
+                    contacts: [Contact::default(); MAX_CONTACTS],
+                    contact_len: 0,
                     rem_x: 0,
                     rem_y: 0,
                     scroll_active: false,
@@ -1097,7 +1170,12 @@ pub fn poll() {
 
     let (screen_w, screen_h) = crate::gui::screen_dimensions();
     let mut report = [0u8; MAX_INPUT_BYTES];
-    let mut pending: Option<PointerUpdate> = None;
+    let mut pending = None;
+    let mut delivered = false;
+    let mut emit = |ev: PointerUpdate| {
+        crate::gui::push_mouse(ev.x, ev.y, ev.buttons, ev.wheel);
+        delivered = true;
+    };
 
     // Drain queued reports without hammering the I2C bus or reprocessing stale packets
     // left in the input register across ticks (which causes frictionless gliding on lift).
@@ -1114,7 +1192,7 @@ pub fn poll() {
             break;
         }
 
-        let update = {
+        let (old_buttons, update) = {
             let mut state = tp_mutex.lock();
             // Deduplicate stale packets across ticks as well as within the same tick.
             if state.last_pkt_len == report_len && state.last_pkt[..report_len] == pkt[..report_len]
@@ -1124,26 +1202,18 @@ pub fn poll() {
             state.last_pkt[..report_len].copy_from_slice(&pkt[..report_len]);
             state.last_pkt_len = report_len;
 
-            state.process_report(pkt, screen_w, screen_h)
+            (state.buttons, state.process_report(pkt, screen_w, screen_h))
         };
 
         if let Some(ev) = update {
-            if let Some(prev) = pending {
-                // Coalesce consecutive pure-motion events; preserve button transitions & wheel.
-                if prev.buttons == ev.buttons && prev.wheel == 0 && ev.wheel == 0 {
-                    pending = Some(ev);
-                } else {
-                    crate::gui::push_mouse(prev.x, prev.y, prev.buttons, prev.wheel);
-                    pending = Some(ev);
-                }
-            } else {
-                pending = Some(ev);
-            }
+            queue_update(&mut pending, old_buttons, ev, &mut emit);
         }
     }
 
     if let Some(ev) = pending {
-        crate::gui::push_mouse(ev.x, ev.y, ev.buttons, ev.wheel);
+        emit(ev);
+    }
+    if delivered {
         crate::tasking::scheduler::wake_all_blocked_tasks();
     }
 }
@@ -1243,6 +1313,10 @@ mod tests {
             0x81, 0x02, //   Input (Data,Var,Abs)
             0x75, 0x07, //   Report Size (7)
             0x81, 0x03, //   Input (Const)
+            0xC0, // End Touch Pad
+            0x05, 0x0D, // Usage Page (Digitizer)
+            0x09, 0x0E, // Usage (Device Configuration)
+            0xA1, 0x01, // Collection (Application)
             // Input Mode Feature
             0x85, 0x05, //   Report ID (5)
             0x05, 0x0D, //   Usage Page (Digitizer)
@@ -1278,14 +1352,13 @@ mod tests {
         );
     }
 
-    #[test_case]
-    fn parses_ptp_descriptor_and_tracks_relative_motion() {
+    fn sample_state() -> ElanState {
         let desc = HidDescriptor::parse(&sample_elan_descriptor()).unwrap();
         let reports = parse_report_descriptor(sample_ptp_report_descriptor());
         assert!(reports.touchpad.is_some());
         assert_eq!(reports.input_mode_feature_report_id, Some(5));
 
-        let mut state = ElanState {
+        ElanState {
             bus: 0,
             addr: 0x15,
             desc,
@@ -1294,8 +1367,8 @@ mod tests {
             y: 400,
             tracking: false,
             tracked_id: 0,
-            prev_x: 0,
-            prev_y: 0,
+            contacts: [Contact::default(); MAX_CONTACTS],
+            contact_len: 0,
             rem_x: 0,
             rem_y: 0,
             scroll_active: false,
@@ -1308,8 +1381,68 @@ mod tests {
             buttons: 0,
             last_pkt: [0; MAX_INPUT_BYTES],
             last_pkt_len: 0,
-        };
+        }
+    }
 
+    #[test_case]
+    fn drag_follows_motion_across_slot_changes_and_ignores_short_reports() {
+        let mut state = sample_state();
+        // Stationary thumb first, moving finger second.
+        let mut packet = [15, 0, 4, 0x11, 80, 0, 90, 0, 0x21, 100, 0, 60, 0, 2, 1];
+        let press = state.process_report(&packet, 1000, 600).unwrap();
+        assert_eq!(press.buttons, 1);
+        packet[9] += 12;
+        let drag = state.process_report(&packet, 1000, 600).unwrap();
+        assert!(drag.x > press.x);
+        assert_eq!(drag.buttons, 1);
+
+        for i in 3..8 {
+            packet.swap(i, i + 5);
+        }
+        packet[4] += 8;
+        let next = state.process_report(&packet, 1000, 600).unwrap();
+        assert!(next.x > drag.x);
+        assert_eq!(next.y, press.y);
+        packet[0] = 14;
+        assert_eq!(state.process_report(&packet, 1000, 600), None);
+        assert_eq!(state.buttons, 1);
+        packet[0] = 15;
+        packet[14] = 0;
+        let release = state.process_report(&packet, 1000, 600).unwrap();
+        assert_eq!(release.buttons, 0);
+
+        let mut pending = None;
+        let mut events = [press; 3];
+        let mut count = 0;
+        for (old, event) in [(0, press), (1, drag), (1, next), (1, release)] {
+            queue_update(&mut pending, old, event, |ev| {
+                events[count] = ev;
+                count += 1;
+            });
+        }
+        assert_eq!(events, [press, next, release]);
+        assert!(pending.is_none());
+    }
+
+    #[test_case]
+    fn slow_motion_accumulates_but_jitter_and_unused_slots_are_ignored() {
+        let mut state = sample_state();
+        let mut packet = [15, 0, 4, 0x11, 100, 0, 60, 0, 0x21, 80, 0, 90, 0, 1, 0];
+        for x in [100, 101, 99, 102, 100] {
+            packet[4] = x;
+            assert_eq!(state.process_report(&packet, 1000, 600), None);
+        }
+        for x in 101..=120 {
+            packet[4] = x;
+            state.process_report(&packet, 1000, 600);
+        }
+        assert!(state.x > 640);
+        assert_eq!(state.y, 400);
+    }
+
+    #[test_case]
+    fn parses_ptp_descriptor_and_tracks_relative_motion() {
+        let mut state = sample_state();
         // Helper to build a 15-byte I2C-HID touchpad packet:
         // [len_lo, len_hi, rid=4, f1(5 bytes), f2(5 bytes), count, btn]
         let make_pkt = |f1_tip: bool, f1_x: u16, f1_y: u16, f2_tip: bool, f2_y: u16, cnt: u8, btn: u8| {
@@ -1345,6 +1478,15 @@ mod tests {
             .process_report(&make_pkt(true, 200, 150, true, 150, 2, 0), 1000, 600)
             .expect("expected scroll update");
         assert!(scrolled.wheel > 0);
+        let mut steps = 0;
+        for y in (90..150).rev() {
+            if let Some(ev) = state.process_report(
+                &make_pkt(true, 200, y, true, y, 2, 0), 1000, 600,
+            ) {
+                steps += ev.wheel;
+            }
+        }
+        assert!(steps > 0);
     }
 
     #[test_case]
@@ -1374,32 +1516,7 @@ mod tests {
 
     #[test_case]
     fn single_finger_quick_tap_clicks_and_drag_cancels_tap() {
-        let desc = HidDescriptor::parse(&sample_elan_descriptor()).unwrap();
-        let reports = parse_report_descriptor(sample_ptp_report_descriptor());
-        let mut state = ElanState {
-            bus: 0,
-            addr: 0x15,
-            desc,
-            reports,
-            x: 500,
-            y: 300,
-            tracking: false,
-            tracked_id: 0,
-            prev_x: 0,
-            prev_y: 0,
-            rem_x: 0,
-            rem_y: 0,
-            scroll_active: false,
-            prev_scroll_y: 0,
-            rem_scroll: 0,
-            tap_active: false,
-            tap_start_tick: 0,
-            tap_moved: 0,
-            tap_release_ticks: 0,
-            buttons: 0,
-            last_pkt: [0; MAX_INPUT_BYTES],
-            last_pkt_len: 0,
-        };
+        let mut state = sample_state();
 
         let make_pkt = |tip: bool, x: u16, y: u16, cnt: u8| {
             let mut p = [0u8; 15];

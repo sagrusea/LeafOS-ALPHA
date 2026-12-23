@@ -398,20 +398,21 @@ fn validate_memory_map(
             start: descriptor.physical_start,
             end: region_end,
         };
-        for other_index in 0..index {
-            let other = read_descriptor(memory_map, descriptor_size, other_index)
-                .ok_or(MemoryError::InvalidMemoryMap)?;
-            if other.memory_type != EFI_CONVENTIONAL_MEMORY {
+        // Firmware-owned ranges can precede or follow the usable range.
+        for other_index in 0..descriptor_count {
+            if other_index == index {
                 continue;
             }
-            let other_size = other
-                .number_of_pages
-                .checked_mul(PAGE_SIZE)
+            let other = read_descriptor(memory_map, descriptor_size, other_index)
                 .ok_or(MemoryError::InvalidMemoryMap)?;
+            if other.number_of_pages == 0 || other.physical_start >= current.end {
+                continue;
+            }
+            // Firmware ranges may extend beyond addressable RAM. Usable
+            // ranges still undergo checked arithmetic in the outer loop.
             let other_end = other
                 .physical_start
-                .checked_add(other_size)
-                .ok_or(MemoryError::InvalidMemoryMap)?;
+                .saturating_add(other.number_of_pages.saturating_mul(PAGE_SIZE));
             if current.overlaps(PhysicalRange {
                 start: other.physical_start,
                 end: other_end,
@@ -710,6 +711,18 @@ impl MemoryManager<'_> {
         self.mapper.translate_addr(address)
     }
 
+    /// Ownership at ExitBootServices, independent of subsequent allocations.
+    /// None means the physical address was absent from the UEFI map.
+    pub(crate) fn boot_memory_is_conventional(&self, address: u64) -> Option<bool> {
+        let map = &self.frame_allocator;
+        (0..map.descriptor_count).find_map(|index| {
+            let d = read_descriptor(map.memory_map, map.descriptor_size, index)?;
+            let offset = address.checked_sub(d.physical_start)?;
+            (offset / PAGE_SIZE < d.number_of_pages)
+                .then_some(d.memory_type == EFI_CONVENTIONAL_MEMORY)
+        })
+    }
+
     pub fn physical_memory_offset(&self) -> VirtAddr {
         self.mapper.phys_offset()
     }
@@ -914,6 +927,16 @@ impl MemoryManager<'_> {
     /// the unvisited portion of conventional memory. Call under the manager lock.
     pub fn available_frame_count(&self) -> usize {
         self.frame_allocator.available_frame_count()
+    }
+
+    pub(crate) fn ram_bytes(&self) -> (u64, u64) {
+        let map = &self.frame_allocator;
+        let pages: u64 = (0..map.descriptor_count)
+            .filter_map(|i| read_descriptor(map.memory_map, map.descriptor_size, i))
+            .filter(|d| d.memory_type == EFI_CONVENTIONAL_MEMORY)
+            .map(|d| d.number_of_pages)
+            .sum();
+        (pages * PAGE_SIZE, self.available_frame_count() as u64 * PAGE_SIZE)
     }
 
     /// Returns a frame previously allocated by this manager to its allocator.
@@ -1534,6 +1557,19 @@ mod tests {
                 Err(MemoryError::InvalidMemoryMap)
             );
         }
+    }
+
+    #[test_case]
+    fn accepts_adjacent_firmware_and_conventional_ranges() {
+        let (bytes, length) = map_bytes(
+            &[
+                descriptor(1, 0x1000, 1),
+                descriptor(EFI_CONVENTIONAL_MEMORY, 0x2000, 2),
+                descriptor(1, 0x4000, 1),
+            ],
+            48,
+        );
+        assert_eq!(validate_memory_map(&bytes[..length], 48, 1 << 32), Ok(3));
     }
 
     #[test_case]

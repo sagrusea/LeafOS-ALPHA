@@ -768,6 +768,7 @@ pub fn present_frame(damage: Option<&[(usize, usize, usize, usize)]>) -> Result<
     submit_command_batch(display, &commands[..count])?;
     if !scanout_active {
         GPU_SCANOUT_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
+        crate::serial_println!("[GPU] VirtIO accepted first frame and activated scanout 0");
     }
     Ok(())
 }
@@ -775,6 +776,12 @@ pub fn present_frame(damage: Option<&[(usize, usize, usize, usize)]>) -> Result<
 pub fn disable_presentation() {
     GPU_READY.store(false, core::sync::atomic::Ordering::Release);
     *GPU_DISPLAY.lock() = None;
+}
+
+pub(crate) fn display_memory() -> Option<(usize, usize, usize)> {
+    let display = (*GPU_DISPLAY.lock())?;
+    let bytes = GPU_FRAMEBUFFER.lock().as_ref()?.len();
+    Some((display.width, display.height, bytes))
 }
 
 pub fn is_initialized() -> bool {

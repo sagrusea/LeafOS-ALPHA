@@ -239,6 +239,8 @@ pub(super) fn dock_index_for_title(title: &[u8]) -> usize {
         || title.eq_ignore_ascii_case(b"Text editor")
     {
         1
+    } else if title.eq_ignore_ascii_case(b"File Explorer") {
+        4
     } else if title.eq_ignore_ascii_case(b"Calculator") || title.eq_ignore_ascii_case(b"Calc") {
         3
     } else {
@@ -558,7 +560,7 @@ pub(super) fn window_switcher_bounds(
         }
         WindowSwitcher::DockApp(dock_index) => {
             let dock = bottom_dock_bounds(screen_width, screen_height);
-            let button = dock_button_bounds(dock_index.min(3), dock);
+            let button = dock_button_bounds(dock_index.min(4), dock);
             let center_x = button.0 + button.2 / 2;
             let ideal_x = center_x.saturating_sub(width / 2);
             let max_x = screen_width.saturating_sub(width).saturating_sub(8);

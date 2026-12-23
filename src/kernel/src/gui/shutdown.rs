@@ -475,6 +475,7 @@ pub fn render(phase: ShutdownPhase, full_redraw: bool) {
     }
 
     let _canvas_guard = CANVAS_LOCK.lock();
+    framebuffer::move_pointer((-1, -1));
     framebuffer::begin_frame();
     if full_redraw {
         draw_backdrop(screen_width, screen_height);

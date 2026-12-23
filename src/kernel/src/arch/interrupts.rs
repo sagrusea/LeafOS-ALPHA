@@ -158,7 +158,9 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
     let mut keyboard = KEYBOARD.lock();
 
     if let Some(event) = keyboard.process_scancode(scancode) {
-        if event.state == KeyState::Pressed && event.code == KeyCode::Tab && keyboard.alt_pressed()
+        if event.state == KeyState::Pressed && event.code == KeyCode::F(12) {
+            crate::drivers::gpu::intel::stats::request_dump();
+        } else if event.state == KeyState::Pressed && event.code == KeyCode::Tab && keyboard.alt_pressed()
         {
             let reverse = keyboard.shift_pressed();
             drop(keyboard);

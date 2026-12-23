@@ -219,6 +219,13 @@ leafos_kill:
     syscall
     ret
 
+.global leafos_hwinfo
+.type leafos_hwinfo, @function
+leafos_hwinfo:
+    mov eax, 49
+    syscall
+    ret
+
 .global leafos_sysinfo
 .type leafos_sysinfo, @function
 leafos_sysinfo:
