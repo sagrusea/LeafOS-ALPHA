@@ -16,11 +16,12 @@ pub struct UserContext {
     stack: VirtAddr,
     argument_count: u64,
     argument_vector: VirtAddr,
+    environment_vector: VirtAddr,
 }
 
 impl UserContext {
     pub fn new(entry: VirtAddr, stack: VirtAddr) -> Result<Self, UserContextError> {
-        Self::with_arguments(entry, stack, 0, VirtAddr::zero())
+        Self::with_arguments_and_env(entry, stack, 0, VirtAddr::zero(), VirtAddr::zero())
     }
 
     pub fn with_arguments(
@@ -28,6 +29,16 @@ impl UserContext {
         stack: VirtAddr,
         argument_count: u64,
         argument_vector: VirtAddr,
+    ) -> Result<Self, UserContextError> {
+        Self::with_arguments_and_env(entry, stack, argument_count, argument_vector, VirtAddr::zero())
+    }
+
+    pub fn with_arguments_and_env(
+        entry: VirtAddr,
+        stack: VirtAddr,
+        argument_count: u64,
+        argument_vector: VirtAddr,
+        environment_vector: VirtAddr,
     ) -> Result<Self, UserContextError> {
         if !mm::AddressSpace::contains_user_address(entry) {
             return Err(UserContextError::InvalidEntry);
@@ -38,11 +49,17 @@ impl UserContext {
         if argument_count != 0 && !mm::AddressSpace::contains_user_address(argument_vector) {
             return Err(UserContextError::InvalidStack);
         }
+        if !environment_vector.is_null()
+            && !mm::AddressSpace::contains_user_address(environment_vector)
+        {
+            return Err(UserContextError::InvalidStack);
+        }
         Ok(Self {
             entry,
             stack,
             argument_count,
             argument_vector,
+            environment_vector,
         })
     }
 
@@ -51,7 +68,14 @@ impl UserContext {
         entry: VirtAddr,
         stack: VirtAddr,
     ) -> Result<Self, UserContextError> {
-        Self::for_address_space_with_arguments(address_space, entry, stack, 0, VirtAddr::zero())
+        Self::for_address_space_with_arguments_and_env(
+            address_space,
+            entry,
+            stack,
+            0,
+            VirtAddr::zero(),
+            VirtAddr::zero(),
+        )
     }
 
     pub fn for_address_space_with_arguments(
@@ -61,7 +85,31 @@ impl UserContext {
         argument_count: u64,
         argument_vector: VirtAddr,
     ) -> Result<Self, UserContextError> {
-        let context = Self::with_arguments(entry, stack, argument_count, argument_vector)?;
+        Self::for_address_space_with_arguments_and_env(
+            address_space,
+            entry,
+            stack,
+            argument_count,
+            argument_vector,
+            VirtAddr::zero(),
+        )
+    }
+
+    pub fn for_address_space_with_arguments_and_env(
+        address_space: &mm::AddressSpace,
+        entry: VirtAddr,
+        stack: VirtAddr,
+        argument_count: u64,
+        argument_vector: VirtAddr,
+        environment_vector: VirtAddr,
+    ) -> Result<Self, UserContextError> {
+        let context = Self::with_arguments_and_env(
+            entry,
+            stack,
+            argument_count,
+            argument_vector,
+            environment_vector,
+        )?;
         let entry_page = x86_64::structures::paging::Page::containing_address(entry);
         let stack_page =
             x86_64::structures::paging::Page::containing_address(VirtAddr::new(stack.as_u64() - 1));
@@ -76,6 +124,13 @@ impl UserContext {
             && address_space.user_page_access(argument_page) != Some(mm::UserPageAccess::ReadWrite)
         {
             return Err(UserContextError::StackNotWritable);
+        }
+        if !environment_vector.is_null() {
+            let env_page =
+                x86_64::structures::paging::Page::containing_address(environment_vector);
+            if address_space.user_page_access(env_page) != Some(mm::UserPageAccess::ReadWrite) {
+                return Err(UserContextError::StackNotWritable);
+            }
         }
         Ok(context)
     }
@@ -103,6 +158,7 @@ pub unsafe fn enter(context: UserContext) -> ! {
             "push rdi",
             "mov rdi, r8",
             "mov rsi, rdx",
+            "mov rdx, r9",
             "cli",
             "swapgs",
             "iretq",
@@ -112,6 +168,7 @@ pub unsafe fn enter(context: UserContext) -> ! {
             in("rdi") entry,
             in("r8") context.argument_count,
             in("rdx") context.argument_vector.as_u64(),
+            in("r9") context.environment_vector.as_u64(),
             options(noreturn)
         );
     }

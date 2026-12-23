@@ -199,15 +199,23 @@ Removes a file or an empty directory. Any `kind` other than `0` or `1` returns
 
 ### 29 — `open`
 
-- **Arguments:** `RDI=path`, `RSI=path length`, `RDX=flags` (must be
-  `LEAFOS_O_RDONLY` = `0`)
-- **Returns:** new read-only file descriptor, or `LEAFOS_EMFILE` (descriptor
+- **Arguments:** `RDI=path`, `RSI=path length`, `RDX=flags` (`LEAFOS_O_RDONLY` = `0`,
+  `LEAFOS_O_WRONLY` = `1`, `LEAFOS_O_RDWR` = `2`, optionally combined with
+  `LEAFOS_O_CREAT` = `0x40` and `LEAFOS_O_TRUNC` = `0x200`)
+- **Returns:** new file descriptor, or `LEAFOS_EMFILE` (descriptor
   table full), `LEAFOS_ENOENT`, `LEAFOS_EINVAL`, `LEAFOS_E2BIG`,
   `LEAFOS_EFAULT`, `LEAFOS_EIO`
 - **C wrapper:** `leafos_result_t leafos_open(const void *path, leafos_size_t path_length, leafos_u64 flags)`
 
-Opens a regular ext2 file for reading with an independent file offset. Read it
-with `fd_read` and reposition it with `seek`.
+Opens a regular ext2 file with an independent file offset. `LEAFOS_O_RDONLY`
+returns a read-only descriptor; `LEAFOS_O_WRONLY` and `LEAFOS_O_RDWR` return a
+seekable descriptor that supports `fd_write` (and `fd_read` for
+`LEAFOS_O_RDWR`). Unknown flag bits, `LEAFOS_O_WRONLY | LEAFOS_O_RDWR`, and
+`LEAFOS_O_TRUNC` without write access return `LEAFOS_EINVAL`. With
+`LEAFOS_O_CREAT`, a missing file is created as an empty file; without it a
+missing file returns `LEAFOS_ENOENT`. `LEAFOS_O_TRUNC` truncates an existing
+file to zero bytes when combined with write access. Read it with `fd_read`,
+write it with `fd_write`, and reposition it with `seek`.
 
 ### 30 — `seek`
 
@@ -218,9 +226,9 @@ with `fd_read` and reposition it with `seek`.
   `LEAFOS_EIO`
 - **C wrapper:** `leafos_result_t leafos_seek(leafos_u64 descriptor, long long offset, leafos_u64 whence)`
 
-Repositions the offset of a read-only file descriptor opened with `open`.
-Console, stdin, pipe, and write descriptors do not support seeking and return
-`LEAFOS_EINVAL`.
+Repositions the offset of a file descriptor opened with `open`.
+Console, stdin, pipe, and append-style write descriptors do not support seeking
+and return `LEAFOS_EINVAL`.
 
 ---
 

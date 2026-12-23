@@ -5,6 +5,7 @@
 
 use crate::sync::Mutex;
 
+pub mod elan_i2c;
 pub mod keyboard;
 pub mod mouse;
 

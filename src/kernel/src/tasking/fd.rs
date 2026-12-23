@@ -21,6 +21,7 @@ pub enum OpenError {
     InvalidFlags,
     InvalidPath,
     NotFound,
+    PermissionDenied,
     Io,
 }
 
@@ -42,6 +43,12 @@ pub enum WriteError {
     Invalid,
     WouldBlock,
     BrokenPipe,
+    Io,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatError {
+    Invalid,
     Io,
 }
 
@@ -191,6 +198,7 @@ pub fn open_file_read(path: &str) -> Result<FileDescriptor, OpenError> {
     let inode = crate::fs::ext2::open_read_only(path).map_err(|error| match error {
         crate::fs::ext2::Ext2Error::InvalidPath => OpenError::InvalidPath,
         crate::fs::ext2::Ext2Error::NotFound => OpenError::NotFound,
+        crate::fs::ext2::Ext2Error::PermissionDenied => OpenError::PermissionDenied,
         _ => OpenError::Io,
     })?;
     Ok(FileDescriptor::FileRead(Arc::new(Mutex::new(FileRead {
@@ -229,10 +237,30 @@ pub fn open(path: &str, flags: u64) -> Result<FileDescriptor, OpenError> {
     let access = flags & (O_WRONLY | O_RDWR);
     let writable = access != O_RDONLY;
     let readable = access == O_RDWR;
-    let inode = match crate::fs::ext2::open_read_only(path) {
+    let needs_read_check = access != O_WRONLY;
+    let inode = match crate::fs::ext2::open_read_only_unchecked(path) {
         Ok(inode) => {
+            if needs_read_check {
+                crate::fs::ext2::check_read_permission(path).map_err(|error| match error {
+                    crate::fs::ext2::Ext2Error::PermissionDenied => OpenError::PermissionDenied,
+                    crate::fs::ext2::Ext2Error::NotFound => OpenError::NotFound,
+                    crate::fs::ext2::Ext2Error::InvalidPath => OpenError::InvalidPath,
+                    _ => OpenError::Io,
+                })?;
+            }
+            if writable {
+                crate::fs::ext2::check_write_permission(path).map_err(|error| match error {
+                    crate::fs::ext2::Ext2Error::PermissionDenied => OpenError::PermissionDenied,
+                    crate::fs::ext2::Ext2Error::NotFound => OpenError::NotFound,
+                    crate::fs::ext2::Ext2Error::InvalidPath => OpenError::InvalidPath,
+                    _ => OpenError::Io,
+                })?;
+            }
             if writable && flags & O_TRUNC != 0 {
-                crate::fs::ext2::write_file(path, &[]).map_err(|_| OpenError::Io)?;
+                crate::fs::ext2::write_file(path, &[]).map_err(|error| match error {
+                    crate::fs::ext2::Ext2Error::PermissionDenied => OpenError::PermissionDenied,
+                    _ => OpenError::Io,
+                })?;
             }
             inode
         }
@@ -242,11 +270,15 @@ pub fn open(path: &str, flags: u64) -> Result<FileDescriptor, OpenError> {
             }
             crate::fs::ext2::write_file(path, &[]).map_err(|error| match error {
                 crate::fs::ext2::Ext2Error::NotFound => OpenError::NotFound,
+                crate::fs::ext2::Ext2Error::PermissionDenied => OpenError::PermissionDenied,
                 _ => OpenError::Io,
             })?;
-            crate::fs::ext2::open_read_only(path).map_err(|_| OpenError::Io)?
+            crate::fs::ext2::open_read_only_unchecked(path).map_err(|_| OpenError::Io)?
         }
         Err(crate::fs::ext2::Ext2Error::InvalidPath) => return Err(OpenError::InvalidPath),
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => {
+            return Err(OpenError::PermissionDenied);
+        }
         Err(_) => return Err(OpenError::Io),
     };
     if !writable {
@@ -266,6 +298,31 @@ pub fn open(path: &str, flags: u64) -> Result<FileDescriptor, OpenError> {
         offset: 0,
         readable,
     }))))
+}
+
+pub fn stat(descriptor: &FileDescriptor) -> Result<(u64, u64), StatError> {
+    match descriptor {
+        FileDescriptor::FileRead(file) => {
+            let file = file.lock();
+            #[cfg(test)]
+            if let Some(contents) = file.test_contents.as_ref() {
+                return Ok((contents.len() as u64, crate::fs::ext2::FILE_TYPE_REGULAR));
+            }
+            crate::fs::ext2::stat_by_inode(file.inode).map_err(|_| StatError::Io)
+        }
+        FileDescriptor::File(file) => {
+            let file = file.lock();
+            crate::fs::ext2::stat_by_inode(file.inode).map_err(|_| StatError::Io)
+        }
+        FileDescriptor::FileWrite(file) => {
+            let file = file.lock();
+            Ok((file.contents.len() as u64, crate::fs::ext2::FILE_TYPE_REGULAR))
+        }
+        FileDescriptor::Stdin
+        | FileDescriptor::Console
+        | FileDescriptor::PipeRead(_)
+        | FileDescriptor::PipeWrite(_) => Err(StatError::Invalid),
+    }
 }
 
 pub fn close(descriptor: FileDescriptor) {

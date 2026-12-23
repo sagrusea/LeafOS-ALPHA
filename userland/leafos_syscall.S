@@ -277,3 +277,89 @@ leafos_surface_destroy:
     mov eax, 36
     syscall
     ret
+
+.global leafos_stat
+.type leafos_stat, @function
+leafos_stat:
+    mov r10, rcx
+    mov eax, 37
+    syscall
+    ret
+
+.global leafos_fstat
+.type leafos_fstat, @function
+leafos_fstat:
+    mov eax, 38
+    syscall
+    ret
+
+.global leafos_chdir
+.type leafos_chdir, @function
+leafos_chdir:
+    mov eax, 39
+    syscall
+    ret
+
+.global leafos_getcwd
+.type leafos_getcwd, @function
+leafos_getcwd:
+    mov eax, 40
+    syscall
+    ret
+
+.global leafos_rename
+.type leafos_rename, @function
+leafos_rename:
+    mov r10, rcx
+    mov eax, 41
+    syscall
+    ret
+
+.global leafos_sync
+.type leafos_sync, @function
+leafos_sync:
+    mov eax, 42
+    syscall
+    ret
+
+.global leafos_clock_gettime
+.type leafos_clock_gettime, @function
+leafos_clock_gettime:
+    mov eax, 43
+    syscall
+    ret
+
+.global leafos_gettimeofday
+.type leafos_gettimeofday, @function
+leafos_gettimeofday:
+    mov eax, 44
+    syscall
+    ret
+
+.global leafos_mprotect
+.type leafos_mprotect, @function
+leafos_mprotect:
+    mov eax, 45
+    syscall
+    ret
+
+.global leafos_getrandom
+.type leafos_getrandom, @function
+leafos_getrandom:
+    mov eax, 46
+    syscall
+    ret
+
+.global leafos_chmod
+.type leafos_chmod, @function
+leafos_chmod:
+    mov eax, 47
+    syscall
+    ret
+
+.global leafos_umask
+.type leafos_umask, @function
+leafos_umask:
+    mov eax, 48
+    syscall
+    ret

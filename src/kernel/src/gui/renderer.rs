@@ -1486,8 +1486,7 @@ fn draw_top_bar_chevron(x: usize, y: usize, color: (u8, u8, u8)) {
     framebuffer::draw_bitmap(x, y, 8, &rows, color);
 }
 
-pub(super) fn format_clock(output: &mut [u8; 8], ticks: u64) {
-    let total_seconds = ticks / crate::timer::TICKS_PER_SECOND;
+pub(super) fn format_clock_seconds(output: &mut [u8; 8], total_seconds: u64) {
     let hours = (total_seconds / 3_600) % 24;
     let minutes = (total_seconds / 60) % 60;
     let seconds = total_seconds % 60;
@@ -1499,6 +1498,12 @@ pub(super) fn format_clock(output: &mut [u8; 8], ticks: u64) {
     output[5] = b':';
     output[6] = b'0' + (seconds / 10) as u8;
     output[7] = b'0' + (seconds % 10) as u8;
+}
+
+pub(super) fn format_clock(output: &mut [u8; 8], _ticks: u64) {
+    let (tv_sec, _) = crate::time::rtc::clock_realtime();
+    let secs_today = tv_sec.rem_euclid(86_400) as u64;
+    format_clock_seconds(output, secs_today);
 }
 
 fn draw_bottom_dock(screen_width: usize, screen_height: usize) {

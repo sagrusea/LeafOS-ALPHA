@@ -95,6 +95,44 @@ pub const SYS_SURFACE_CREATE: u64 = 34;
 pub const SYS_SURFACE_PRESENT: u64 = 35;
 /// Destroy an owned pixel surface: `rdi=surface_id`.
 pub const SYS_SURFACE_DESTROY: u64 = 36;
+/// Return file size and type by path: `rdi=path`, `rsi=path_len`, `rdx=stat_buf`, `r10=buf_len`.
+pub const SYS_STAT: u64 = 37;
+/// Return file size and type by open FD: `rdi=fd`, `rsi=stat_buf`, `rdx=buf_len`.
+pub const SYS_FSTAT: u64 = 38;
+/// Change the current task's working directory: `rdi=path`, `rsi=path_len`.
+pub const SYS_CHDIR: u64 = 39;
+/// Copy the current task's working directory into `rdi=buffer`, `rsi=capacity`.
+pub const SYS_GETCWD: u64 = 40;
+/// Atomically rename an ext2 file or directory:
+/// `rdi=old_path`, `rsi=old_len`, `rdx=new_path`, `r10=new_len`.
+pub const SYS_RENAME: u64 = 41;
+/// Flush ext2 disk write caches.
+pub const SYS_SYNC: u64 = 42;
+/// Read clock time: `rdi=clock_id`, `rsi=timespec_ptr`, `rdx=buf_len`.
+pub const SYS_CLOCK_GETTIME: u64 = 43;
+/// Read wall-clock time of day: `rdi=timeval_ptr`, `rsi=tz_ptr (ignored)`.
+pub const SYS_GETTIMEOFDAY: u64 = 44;
+/// Update protection flags on mapped pages: `rdi=addr`, `rsi=length`, `rdx=prot`.
+pub const SYS_MPROTECT: u64 = 45;
+/// Fill a user buffer with cryptographic/hardware entropy:
+/// `rdi=buf`, `rsi=buflen`, `rdx=flags`.
+pub const SYS_GETRANDOM: u64 = 46;
+/// Update POSIX permission bits on an ext2 inode:
+/// `rdi=path`, `rsi=path_len`, `rdx=mode`.
+pub const SYS_CHMOD: u64 = 47;
+/// Set the calling task's file creation mask and return the previous mask:
+/// `rdi=mask`.
+pub const SYS_UMASK: u64 = 48;
+
+pub const GRND_NONBLOCK: u64 = 1;
+pub const GRND_RANDOM: u64 = 2;
+
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+
+pub const CLOCK_REALTIME: u64 = 0;
+pub const CLOCK_MONOTONIC: u64 = 1;
 pub const MAX_USER_TASK_RECORDS: usize = 8 * MAX_CPUS;
 
 pub const O_RDONLY: u64 = crate::tasking::fd::O_RDONLY;
@@ -112,6 +150,7 @@ pub const MAX_SYSCALL_SLEEP_TICKS: u64 = 360_000;
 
 /// Errors are returned in RAX as the two's-complement representation of a
 /// negative errno, matching the existing `SYSCALL_NOT_IMPLEMENTED` convention.
+pub const SYS_ERR_EPERM: u64 = (-1i64) as u64;
 pub const SYS_ERR_E2BIG: u64 = (-7i64) as u64;
 pub const SYS_ERR_EIO: u64 = (-5i64) as u64;
 pub const SYS_ERR_EPIPE: u64 = (-32i64) as u64;
@@ -120,9 +159,32 @@ pub const SYS_ERR_EFAULT: u64 = (-14i64) as u64;
 pub const SYS_ERR_EINVAL: u64 = (-22i64) as u64;
 pub const SYS_ERR_ENOENT: u64 = (-2i64) as u64;
 pub const SYS_ERR_EEXIST: u64 = (-17i64) as u64;
+pub const SYS_ERR_ENOTDIR: u64 = (-20i64) as u64;
 pub const SYS_ERR_EMFILE: u64 = (-24i64) as u64;
+pub const SYS_ERR_ERANGE: u64 = (-34i64) as u64;
 pub const SYS_ERR_ENOTEMPTY: u64 = (-39i64) as u64;
 pub const SYSCALL_NOT_IMPLEMENTED: u64 = (-38i64) as u64;
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub size: u64,
+    pub kind: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TimeSpec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TimeVal {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
 
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -343,9 +405,81 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_SURFACE_CREATE => sys_surface_create(frame),
         SYS_SURFACE_PRESENT => sys_surface_present(frame),
         SYS_SURFACE_DESTROY => sys_surface_destroy(frame),
-        SYS_SHUTDOWN => crate::shutdown(),
+        SYS_STAT => sys_stat(frame),
+        SYS_FSTAT => sys_fstat(frame),
+        SYS_CHDIR => sys_chdir(frame),
+        SYS_GETCWD => sys_getcwd(frame),
+        SYS_RENAME => sys_rename(frame),
+        SYS_SYNC => sys_sync(),
+        SYS_CLOCK_GETTIME => sys_clock_gettime(frame),
+        SYS_GETTIMEOFDAY => sys_gettimeofday(frame),
+        SYS_MPROTECT => sys_mprotect(frame),
+        SYS_GETRANDOM => sys_getrandom(frame),
+        SYS_CHMOD => sys_chmod(frame),
+        SYS_UMASK => sys_umask(frame),
+        SYS_SHUTDOWN => sys_shutdown(),
         _ => SYSCALL_NOT_IMPLEMENTED,
     }
+}
+
+fn resolve_path_against_cwd(
+    cwd: &str,
+    path: &str,
+    output: &mut [u8; MAX_SYSCALL_PATH],
+) -> Result<usize, u64> {
+    if cwd.as_bytes().contains(&0) || path.as_bytes().contains(&0) {
+        return Err(SYS_ERR_EINVAL);
+    }
+    let mut length = 0usize;
+    let push_component = |component: &[u8], out: &mut [u8; MAX_SYSCALL_PATH], len: &mut usize| -> Result<(), u64> {
+        if *len + 1 + component.len() > MAX_SYSCALL_PATH {
+            return Err(SYS_ERR_E2BIG);
+        }
+        out[*len] = b'/';
+        *len += 1;
+        out[*len..*len + component.len()].copy_from_slice(component);
+        *len += component.len();
+        Ok(())
+    };
+    let pop_component = |out: &[u8; MAX_SYSCALL_PATH], len: &mut usize| {
+        if *len == 0 {
+            return;
+        }
+        match out[..*len].iter().rposition(|&b| b == b'/') {
+            Some(pos) => *len = pos,
+            None => *len = 0,
+        }
+    };
+
+    if !path.starts_with('/') {
+        for component in cwd.as_bytes().split(|&b| b == b'/') {
+            if component.is_empty() || component == b"." {
+                continue;
+            }
+            if component == b".." {
+                pop_component(output, &mut length);
+            } else {
+                push_component(component, output, &mut length)?;
+            }
+        }
+    }
+
+    for component in path.as_bytes().split(|&b| b == b'/') {
+        if component.is_empty() || component == b"." {
+            continue;
+        }
+        if component == b".." {
+            pop_component(output, &mut length);
+        } else {
+            push_component(component, output, &mut length)?;
+        }
+    }
+
+    if length == 0 {
+        output[0] = b'/';
+        length = 1;
+    }
+    Ok(length)
 }
 
 fn copy_user_path<'a>(
@@ -360,17 +494,22 @@ fn copy_user_path<'a>(
         return Err(SYS_ERR_E2BIG);
     }
     let length = length as usize;
-    if crate::tasking::scheduler::copy_from_current_user(address, &mut buffer[..length]).is_err() {
+    let mut raw = [0u8; MAX_SYSCALL_PATH];
+    if crate::tasking::scheduler::copy_from_current_user(address, &mut raw[..length]).is_err() {
         return Err(SYS_ERR_EFAULT);
     }
-    let path_bytes = &buffer[..length];
+    let path_bytes = &raw[..length];
     if path_bytes.contains(&0) {
         return Err(SYS_ERR_EINVAL);
     }
-    core::str::from_utf8(path_bytes)
+    let raw_path = core::str::from_utf8(path_bytes)
         .ok()
         .filter(|path| !path.is_empty())
-        .ok_or(SYS_ERR_EINVAL)
+        .ok_or(SYS_ERR_EINVAL)?;
+    let (cwd_bytes, cwd_len) = crate::tasking::scheduler::current_cwd();
+    let cwd = core::str::from_utf8(&cwd_bytes[..cwd_len]).unwrap_or("/");
+    let resolved_len = resolve_path_against_cwd(cwd, raw_path, buffer)?;
+    core::str::from_utf8(&buffer[..resolved_len]).map_err(|_| SYS_ERR_EINVAL)
 }
 
 #[inline(never)]
@@ -385,6 +524,7 @@ fn sys_mkdir(frame: &SyscallFrame) -> u64 {
         Err(crate::fs::ext2::Ext2Error::AlreadyExists) => SYS_ERR_EEXIST,
         Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
         Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
         Err(_) => SYS_ERR_EIO,
     }
 }
@@ -409,8 +549,19 @@ fn sys_remove(frame: &SyscallFrame) -> u64 {
         Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
         Err(crate::fs::ext2::Ext2Error::NotEmpty) => SYS_ERR_ENOTEMPTY,
         Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
         Err(_) => SYS_ERR_EIO,
     }
+}
+
+#[inline(never)]
+fn sys_shutdown() -> u64 {
+    if !crate::tasking::scheduler::current_has_capability(
+        crate::tasking::scheduler::CAP_SYS_BOOT,
+    ) {
+        return SYS_ERR_EPERM;
+    }
+    crate::shutdown()
 }
 
 #[inline(never)]
@@ -418,10 +569,14 @@ fn sys_kill(frame: &SyscallFrame) -> u64 {
     if frame.rdi == 0 {
         return SYS_ERR_EINVAL;
     }
-    match crate::tasking::scheduler::terminate_task(
-        crate::tasking::scheduler::TaskId::from_raw(frame.rdi),
-        137,
-    ) {
+    let target = crate::tasking::scheduler::TaskId::from_raw(frame.rdi);
+    match crate::tasking::scheduler::can_current_kill(target) {
+        Ok(true) => {}
+        Ok(false) => return SYS_ERR_EPERM,
+        Err(crate::tasking::scheduler::SchedulerError::UnknownTask) => return SYS_ERR_ENOENT,
+        Err(_) => return SYS_ERR_EIO,
+    }
+    match crate::tasking::scheduler::terminate_task(target, 137) {
         Ok(()) => 0,
         Err(crate::tasking::scheduler::SchedulerError::UnknownTask) => SYS_ERR_ENOENT,
         Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
@@ -438,13 +593,25 @@ fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
     if crate::tasking::scheduler::validate_current_user_range(frame.rdi, required, true).is_err() {
         return SYS_ERR_EFAULT;
     }
-    let active_task_count = crate::tasking::scheduler::active_task_count();
+    let privileged = crate::tasking::scheduler::current_is_privileged();
+    let active_task_count = if privileged {
+        crate::tasking::scheduler::active_task_count()
+    } else {
+        crate::tasking::scheduler::active_task_count_for_uid(
+            crate::tasking::scheduler::current_uid(),
+        )
+    };
+    let heap_mapped_bytes = if privileged {
+        crate::mm::heap::mapped_bytes() as u64
+    } else {
+        0
+    };
     let cpu_count = (0..crate::arch::syscall::MAX_CPUS)
         .filter(|&cpu| crate::smp::cpu_is_online(cpu))
         .count();
     let info = SysInfo {
         uptime_ticks: crate::timer::ticks(),
-        heap_mapped_bytes: crate::mm::heap::mapped_bytes() as u64,
+        heap_mapped_bytes,
         active_task_count: active_task_count as u64,
         max_task_count: crate::tasking::scheduler::MAX_TASKS as u64,
         cpu_count: cpu_count as u64,
@@ -714,6 +881,8 @@ fn sys_task_list(frame: &SyscallFrame) -> u64 {
         return SYS_ERR_EFAULT;
     }
 
+    let privileged = crate::tasking::scheduler::current_is_privileged();
+    let caller_uid = crate::tasking::scheduler::current_uid();
     let mut tasks = alloc::vec::Vec::new();
     crate::tasking::scheduler::collect_task_snapshot(&mut tasks);
     let mut records = alloc::vec![UserTaskInfo::default(); capacity.min(tasks.len())];
@@ -721,6 +890,9 @@ fn sys_task_list(frame: &SyscallFrame) -> u64 {
     for task in tasks.into_iter() {
         if count == capacity {
             break;
+        }
+        if !privileged && task.uid != caller_uid {
+            continue;
         }
         let state = match task.state {
             crate::tasking::scheduler::TaskState::Ready => 0,
@@ -803,6 +975,7 @@ fn sys_open(frame: &SyscallFrame) -> u64 {
         Err(crate::tasking::scheduler::SchedulerError::Full) => SYS_ERR_EMFILE,
         Err(crate::tasking::scheduler::SchedulerError::FileNotFound) => SYS_ERR_ENOENT,
         Err(crate::tasking::scheduler::SchedulerError::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::tasking::scheduler::SchedulerError::PermissionDenied) => SYS_ERR_EPERM,
         Err(_) => SYS_ERR_EIO,
     }
 }
@@ -946,28 +1119,20 @@ fn sys_sleep(ticks: u64) -> u64 {
 
 #[inline(never)]
 fn sys_spawn(frame: &SyscallFrame) -> u64 {
-    if frame.rsi == 0 {
-        return SYS_ERR_EINVAL;
-    }
-
-    if frame.rsi > MAX_SYSCALL_PATH as u64 {
-        return SYS_ERR_E2BIG;
-    }
-    let path_length = frame.rsi as usize;
     let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
-    if crate::tasking::scheduler::copy_from_current_user(frame.rdi, &mut path_buffer[..path_length])
-        .is_err()
-    {
-        return SYS_ERR_EFAULT;
-    }
-    let path_bytes = &path_buffer[..path_length];
-    if path_bytes.contains(&0) {
-        return SYS_ERR_EINVAL;
-    }
-    let path = match core::str::from_utf8(path_bytes) {
-        Ok(path) if !path.is_empty() => path,
-        _ => return SYS_ERR_EINVAL,
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
+
+    if let Err(error) = crate::fs::ext2::check_exec_permission(path) {
+        return match error {
+            crate::fs::ext2::Ext2Error::NotFound => SYS_ERR_ENOENT,
+            crate::fs::ext2::Ext2Error::PermissionDenied => SYS_ERR_EPERM,
+            crate::fs::ext2::Ext2Error::InvalidPath => SYS_ERR_EINVAL,
+            _ => SYS_ERR_EIO,
+        };
+    }
 
     match crate::user_program::launch_from_ext2_with_arguments(path, &[]) {
         Ok(task) => task.get(),
@@ -1004,28 +1169,20 @@ fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
     {
         return SYS_ERR_EFAULT;
     }
-    if frame.rsi == 0 || frame.rsi > MAX_SYSCALL_PATH as u64 {
-        return if frame.rsi == 0 {
-            SYS_ERR_EINVAL
-        } else {
-            SYS_ERR_E2BIG
+    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+
+    if let Err(error) = crate::fs::ext2::check_exec_permission(path) {
+        return match error {
+            crate::fs::ext2::Ext2Error::NotFound => SYS_ERR_ENOENT,
+            crate::fs::ext2::Ext2Error::PermissionDenied => SYS_ERR_EPERM,
+            crate::fs::ext2::Ext2Error::InvalidPath => SYS_ERR_EINVAL,
+            _ => SYS_ERR_EIO,
         };
     }
-    let path_length = frame.rsi as usize;
-    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
-    if crate::tasking::scheduler::copy_from_current_user(frame.rdi, &mut path_buffer[..path_length])
-        .is_err()
-    {
-        return SYS_ERR_EFAULT;
-    }
-    let path_bytes = &path_buffer[..path_length];
-    if path_bytes.contains(&0) {
-        return SYS_ERR_EINVAL;
-    }
-    let path = match core::str::from_utf8(path_bytes) {
-        Ok(path) if !path.is_empty() => path,
-        _ => return SYS_ERR_EINVAL,
-    };
 
     let mut argument_storage =
         [[0u8; MAX_SYSCALL_PATH]; crate::user_program::MAX_PROGRAM_ARGUMENTS];
@@ -1194,7 +1351,6 @@ fn sys_read_file(frame: &SyscallFrame) -> u64 {
     if frame.rsi > MAX_SYSCALL_PATH as u64 || frame.r10 > MAX_SYSCALL_BUFFER as u64 {
         return SYS_ERR_E2BIG;
     }
-    let path_length = frame.rsi as usize;
     let capacity = frame.r10 as usize;
 
     // Check the output before performing disk I/O. This buffer must be writable,
@@ -1207,18 +1363,9 @@ fn sys_read_file(frame: &SyscallFrame) -> u64 {
     }
 
     let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
-    if crate::tasking::scheduler::copy_from_current_user(frame.rdi, &mut path_buffer[..path_length])
-        .is_err()
-    {
-        return SYS_ERR_EFAULT;
-    }
-    let path_bytes = &path_buffer[..path_length];
-    if path_bytes.contains(&0) {
-        return SYS_ERR_EINVAL;
-    }
-    let path = match core::str::from_utf8(path_bytes) {
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
         Ok(path) => path,
-        Err(_) => return SYS_ERR_EINVAL,
+        Err(error) => return error,
     };
 
     let mut buffer = [0u8; MAX_SYSCALL_BUFFER];
@@ -1234,6 +1381,7 @@ fn sys_read_file(frame: &SyscallFrame) -> u64 {
         }
         Ok(None) => SYS_ERR_ENOENT,
         Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
         Err(_) => SYS_ERR_EIO,
     }
 }
@@ -1247,21 +1395,11 @@ fn sys_write_file(frame: &SyscallFrame) -> u64 {
         return SYS_ERR_E2BIG;
     }
 
-    let path_length = frame.rsi as usize;
     let contents_length = frame.r10 as usize;
     let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
-    if crate::tasking::scheduler::copy_from_current_user(frame.rdi, &mut path_buffer[..path_length])
-        .is_err()
-    {
-        return SYS_ERR_EFAULT;
-    }
-    let path_bytes = &path_buffer[..path_length];
-    if path_bytes.contains(&0) {
-        return SYS_ERR_EINVAL;
-    }
-    let path = match core::str::from_utf8(path_bytes) {
-        Ok(path) if !path.is_empty() => path,
-        _ => return SYS_ERR_EINVAL,
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
 
     // Copy user data into kernel-owned memory before touching the filesystem.
@@ -1281,6 +1419,7 @@ fn sys_write_file(frame: &SyscallFrame) -> u64 {
         Ok(()) => 0,
         Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
         Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
         Err(_) => SYS_ERR_EIO,
     }
 }
@@ -1290,7 +1429,6 @@ fn sys_list_dir(frame: &SyscallFrame) -> u64 {
     if frame.rsi > MAX_SYSCALL_PATH as u64 || frame.r10 > MAX_SYSCALL_BUFFER as u64 {
         return SYS_ERR_E2BIG;
     }
-    let path_length = frame.rsi as usize;
     let capacity = frame.r10 as usize;
     if capacity != 0
         && crate::tasking::scheduler::validate_current_user_range(frame.rdx, capacity, true)
@@ -1299,46 +1437,56 @@ fn sys_list_dir(frame: &SyscallFrame) -> u64 {
         return SYS_ERR_EFAULT;
     }
     let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
-    if crate::tasking::scheduler::copy_from_current_user(frame.rdi, &mut path_buffer[..path_length])
-        .is_err()
-    {
-        return SYS_ERR_EFAULT;
-    }
-    let path_bytes = &path_buffer[..path_length];
-    if path_bytes.contains(&0) {
-        return SYS_ERR_EINVAL;
-    }
-    let path = match core::str::from_utf8(path_bytes) {
-        Ok(path) => path,
-        Err(_) => return SYS_ERR_EINVAL,
+    let path = if frame.rsi == 0 {
+        let (cwd_bytes, cwd_len) = crate::tasking::scheduler::current_cwd();
+        path_buffer[..cwd_len].copy_from_slice(&cwd_bytes[..cwd_len]);
+        match core::str::from_utf8(&path_buffer[..cwd_len]) {
+            Ok(path) => path,
+            Err(_) => "/",
+        }
+    } else {
+        match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+            Ok(path) => path,
+            Err(error) => return error,
+        }
     };
     let mut output = [0u8; MAX_SYSCALL_BUFFER];
     let mut length = 0;
-    let result = crate::fs::ext2::for_each_entry(path, |name, is_dir, size| {
-        if length >= capacity {
+    fn push_entry(
+        output: &mut [u8; MAX_SYSCALL_BUFFER],
+        length: &mut usize,
+        capacity: usize,
+        name: &str,
+        is_dir: bool,
+        size: u64,
+    ) {
+        if *length >= capacity {
             return;
         }
         let name_bytes = name.as_bytes();
-        let start = length;
-        if !append_decimal(&mut output, &mut length, size) || length + 1 > capacity {
-            length = start;
+        let start = *length;
+        if !append_decimal(output, length, size) || *length + 1 > capacity {
+            *length = start;
             return;
         }
-        output[length] = b' ';
-        length += 1;
+        output[*length] = b' ';
+        *length += 1;
         let required = name_bytes.len() + usize::from(is_dir) + 1;
-        if length + required <= capacity {
-            output[length..length + name_bytes.len()].copy_from_slice(name_bytes);
-            length += name_bytes.len();
+        if *length + required <= capacity {
+            output[*length..*length + name_bytes.len()].copy_from_slice(name_bytes);
+            *length += name_bytes.len();
             if is_dir {
-                output[length] = b'/';
-                length += 1;
+                output[*length] = b'/';
+                *length += 1;
             }
-            output[length] = b'\n';
-            length += 1;
+            output[*length] = b'\n';
+            *length += 1;
         } else {
-            length = start;
+            *length = start;
         }
+    }
+    let result = crate::fs::ext2::for_each_entry(path, |name, is_dir, size| {
+        push_entry(&mut output, &mut length, capacity, name, is_dir, size);
     });
     match result {
         Ok(()) => {
@@ -1351,7 +1499,41 @@ fn sys_list_dir(frame: &SyscallFrame) -> u64 {
             length as u64
         }
         Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
-        Err(_) => SYS_ERR_EIO,
+        Err(_) => {
+            length = 0;
+            let rel = path.trim_start_matches('/');
+            if crate::fs::for_each_entry(rel, |name, is_dir, size| {
+                push_entry(&mut output, &mut length, capacity, name, is_dir, size as u64);
+            })
+            .is_ok()
+            {
+                if length != 0
+                    && crate::tasking::scheduler::copy_to_current_user(
+                        frame.rdx,
+                        &output[..length],
+                    )
+                    .is_err()
+                {
+                    return SYS_ERR_EFAULT;
+                }
+                return length as u64;
+            }
+            SYS_ERR_EIO
+        }
+    }
+}
+
+fn parse_user_prot(prot: u64) -> Result<crate::mm::UserPageAccess, u64> {
+    if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
+        return Err(SYS_ERR_EINVAL);
+    }
+    const PROT_READ_WRITE: u64 = PROT_READ | PROT_WRITE;
+    const PROT_READ_EXEC: u64 = PROT_READ | PROT_EXEC;
+    match prot {
+        PROT_READ => Ok(crate::mm::UserPageAccess::ReadOnly),
+        PROT_READ_WRITE => Ok(crate::mm::UserPageAccess::ReadWrite),
+        PROT_READ_EXEC => Ok(crate::mm::UserPageAccess::ReadExecute),
+        _ => Err(SYS_ERR_EINVAL),
     }
 }
 
@@ -1378,17 +1560,53 @@ fn sys_mmap(frame: &SyscallFrame) -> u64 {
         return SYS_ERR_EINVAL;
     }
 
-    let access = match prot {
-        1 => crate::mm::UserPageAccess::ReadOnly,      // PROT_READ
-        3 => crate::mm::UserPageAccess::ReadWrite,     // PROT_READ | PROT_WRITE
-        5 => crate::mm::UserPageAccess::ReadExecute,   // PROT_READ | PROT_EXEC
-        _ => return SYS_ERR_EINVAL,
+    let access = match parse_user_prot(prot) {
+        Ok(access) => access,
+        Err(error) => return error,
     };
 
     match crate::tasking::scheduler::mmap_current(addr, length, access, flags) {
         Ok(mapped_addr) => mapped_addr,
         Err(crate::tasking::scheduler::SchedulerError::InvalidContext) => SYS_ERR_EINVAL,
         Err(crate::tasking::scheduler::SchedulerError::Full) => SYS_ERR_ENOMEM,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_mprotect(frame: &SyscallFrame) -> u64 {
+    let addr = frame.rdi;
+    let length = frame.rsi;
+    let prot = frame.rdx;
+
+    if length == 0 {
+        return SYS_ERR_EINVAL;
+    }
+    if addr < USER_SPACE_START || addr >= USER_SPACE_END {
+        return SYS_ERR_EINVAL;
+    }
+    if (addr & (PAGE_SIZE - 1)) != 0 {
+        return SYS_ERR_EINVAL;
+    }
+    if (length & (PAGE_SIZE - 1)) != 0 {
+        return SYS_ERR_EINVAL;
+    }
+    let Some(end) = addr.checked_add(length) else {
+        return SYS_ERR_EINVAL;
+    };
+    if end > USER_SPACE_END {
+        return SYS_ERR_EINVAL;
+    }
+
+    let access = match parse_user_prot(prot) {
+        Ok(access) => access,
+        Err(error) => return error,
+    };
+
+    match crate::tasking::scheduler::mprotect_current(addr, length, access) {
+        Ok(()) => 0,
+        Err(crate::tasking::scheduler::SchedulerError::InvalidContext) => SYS_ERR_EINVAL,
         Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
         Err(_) => SYS_ERR_EIO,
     }
@@ -1429,6 +1647,7 @@ fn sys_memory_limit(frame: &SyscallFrame) -> u64 {
 
     match crate::tasking::scheduler::memory_limit_current(limit) {
         Ok(current_limit) => current_limit,
+        Err(crate::tasking::scheduler::SchedulerError::PermissionDenied) => SYS_ERR_EPERM,
         Err(crate::tasking::scheduler::SchedulerError::InvalidContext) => SYS_ERR_EINVAL,
         Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
         Err(_) => SYS_ERR_EIO,
@@ -1565,6 +1784,318 @@ fn sys_surface_destroy(frame: &SyscallFrame) -> u64 {
         | Err(crate::tasking::scheduler::SchedulerError::InvalidState) => SYS_ERR_EINVAL,
         Err(_) => SYS_ERR_EIO,
     }
+}
+
+fn write_stat_to_user(address: u64, size: u64, kind: u64) -> u64 {
+    let mut output = [0u8; core::mem::size_of::<Stat>()];
+    output[0..8].copy_from_slice(&size.to_le_bytes());
+    output[8..16].copy_from_slice(&kind.to_le_bytes());
+    if crate::tasking::scheduler::copy_to_current_user(address, &output).is_err() {
+        SYS_ERR_EFAULT
+    } else {
+        0
+    }
+}
+
+#[inline(never)]
+fn sys_stat(frame: &SyscallFrame) -> u64 {
+    let required = core::mem::size_of::<Stat>();
+    if frame.r10 < required as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    if crate::tasking::scheduler::validate_current_user_range(frame.rdx, required, true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match crate::fs::ext2::stat(path) {
+        Ok(Some((size, kind))) => write_stat_to_user(frame.rdx, size, kind),
+        Ok(None) => SYS_ERR_ENOENT,
+        Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_fstat(frame: &SyscallFrame) -> u64 {
+    if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    let required = core::mem::size_of::<Stat>();
+    if frame.rdx < required as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    if crate::tasking::scheduler::validate_current_user_range(frame.rsi, required, true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    match crate::tasking::scheduler::stat_current_fd(frame.rdi as usize) {
+        Ok((size, kind)) => write_stat_to_user(frame.rsi, size, kind),
+        Err(crate::tasking::scheduler::SchedulerError::InvalidFd) => SYS_ERR_EINVAL,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_chdir(frame: &SyscallFrame) -> u64 {
+    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match crate::fs::ext2::stat(path) {
+        Ok(Some((_, crate::fs::ext2::FILE_TYPE_DIRECTORY))) => {
+            match crate::tasking::scheduler::set_current_cwd(path) {
+                Ok(()) => 0,
+                Err(_) => SYS_ERR_EINVAL,
+            }
+        }
+        Ok(Some(_)) => SYS_ERR_ENOTDIR,
+        Ok(None) => SYS_ERR_ENOENT,
+        Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_getcwd(frame: &SyscallFrame) -> u64 {
+    let (cwd_bytes, cwd_len) = crate::tasking::scheduler::current_cwd();
+    if frame.rsi < cwd_len as u64 {
+        return SYS_ERR_ERANGE;
+    }
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, &cwd_bytes[..cwd_len]).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    cwd_len as u64
+}
+
+#[inline(never)]
+fn sys_rename(frame: &SyscallFrame) -> u64 {
+    let mut old_buffer = [0u8; MAX_SYSCALL_PATH];
+    let old_path = match copy_user_path(frame.rdi, frame.rsi, &mut old_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let mut new_buffer = [0u8; MAX_SYSCALL_PATH];
+    let new_path = match copy_user_path(frame.rdx, frame.r10, &mut new_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match crate::fs::ext2::rename(old_path, new_path) {
+        Ok(()) => 0,
+        Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
+        Err(crate::fs::ext2::Ext2Error::AlreadyExists) => SYS_ERR_EEXIST,
+        Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_sync() -> u64 {
+    match crate::fs::ext2::sync() {
+        Ok(()) => 0,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_clock_gettime(frame: &SyscallFrame) -> u64 {
+    let required = core::mem::size_of::<TimeSpec>();
+    if frame.rdx < required as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    if crate::tasking::scheduler::validate_current_user_range(frame.rsi, required, true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    let (tv_sec, tv_nsec) = match frame.rdi {
+        CLOCK_REALTIME => crate::time::rtc::clock_realtime(),
+        CLOCK_MONOTONIC => {
+            let ticks = crate::timer::ticks();
+            let secs = (ticks / crate::timer::TICKS_PER_SECOND) as i64;
+            let nsec = ((ticks % crate::timer::TICKS_PER_SECOND)
+                * (1_000_000_000 / crate::timer::TICKS_PER_SECOND)) as i64;
+            (secs, nsec)
+        }
+        _ => return SYS_ERR_EINVAL,
+    };
+    let mut output = [0u8; core::mem::size_of::<TimeSpec>()];
+    output[0..8].copy_from_slice(&tv_sec.to_le_bytes());
+    output[8..16].copy_from_slice(&tv_nsec.to_le_bytes());
+    if crate::tasking::scheduler::copy_to_current_user(frame.rsi, &output).is_err() {
+        SYS_ERR_EFAULT
+    } else {
+        0
+    }
+}
+
+#[inline(never)]
+fn sys_gettimeofday(frame: &SyscallFrame) -> u64 {
+    let required = core::mem::size_of::<TimeVal>();
+    if crate::tasking::scheduler::validate_current_user_range(frame.rdi, required, true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    let (tv_sec, tv_nsec) = crate::time::rtc::clock_realtime();
+    let tv_usec = tv_nsec / 1_000;
+    let mut output = [0u8; core::mem::size_of::<TimeVal>()];
+    output[0..8].copy_from_slice(&tv_sec.to_le_bytes());
+    output[8..16].copy_from_slice(&tv_usec.to_le_bytes());
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, &output).is_err() {
+        SYS_ERR_EFAULT
+    } else {
+        0
+    }
+}
+
+static FALLBACK_RNG_STATE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+fn cpu_supports_rdrand() -> bool {
+    let leaf = core::arch::x86_64::__cpuid_count(1, 0);
+    (leaf.ecx & (1 << 30)) != 0
+}
+
+fn cpu_supports_rdseed() -> bool {
+    let max_leaf = core::arch::x86_64::__cpuid_count(0, 0).eax;
+    if max_leaf < 7 {
+        return false;
+    }
+    let leaf = core::arch::x86_64::__cpuid_count(7, 0);
+    (leaf.ebx & (1 << 18)) != 0
+}
+
+fn try_rdrand_u64() -> Option<u64> {
+    if !cpu_supports_rdrand() {
+        return None;
+    }
+    for _ in 0..10 {
+        let mut value = 0u64;
+        let ok: u8;
+        unsafe {
+            core::arch::asm!(
+                "rdrand {out}",
+                "setc {ok}",
+                out = out(reg) value,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack)
+            );
+        }
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn try_rdseed_u64() -> Option<u64> {
+    if !cpu_supports_rdseed() {
+        return None;
+    }
+    for _ in 0..10 {
+        let mut value = 0u64;
+        let ok: u8;
+        unsafe {
+            core::arch::asm!(
+                "rdseed {out}",
+                "setc {ok}",
+                out = out(reg) value,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack)
+            );
+        }
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn fallback_random_u64() -> u64 {
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let ticks = crate::timer::ticks();
+    let prev = FALLBACK_RNG_STATE.fetch_add(
+        0x9e37_79b9_7f4a_7c15 ^ tsc.rotate_left(17) ^ ticks.rotate_left(31),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    let mut z = prev.wrapping_add(tsc ^ ticks);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn next_random_u64(prefer_rdseed: bool) -> u64 {
+    if prefer_rdseed {
+        if let Some(value) = try_rdseed_u64() {
+            return value;
+        }
+        if let Some(value) = try_rdrand_u64() {
+            return value;
+        }
+    } else {
+        if let Some(value) = try_rdrand_u64() {
+            return value;
+        }
+        if let Some(value) = try_rdseed_u64() {
+            return value;
+        }
+    }
+    fallback_random_u64()
+}
+
+#[inline(never)]
+fn sys_getrandom(frame: &SyscallFrame) -> u64 {
+    if frame.rdx & !(GRND_NONBLOCK | GRND_RANDOM) != 0 {
+        return SYS_ERR_EINVAL;
+    }
+    let length = (frame.rsi as usize).min(MAX_SYSCALL_BUFFER);
+    if length == 0 {
+        return 0;
+    }
+    if crate::tasking::scheduler::validate_current_user_range(frame.rdi, length, true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    let prefer_rdseed = (frame.rdx & GRND_RANDOM) != 0;
+    let mut buffer = [0u8; MAX_SYSCALL_BUFFER];
+    let mut offset = 0usize;
+    while offset < length {
+        let word = next_random_u64(prefer_rdseed).to_ne_bytes();
+        let take = (length - offset).min(word.len());
+        buffer[offset..offset + take].copy_from_slice(&word[..take]);
+        offset += take;
+    }
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, &buffer[..length]).is_err() {
+        SYS_ERR_EFAULT
+    } else {
+        length as u64
+    }
+}
+
+#[inline(never)]
+fn sys_chmod(frame: &SyscallFrame) -> u64 {
+    if frame.rdx > 0o7777 {
+        return SYS_ERR_EINVAL;
+    }
+    let mut path_buffer = [0u8; MAX_SYSCALL_PATH];
+    let path = match copy_user_path(frame.rdi, frame.rsi, &mut path_buffer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    match crate::fs::ext2::chmod(path, frame.rdx as u16) {
+        Ok(()) => 0,
+        Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
+        Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
+        Err(crate::fs::ext2::Ext2Error::PermissionDenied) => SYS_ERR_EPERM,
+        Err(_) => SYS_ERR_EIO,
+    }
+}
+
+#[inline(never)]
+fn sys_umask(frame: &SyscallFrame) -> u64 {
+    u64::from(crate::tasking::scheduler::set_current_umask((frame.rdi & 0o777) as u16))
 }
 
 #[unsafe(no_mangle)]
@@ -3241,5 +3772,504 @@ mod tests {
             assert!(leaked_surface > 0 && (leaked_surface as i64) > 0);
             assert!(crate::gui::close_window_owned(window_id, owner));
         });
+    }
+
+    #[test_case]
+    fn privilege_model_locks_down_shutdown_and_kill() {
+        use crate::tasking::scheduler;
+
+        scheduler::with_test_user_task(&[], || {
+            let self_id = scheduler::current_task_id().expect("test task id");
+            let kernel_id = scheduler::spawn_detached(|| loop {
+                core::hint::spin_loop();
+            })
+            .expect("spawn kernel task");
+            let unrelated_id =
+                scheduler::spawn_test_user_task(None).expect("spawn unrelated user task");
+            let child_id =
+                scheduler::spawn_test_user_task(Some(self_id)).expect("spawn child user task");
+
+            // Root defaults allow capability checks and killing unrelated user tasks,
+            // but never allow killing non-user kernel threads.
+            assert!(scheduler::current_is_privileged());
+            assert!(scheduler::current_has_capability(scheduler::CAP_SYS_BOOT));
+            assert_eq!(scheduler::can_current_kill(unrelated_id), Ok(true));
+            assert_eq!(scheduler::can_current_kill(kernel_id), Ok(false));
+            let kill_kernel_as_root = SyscallFrame {
+                rax: SYS_KILL,
+                rdi: kernel_id.get(),
+                ..SyscallFrame::default()
+            };
+            assert_eq!(
+                syscall_dispatch(
+                    &kill_kernel_as_root as *const SyscallFrame as *mut SyscallFrame
+                ),
+                SYS_ERR_EPERM
+            );
+
+            // Drop to unprivileged user with no capabilities.
+            scheduler::set_current_credentials(1000, 0).expect("drop credentials");
+            assert!(!scheduler::current_is_privileged());
+            assert!(!scheduler::current_has_capability(scheduler::CAP_SYS_BOOT));
+
+            // SYS_SHUTDOWN must be denied with EPERM.
+            let shutdown_frame = SyscallFrame {
+                rax: SYS_SHUTDOWN,
+                ..SyscallFrame::default()
+            };
+            assert_eq!(
+                syscall_dispatch(&shutdown_frame as *const SyscallFrame as *mut SyscallFrame),
+                SYS_ERR_EPERM
+            );
+
+            // SYS_KILL on an unrelated task must be denied with EPERM.
+            let kill_unrelated = SyscallFrame {
+                rax: SYS_KILL,
+                rdi: unrelated_id.get(),
+                ..SyscallFrame::default()
+            };
+            assert_eq!(
+                syscall_dispatch(&kill_unrelated as *const SyscallFrame as *mut SyscallFrame),
+                SYS_ERR_EPERM
+            );
+
+            // Unprivileged task is authorized to target self (returns EINVAL because running).
+            assert_eq!(scheduler::can_current_kill(self_id), Ok(true));
+            let kill_self = SyscallFrame {
+                rax: SYS_KILL,
+                rdi: self_id.get(),
+                ..SyscallFrame::default()
+            };
+            assert_eq!(
+                syscall_dispatch(&kill_self as *const SyscallFrame as *mut SyscallFrame),
+                SYS_ERR_EINVAL
+            );
+
+            // Unprivileged task can kill its own child user task.
+            let kill_child = SyscallFrame {
+                rax: SYS_KILL,
+                rdi: child_id.get(),
+                ..SyscallFrame::default()
+            };
+            assert_eq!(
+                syscall_dispatch(&kill_child as *const SyscallFrame as *mut SyscallFrame),
+                0
+            );
+
+            // Granting CAP_SYS_BOOT satisfies the shutdown capability check.
+            scheduler::set_current_credentials(1000, scheduler::CAP_SYS_BOOT)
+                .expect("grant CAP_SYS_BOOT");
+            assert!(scheduler::current_has_capability(scheduler::CAP_SYS_BOOT));
+
+            // Granting CAP_KILL allows killing unrelated user tasks, but not kernel tasks.
+            scheduler::set_current_credentials(1000, scheduler::CAP_KILL)
+                .expect("grant CAP_KILL");
+            assert_eq!(scheduler::can_current_kill(kernel_id), Ok(false));
+            let kill_unrelated_with_cap = SyscallFrame {
+                rax: SYS_KILL,
+                rdi: unrelated_id.get(),
+                ..SyscallFrame::default()
+            };
+            assert_eq!(
+                syscall_dispatch(
+                    &kill_unrelated_with_cap as *const SyscallFrame as *mut SyscallFrame
+                ),
+                0
+            );
+
+            scheduler::terminate_task(kernel_id, 0).expect("terminate kernel task");
+            scheduler::reap_terminated(kernel_id).expect("reap kernel task");
+            scheduler::reap_terminated(child_id).expect("reap child task");
+            scheduler::reap_terminated(unrelated_id).expect("reap unrelated task");
+        });
+    }
+
+    #[test_case]
+    fn sys_task_list_and_sysinfo_scoped_for_unprivileged_tasks() {
+        use crate::tasking::scheduler;
+        let out_size = core::mem::size_of::<SysInfo>().max(
+            core::mem::size_of::<UserTaskInfo>() * 4,
+        );
+        scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+            let buf = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: PROT_READ | PROT_WRITE,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(buf >= mm::USER_SPACE_START && buf < mm::USER_SPACE_END);
+
+            let self_id = scheduler::current_task_id().expect("self task id");
+            let other_id = scheduler::spawn_detached(|| loop {
+                core::hint::spin_loop();
+            })
+            .expect("spawn privileged peer");
+
+            // Drop privileges to non-root uid without capabilities.
+            scheduler::set_current_credentials(1000, 0).expect("drop privileges");
+
+            // sys_sysinfo must hide kernel heap telemetry and count only caller's uid tasks.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SYSINFO,
+                    rdi: buf,
+                    rsi: core::mem::size_of::<SysInfo>() as u64,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            let mut raw = [0u8; core::mem::size_of::<SysInfo>()];
+            scheduler::copy_from_current_user(buf, &mut raw).expect("copy sysinfo");
+            let heap_mapped = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+            let active_tasks = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+            assert_eq!(heap_mapped, 0);
+            assert_eq!(active_tasks, 1);
+
+            // sys_task_list must hide privileged/other-user tasks.
+            let count = dispatch(SyscallFrame {
+                rax: SYS_TASK_LIST,
+                rdi: buf,
+                rsi: out_size as u64,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(count, 1);
+            let mut task_raw = [0u8; 8];
+            scheduler::copy_from_current_user(buf, &mut task_raw).expect("copy task id");
+            assert_eq!(u64::from_le_bytes(task_raw), self_id.get());
+
+            // Restore root privilege: peer task and heap telemetry become visible again.
+            scheduler::set_current_credentials(scheduler::ROOT_UID, scheduler::CAP_ALL)
+                .expect("restore root");
+            let root_count = dispatch(SyscallFrame {
+                rax: SYS_TASK_LIST,
+                rdi: buf,
+                rsi: out_size as u64,
+                ..SyscallFrame::default()
+            });
+            assert!(root_count >= 2);
+            assert!(other_id.get() != self_id.get());
+            scheduler::terminate_task(other_id, 0).expect("terminate peer task");
+            scheduler::reap_terminated(other_id).expect("reap peer task");
+
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: buf,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_memory_limit_cannot_be_raised() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Lower from unlimited (0) to 16 KiB.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MEMORY_LIMIT,
+                    rdi: 16384,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            // Lowering further to 8 KiB succeeds.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MEMORY_LIMIT,
+                    rdi: 8192,
+                    ..SyscallFrame::default()
+                }),
+                16384
+            );
+            // Trying to raise back to 16 KiB must fail with EPERM.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MEMORY_LIMIT,
+                    rdi: 16384,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EPERM
+            );
+            // Current limit remains 8 KiB.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MEMORY_LIMIT,
+                    rdi: 0,
+                    ..SyscallFrame::default()
+                }),
+                8192
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_mmap_wx_and_sys_mprotect_transitions() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Reject PROT_WRITE | PROT_EXEC and PROT_READ | PROT_WRITE | PROT_EXEC in mmap.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4096,
+                    rdx: PROT_WRITE | PROT_EXEC,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MMAP,
+                    rdi: 0,
+                    rsi: 4096,
+                    rdx: PROT_READ | PROT_WRITE | PROT_EXEC,
+                    r10: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Map RW page (e.g., loader writes and relocates code).
+            let addr = dispatch(SyscallFrame {
+                rax: SYS_MMAP,
+                rdi: 0,
+                rsi: 4096,
+                rdx: PROT_READ | PROT_WRITE,
+                r10: 0,
+                ..SyscallFrame::default()
+            });
+            assert!(addr >= mm::USER_SPACE_START && addr < mm::USER_SPACE_END);
+
+            // mprotect rejects W^X.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MPROTECT,
+                    rdi: addr,
+                    rsi: 4096,
+                    rdx: PROT_READ | PROT_WRITE | PROT_EXEC,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // mprotect rejects unmapped range (with_test_user_task maps +0x1000..+0x3000,
+            // so +0x4000 is unmapped).
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MPROTECT,
+                    rdi: mm::USER_SPACE_START + 0x4000,
+                    rsi: 4096,
+                    rdx: PROT_READ,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Transition RW -> RX -> R.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MPROTECT,
+                    rdi: addr,
+                    rsi: 4096,
+                    rdx: PROT_READ | PROT_EXEC,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MPROTECT,
+                    rdi: addr,
+                    rsi: 4096,
+                    rdx: PROT_READ,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            assert!(crate::tasking::scheduler::validate_current_user_range(addr, 4096, true).is_err());
+            assert!(crate::tasking::scheduler::validate_current_user_range(addr, 4096, false).is_ok());
+
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_MUNMAP,
+                    rdi: addr,
+                    rsi: 4096,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+        });
+    }
+
+    #[test_case]
+    fn sys_getrandom_validates_args_and_fills_entropy() {
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+            let buf_addr = mm::USER_SPACE_START + 0x2000;
+
+            // Unknown flag rejected.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_GETRANDOM,
+                    rdi: buf_addr,
+                    rsi: 16,
+                    rdx: 0x10,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+
+            // Zero length returns 0 immediately.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_GETRANDOM,
+                    rdi: 0,
+                    rsi: 0,
+                    rdx: 0,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+
+            // Invalid user pointer rejected.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_GETRANDOM,
+                    rdi: 0,
+                    rsi: 16,
+                    rdx: 0,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EFAULT
+            );
+
+            // Valid request fills buffer with non-constant entropy.
+            let mut first = [0u8; 32];
+            let mut second = [0u8; 32];
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_GETRANDOM,
+                    rdi: buf_addr,
+                    rsi: first.len() as u64,
+                    rdx: 0,
+                    ..SyscallFrame::default()
+                }),
+                first.len() as u64
+            );
+            crate::tasking::scheduler::copy_from_current_user(buf_addr, &mut first)
+                .expect("read first entropy buffer");
+
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_GETRANDOM,
+                    rdi: buf_addr,
+                    rsi: second.len() as u64,
+                    rdx: GRND_RANDOM | GRND_NONBLOCK,
+                    ..SyscallFrame::default()
+                }),
+                second.len() as u64
+            );
+            crate::tasking::scheduler::copy_from_current_user(buf_addr, &mut second)
+                .expect("read second entropy buffer");
+
+            assert!(first.iter().any(|&b| b != 0));
+            assert_ne!(first, second);
+        });
+    }
+
+    #[test_case]
+    fn sys_umask_and_ext2_permission_matrix() {
+        use crate::fs::ext2::{check_inode_permission, PERM_EXEC, PERM_READ, PERM_WRITE};
+
+        // Pure ext2 POSIX permission checks.
+        // Root-owned /bin executable (0755): unprivileged can read/exec, not write.
+        assert!(check_inode_permission(0o100755, 0, 1000, PERM_READ));
+        assert!(check_inode_permission(0o100755, 0, 1000, PERM_EXEC));
+        assert!(!check_inode_permission(0o100755, 0, 1000, PERM_WRITE));
+        // Root-owned regular file (0644): unprivileged can read, not write/exec.
+        assert!(check_inode_permission(0o100644, 0, 1000, PERM_READ));
+        assert!(!check_inode_permission(0o100644, 0, 1000, PERM_WRITE));
+        assert!(!check_inode_permission(0o100644, 0, 1000, PERM_EXEC));
+        // Root bypasses restrictions.
+        assert!(check_inode_permission(0o100600, 1000, 0, PERM_READ | PERM_WRITE | PERM_EXEC));
+        // Owner obeys owner bits.
+        assert!(check_inode_permission(0o100600, 1000, 1000, PERM_READ | PERM_WRITE));
+        assert!(!check_inode_permission(0o100600, 1000, 1000, PERM_EXEC));
+        assert!(!check_inode_permission(0o100600, 1000, 2000, PERM_READ));
+
+        crate::tasking::scheduler::with_test_user_task(&[], || {
+            let dispatch = |frame: SyscallFrame| -> u64 {
+                syscall_dispatch(&frame as *const SyscallFrame as *mut SyscallFrame)
+            };
+
+            // Default umask is 0o022; setting returns previous mask and truncates to 0o777.
+            let prev = dispatch(SyscallFrame {
+                rax: SYS_UMASK,
+                rdi: 0o077 | 0o7000,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(prev, u64::from(crate::tasking::scheduler::DEFAULT_UMASK));
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_UMASK,
+                    rdi: 0o027,
+                    ..SyscallFrame::default()
+                }),
+                0o077
+            );
+
+            // chmod rejects invalid mode bits above 0o7777.
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_CHMOD,
+                    rdi: mm::USER_SPACE_START + 0x1000,
+                    rsi: 4,
+                    rdx: 0o10000,
+                    ..SyscallFrame::default()
+                }),
+                SYS_ERR_EINVAL
+            );
+        });
+    }
+
+    #[test_case]
+    fn path_canonicalization_prevents_traversal_above_root() {
+        let resolve = |cwd: &str, path: &str| -> Result<alloc::string::String, u64> {
+            let mut buf = [0u8; MAX_SYSCALL_PATH];
+            let len = resolve_path_against_cwd(cwd, path, &mut buf)?;
+            Ok(alloc::string::String::from(
+                core::str::from_utf8(&buf[..len]).expect("valid utf8"),
+            ))
+        };
+
+        assert_eq!(resolve("/", "..").as_deref(), Ok("/"));
+        assert_eq!(resolve("/", "../..").as_deref(), Ok("/"));
+        assert_eq!(resolve("/", "../../../../etc/passwd").as_deref(), Ok("/etc/passwd"));
+        assert_eq!(resolve("/home/user", "../..").as_deref(), Ok("/"));
+        assert_eq!(resolve("/home/user", "../../../bin/sh").as_deref(), Ok("/bin/sh"));
+        assert_eq!(resolve("/home/user", "../docs/./note.txt").as_deref(), Ok("/home/docs/note.txt"));
+        assert_eq!(resolve("/home/user", "/a/b/../../../c").as_deref(), Ok("/c"));
+        assert_eq!(resolve("/a/../../../b", "../c").as_deref(), Ok("/c"));
+        assert_eq!(resolve("/", "//a///./b//../c").as_deref(), Ok("/a/c"));
+        assert_eq!(resolve("/home", "a\0b"), Err(SYS_ERR_EINVAL));
+        assert_eq!(resolve("/\0", "a"), Err(SYS_ERR_EINVAL));
     }
 }

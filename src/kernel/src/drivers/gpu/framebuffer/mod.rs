@@ -85,21 +85,6 @@ impl FramebufferInfo {
         let stride = boot_info.framebuffer_pixels_per_scan_line as usize * bytes_per_pixel;
         let size = stride * height;
 
-        match crate::mm::map_framebuffer_write_combining(boot_info.framebuffer_base, size) {
-            Ok(true) => {
-                crate::serial_println!("[OK] GOP framebuffer mapped as write-combining");
-            }
-            Ok(false) => {
-                crate::serial_println!("[INFO] GOP framebuffer retains its firmware cache mapping");
-            }
-            Err(error) => {
-                crate::serial_println!(
-                    "[WARN] GOP framebuffer write-combining mapping unavailable: {:?}",
-                    error
-                );
-            }
-        }
-
         let buffer =
             unsafe { FramebufferBuffer::new(boot_info.framebuffer_base as *mut u8, size)? };
 

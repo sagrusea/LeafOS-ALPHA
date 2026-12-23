@@ -35,13 +35,15 @@ fn dequeue_key() -> Option<u8> {
 }
 
 pub fn run_primary_shell_task() {
+    let mut reason_buf = [0u8; 160];
+    let mut reason_len = 0usize;
     let shell = crate::user_program::launch_from_ext2_with_arguments("/apps/shell.app", &[])
         .or_else(|ext2_error| {
             crate::serial_println!(
                 "[WARN] Could not start /apps/shell.app from ext2: {:?}; trying initrd",
                 ext2_error
             );
-            crate::user_program::launch_with_arguments("/apps/shell.app", &[])
+            crate::user_program::launch_with_arguments("apps/shell.app", &[])
         });
     match shell {
         Ok(task) => match crate::tasking::scheduler::wait_for_child(Some(task)) {
@@ -51,12 +53,14 @@ pub fn run_primary_shell_task() {
                     "[WARN] Ring 3 shell exited during startup with status {:?}; starting rescue shell",
                     status
                 );
+                reason_len = format_into(&mut reason_buf, format_args!("shell exited: {:?}", status));
             }
             Err(error) => {
                 crate::serial_println!(
                     "[WARN] Could not supervise the Ring 3 shell: {:?}; starting rescue shell",
                     error
                 );
+                reason_len = format_into(&mut reason_buf, format_args!("supervise err: {:?}", error));
             }
         },
         Err(error) => {
@@ -64,17 +68,42 @@ pub fn run_primary_shell_task() {
                 "[WARN] Could not start /apps/shell.app: {:?}; starting rescue shell",
                 error
             );
+            reason_len = format_into(&mut reason_buf, format_args!("launch err: {:?}", error));
         }
     }
-    run_rescue_shell()
+    run_rescue_shell(&reason_buf[..reason_len])
 }
 
-fn run_rescue_shell() -> ! {
+fn format_into(buf: &mut [u8], args: core::fmt::Arguments<'_>) -> usize {
+    struct SliceWriter<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+    impl core::fmt::Write for SliceWriter<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.pos);
+            let n = bytes.len().min(avail);
+            self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+            self.pos += n;
+            Ok(())
+        }
+    }
+    let mut w = SliceWriter { buf, pos: 0 };
+    let _ = core::fmt::write(&mut w, args);
+    w.pos
+}
+
+fn run_rescue_shell(reason: &[u8]) -> ! {
     let owner = crate::tasking::scheduler::current_task_id()
         .map(|task| task.get())
         .unwrap_or(0);
     let has_gui =
         crate::framebuffer::is_initialized() && crate::gui::open_terminal_window(owner).is_some();
+    if !reason.is_empty() {
+        rescue_write(owner, has_gui, b"\n[WARN] ");
+        rescue_write(owner, has_gui, reason);
+    }
     rescue_write(
         owner,
         has_gui,

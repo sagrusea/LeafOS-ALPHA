@@ -13,6 +13,7 @@ use x86::io::{outl, outw};
 pub mod arch;
 pub mod boot;
 pub mod console;
+pub mod devices;
 pub mod drivers;
 pub mod fs;
 pub mod gui;
@@ -97,12 +98,45 @@ pub fn exit_qemu(exit_code: QemuExitCode) {
 
 pub fn shutdown() -> ! {
     x86_64::instructions::interrupts::disable();
+    gui::shutdown::render(gui::shutdown::ShutdownPhase::SyncingDisks, true);
+
+    serial_println!("[INFO] Flushing dirty ext2/ATA disk buffers before shutdown");
+    if fs::ext2::is_initialized() {
+        match fs::ext2::sync() {
+            Ok(()) => {
+                serial_println!("[OK] Flushed ext2 and ATA write caches");
+            }
+            Err(error) => {
+                serial_println!("[WARN] ext2 sync failed during shutdown: {:?}", error);
+            }
+        }
+    } else {
+        match devices::block::flush() {
+            Ok(()) => {
+                serial_println!("[OK] Flushed block device write cache");
+            }
+            Err(devices::block::BlockError::NoDevice) => {
+                serial_println!("[INFO] No block device present for shutdown flush");
+            }
+            Err(error) => {
+                serial_println!("[WARN] Block device flush failed during shutdown: {:?}", error);
+            }
+        }
+    }
+
+    gui::shutdown::render(gui::shutdown::ShutdownPhase::PoweringOff, false);
+    for _ in 0..8_000_000u32 {
+        core::hint::spin_loop();
+    }
+
     serial_println!("[INFO] Requesting ACPI S5 shutdown");
     unsafe {
         outw(0x604, 0x3400);
         outw(0xb004, 0x2000);
         outw(0x4004, 0x3400);
     }
+
+    gui::shutdown::render(gui::shutdown::ShutdownPhase::Halted, false);
     hlt_loop()
 }
 

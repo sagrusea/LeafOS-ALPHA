@@ -1,4 +1,4 @@
-use super::compositor::WallpaperPreset;
+use super::wallpaper_manager::WallpaperPreset;
 use super::events::EventQueue;
 use super::widgets::{TerminalBuffer, TerminalKeyBuffer, WindowRect, WindowText};
 use super::{

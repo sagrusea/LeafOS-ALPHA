@@ -179,16 +179,17 @@ unsafe impl GlobalAlloc for KernelAllocator {
                 return allocation.as_ptr();
             }
 
-            let (minimum_total_pages, target_total_pages) = match growth_pages_for_layout(layout) {
-                Some(pages) => pages,
-                None => return ptr::null_mut(),
-            };
+            let (minimum_request_pages, target_request_pages) =
+                match growth_pages_for_layout(layout) {
+                    Some(pages) => pages,
+                    None => return ptr::null_mut(),
+                };
             // Bound work for oversized requests before mapping anything. The
             // target includes alignment slack; the minimum is a hard lower bound.
-            if target_total_pages > PML4_SLOT_PAGES {
+            if target_request_pages > PML4_SLOT_PAGES {
                 return ptr::null_mut();
             }
-            let minimum_additional_pages = minimum_total_pages.saturating_sub(state.mapped_pages);
+            let minimum_additional_pages = minimum_request_pages.saturating_sub(state.mapped_pages);
             if minimum_additional_pages != 0 {
                 let required_frames = match required_frames_for_growth(
                     state.mapped_pages,
@@ -208,6 +209,10 @@ unsafe impl GlobalAlloc for KernelAllocator {
             }
 
             let initial_mapped_pages = state.mapped_pages;
+            let target_total_pages = match initial_mapped_pages.checked_add(target_request_pages) {
+                Some(pages) => pages.min(PML4_SLOT_PAGES),
+                None => return ptr::null_mut(),
+            };
             let target_requires_growth = target_total_pages > initial_mapped_pages;
             loop {
                 if grow(state, target_total_pages).is_err() {
@@ -217,10 +222,9 @@ unsafe impl GlobalAlloc for KernelAllocator {
                     return allocation.as_ptr();
                 }
                 // A request that triggered growth beyond the existing extent has
-                // already received its conservative size/alignment allowance.
-                // If it still cannot fit, stop instead of expanding by 1 MiB
-                // forever on every retry. Small requests against a fragmented
-                // existing heap may continue to trigger bounded growth.
+                // already received its conservative size/alignment allowance on
+                // top of the previously mapped pages. If it still cannot fit,
+                // stop instead of expanding by 1 MiB forever on every retry.
                 if target_requires_growth && state.mapped_pages >= target_total_pages {
                     return ptr::null_mut();
                 }

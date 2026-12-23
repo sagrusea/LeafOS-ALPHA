@@ -2159,6 +2159,8 @@ mod tests {
                 exit_code: None,
                 is_idle: false,
                 is_user: false,
+                uid: crate::scheduler::ROOT_UID,
+                capabilities: crate::scheduler::CAP_ALL,
                 name: [0; crate::scheduler::TASK_NAME_LENGTH],
             })
         };

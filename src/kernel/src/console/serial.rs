@@ -2,20 +2,17 @@ use crate::sync::Lazy;
 use crate::sync::Mutex;
 use uart_16550::{Config, Uart16550Tty, backend::PioBackend};
 
-pub static SERIAL1: Lazy<Mutex<Uart16550Tty<PioBackend>>> = Lazy::new(|| {
-    Mutex::new(unsafe {
-        Uart16550Tty::new_port(0x3F8, Config::default()).expect("failed to initialize UART")
-    })
+pub static SERIAL1: Lazy<Mutex<Option<Uart16550Tty<PioBackend>>>> = Lazy::new(|| {
+    Mutex::new(unsafe { Uart16550Tty::new_port(0x3F8, Config::default()).ok() })
 });
 
 #[doc(hidden)]
 pub fn _print(args: ::core::fmt::Arguments) {
     use core::fmt::Write;
     x86_64::instructions::interrupts::without_interrupts(|| {
-        SERIAL1
-            .lock()
-            .write_fmt(args)
-            .expect("Printing to serial failed");
+        if let Some(serial) = SERIAL1.lock().as_mut() {
+            let _ = serial.write_fmt(args);
+        }
     });
 }
 
@@ -24,16 +21,17 @@ pub fn _print(args: ::core::fmt::Arguments) {
 pub fn write_bytes(bytes: &[u8]) {
     use core::fmt::Write;
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut serial = SERIAL1.lock();
+        let mut guard = SERIAL1.lock();
+        let Some(serial) = guard.as_mut() else {
+            return;
+        };
         for byte in bytes.iter().copied() {
             let character = if byte.is_ascii() {
                 char::from(byte)
             } else {
                 '?'
             };
-            serial
-                .write_char(character)
-                .expect("Printing to serial failed");
+            let _ = serial.write_char(character);
         }
     });
 }

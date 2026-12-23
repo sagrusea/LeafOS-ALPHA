@@ -117,7 +117,7 @@ Using `leafos_fd_write(LEAFOS_STDOUT, ...)` instead of `leafos_write(...)` ensur
 
 ### Reading files and directories
 
-- `leafos_open(path, path_length, LEAFOS_O_RDONLY)` opens an ext2 file for reading and returns a descriptor. Read it with `leafos_fd_read` and reposition it with `leafos_seek(fd, offset, LEAFOS_SEEK_SET | LEAFOS_SEEK_CUR | LEAFOS_SEEK_END)`.
+- `leafos_open(path, path_length, LEAFOS_O_RDONLY)` opens an ext2 file for reading and returns a descriptor. Read it with `leafos_fd_read` and reposition it with `leafos_seek(fd, offset, LEAFOS_SEEK_SET | LEAFOS_SEEK_CUR | LEAFOS_SEEK_END)`. Pass `LEAFOS_O_WRONLY` or `LEAFOS_O_RDWR` (optionally combined with `LEAFOS_O_CREAT` and `LEAFOS_O_TRUNC`) to open a seekable descriptor that also supports `leafos_fd_write`.
 - `leafos_read_file(path, path_length, buffer, capacity)` reads up to `4096` bytes in one call without managing a descriptor.
 - `leafos_list_dir(path, path_length, buffer, capacity)` writes newline-separated `<size> <name>` entries (directories end with `/`).
 - `leafos_mkdir` and `leafos_remove(path, path_length, kind)` (`0` = file, `1` = empty directory) modify the ext2 data disk.
@@ -356,7 +356,7 @@ All declarations live in `userland/leafos.h`. Negative return values use negativ
 
 ### Filesystem (ext2 data disk)
 
-- `leafos_open(path, path_len, LEAFOS_O_RDONLY)` / `leafos_seek(fd, offset, whence)` — Open a file for reading and reposition its offset (`LEAFOS_SEEK_SET`, `LEAFOS_SEEK_CUR`, `LEAFOS_SEEK_END`).
+- `leafos_open(path, path_len, LEAFOS_O_RDONLY | LEAFOS_O_WRONLY | LEAFOS_O_RDWR | LEAFOS_O_CREAT | LEAFOS_O_TRUNC)` / `leafos_seek(fd, offset, whence)` — Open a file and reposition its offset (`LEAFOS_SEEK_SET`, `LEAFOS_SEEK_CUR`, `LEAFOS_SEEK_END`).
 - `leafos_read_file(path, path_len, buffer, capacity)`
 - `leafos_write_file(path, path_len, buffer, length)`
 - `leafos_list_dir(path, path_len, buffer, capacity)`

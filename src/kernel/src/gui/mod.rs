@@ -9,6 +9,8 @@ mod events;
 pub mod fonts;
 pub mod lockscreen;
 mod renderer;
+pub mod shutdown;
+mod wallpaper_manager;
 mod widgets;
 mod window_manager;
 
@@ -1196,11 +1198,12 @@ mod tests {
     #[test_case]
     fn live_clock_formats_ticks_as_twenty_four_hour_time() {
         let mut clock = [0; 8];
-        renderer::format_clock(&mut clock, 12_345);
+        renderer::format_clock_seconds(&mut clock, 123);
         assert_eq!(&clock, b"00:02:03");
-        renderer::format_clock(&mut clock, 24 * 60 * 60 * crate::timer::TICKS_PER_SECOND);
+        renderer::format_clock_seconds(&mut clock, 24 * 60 * 60);
         assert_eq!(&clock, b"00:00:00");
     }
+
 
     #[test_case]
     fn terminal_key_buffer_queues_shortcuts_atomically() {

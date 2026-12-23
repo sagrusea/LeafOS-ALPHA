@@ -14,9 +14,12 @@ pub const RAW_PROGRAM_MAX_SIZE: usize = 64 * 1024;
 const APP_MAGIC: &[u8; 8] = b"LEAFAPP\0";
 const APP_VERSION: u16 = 1;
 const APP_HEADER_SIZE: usize = 48;
-const APP_MAX_MEMORY_SIZE: usize = 64 * 1024;
+const APP_MAX_MEMORY_SIZE: usize = 128 * 1024;
 pub const MAX_PROGRAM_ARGUMENTS: usize = 16;
 pub const MAX_PROGRAM_ARGUMENT_BYTES: usize = 1024;
+pub const MAX_PROGRAM_ENV_VARS: usize = 16;
+pub const MAX_PROGRAM_ENV_BYTES: usize = 1024;
+pub const DEFAULT_ENV: &[&str] = &["PATH=/apps:/", "TMPDIR=/tmp", "CPATH=/include"];
 pub const USER_STACK_SIZE: usize = 32 * 1024;
 pub const USER_STACK_SIZE_MIN: usize = 4 * 1024;      // 4 KiB minimum
 pub const USER_STACK_SIZE_MAX: usize = 1024 * 1024;   // 1 MiB maximum
@@ -53,6 +56,7 @@ pub struct LoadedProgram {
     stack: VirtAddr,
     argument_count: u64,
     argument_vector: VirtAddr,
+    environment_vector: VirtAddr,
     data_start: Option<VirtAddr>,
     name: [u8; scheduler::TASK_NAME_LENGTH],
     user_stack_size: usize,
@@ -84,13 +88,14 @@ impl LoadedProgram {
         fd_mappings: &[scheduler::FdMapping],
         fd_closes: &[usize],
     ) -> Result<TaskId, ProgramError> {
-        scheduler::spawn_user_with_name_and_arguments_and_fds(
+        scheduler::spawn_user_with_name_and_arguments_and_env_and_fds(
             self.name,
             self.address_space,
             self.entry,
             self.stack,
             self.argument_count,
             self.argument_vector,
+            self.environment_vector,
             fd_mappings,
             fd_closes,
             self.user_stack_size,
@@ -154,13 +159,16 @@ pub fn load_from_ext2_with_arguments_and_stack(
     } else {
         return Err(ProgramError::InvalidExtension);
     };
-    let image = crate::fs::ext2::read_file_vec(path, max_size)
-        .map_err(|error| match error {
-            crate::fs::ext2::Ext2Error::FileTooLarge => ProgramError::ImageTooLarge,
-            error => ProgramError::Ext2(error),
-        })?
-        .ok_or(ProgramError::FileNotFound)?;
-    load_image(path, &image, arguments, user_stack_size)
+    match crate::fs::ext2::read_file_vec(path, max_size) {
+        Ok(Some(image)) => load_image(path, &image, arguments, user_stack_size),
+        Ok(None) | Err(_) => {
+            let rel = path.trim_start_matches('/');
+            if let Ok(Some(image)) = crate::fs::read_file(rel) {
+                return load_image(path, image, arguments, user_stack_size);
+            }
+            Err(ProgramError::FileNotFound)
+        }
+    }
 }
 
 fn load_image(path: &str, image: &[u8], arguments: &[&str], user_stack_size: usize) -> Result<LoadedProgram, ProgramError> {
@@ -344,6 +352,130 @@ fn load_raw_image(
     load_segments(image, &[], 0, 0, path, arguments, user_stack_size)
 }
 
+fn build_argument_and_env_vector(
+    path: &str,
+    arguments: &[&str],
+    env: &[&str],
+) -> Result<(Vec<u8>, u64, u64), ProgramError> {
+    if arguments.len() > MAX_PROGRAM_ARGUMENTS
+        || env.len() > MAX_PROGRAM_ENV_VARS
+        || path.as_bytes().contains(&0)
+        || arguments
+            .iter()
+            .any(|argument| argument.as_bytes().contains(&0))
+        || env.iter().any(|entry| entry.as_bytes().contains(&0))
+    {
+        return Err(ProgramError::InvalidArguments);
+    }
+    let argument_count = arguments
+        .len()
+        .checked_add(1)
+        .ok_or(ProgramError::InvalidArguments)?;
+    let arg_pointer_bytes = argument_count
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(core::mem::size_of::<u64>()))
+        .ok_or(ProgramError::InvalidArguments)?;
+    let env_pointer_bytes = env
+        .len()
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(core::mem::size_of::<u64>()))
+        .ok_or(ProgramError::InvalidArguments)?;
+    let arg_strings_bytes = arguments
+        .iter()
+        .try_fold(
+            path.len()
+                .checked_add(1)
+                .ok_or(ProgramError::InvalidArguments)?,
+            |total, argument| total.checked_add(argument.len())?.checked_add(1),
+        )
+        .ok_or(ProgramError::InvalidArguments)?;
+    if arg_strings_bytes > MAX_PROGRAM_ARGUMENT_BYTES {
+        return Err(ProgramError::InvalidArguments);
+    }
+    let env_strings_bytes = env
+        .iter()
+        .try_fold(0usize, |total, entry| {
+            total.checked_add(entry.len())?.checked_add(1)
+        })
+        .ok_or(ProgramError::InvalidArguments)?;
+    if env_strings_bytes > MAX_PROGRAM_ENV_BYTES {
+        return Err(ProgramError::InvalidArguments);
+    }
+    let pointer_bytes = arg_pointer_bytes
+        .checked_add(env_pointer_bytes)
+        .ok_or(ProgramError::InvalidArguments)?;
+    let strings_bytes = arg_strings_bytes
+        .checked_add(env_strings_bytes)
+        .ok_or(ProgramError::InvalidArguments)?;
+    let unaligned_size = pointer_bytes
+        .checked_add(strings_bytes)
+        .ok_or(ProgramError::InvalidArguments)?;
+    let total_size = unaligned_size
+        .checked_add(7)
+        .map(|size| size & !7)
+        .ok_or(ProgramError::InvalidArguments)?;
+    if total_size > USER_STACK_SIZE {
+        return Err(ProgramError::InvalidArguments);
+    }
+
+    let stack_start = USER_STACK_TOP
+        .checked_sub(USER_STACK_ARGUMENT_RESERVE)
+        .and_then(|address| address.checked_sub(total_size as u64))
+        .ok_or(ProgramError::InvalidArguments)?;
+    let mut stack_data = Vec::new();
+    stack_data
+        .try_reserve_exact(total_size)
+        .map_err(|_| ProgramError::InvalidArguments)?;
+    stack_data.resize(total_size, 0);
+
+    let mut string_offset = pointer_bytes;
+    for (index, argument) in core::iter::once(path)
+        .chain(arguments.iter().copied())
+        .enumerate()
+    {
+        let string_address = stack_start
+            .checked_add(string_offset as u64)
+            .ok_or(ProgramError::InvalidArguments)?;
+        let pointer_offset = index
+            .checked_mul(core::mem::size_of::<u64>())
+            .ok_or(ProgramError::InvalidArguments)?;
+        stack_data[pointer_offset..pointer_offset + 8]
+            .copy_from_slice(&string_address.to_le_bytes());
+        let string_end = string_offset
+            .checked_add(argument.len())
+            .ok_or(ProgramError::InvalidArguments)?;
+        stack_data[string_offset..string_end].copy_from_slice(argument.as_bytes());
+        string_offset = string_end + 1;
+    }
+
+    for (index, entry) in env.iter().copied().enumerate() {
+        let string_address = stack_start
+            .checked_add(string_offset as u64)
+            .ok_or(ProgramError::InvalidArguments)?;
+        let pointer_offset = arg_pointer_bytes
+            .checked_add(
+                index
+                    .checked_mul(core::mem::size_of::<u64>())
+                    .ok_or(ProgramError::InvalidArguments)?,
+            )
+            .ok_or(ProgramError::InvalidArguments)?;
+        stack_data[pointer_offset..pointer_offset + 8]
+            .copy_from_slice(&string_address.to_le_bytes());
+        let string_end = string_offset
+            .checked_add(entry.len())
+            .ok_or(ProgramError::InvalidArguments)?;
+        stack_data[string_offset..string_end].copy_from_slice(entry.as_bytes());
+        string_offset = string_end + 1;
+    }
+
+    Ok((
+        stack_data,
+        u64::try_from(argument_count).map_err(|_| ProgramError::InvalidArguments)?,
+        arg_pointer_bytes as u64,
+    ))
+}
+
+#[cfg(test)]
 fn build_argument_vector(path: &str, arguments: &[&str]) -> Result<(Vec<u8>, u64), ProgramError> {
     if arguments.len() > MAX_PROGRAM_ARGUMENTS
         || path.as_bytes().contains(&0)
@@ -476,11 +608,18 @@ fn load_segments(
     if data_end > stack_start.saturating_sub(PAGE_SIZE) {
         return Err(ProgramError::ImageTooLarge);
     }
-    let (argument_data, argument_count) = build_argument_vector(path, arguments)?;
+    let (argument_data, argument_count, env_offset) =
+        build_argument_and_env_vector(path, arguments, DEFAULT_ENV)?;
     let argument_vector = VirtAddr::new(
         USER_STACK_TOP
             .checked_sub(USER_STACK_ARGUMENT_RESERVE)
             .and_then(|address| address.checked_sub(argument_data.len() as u64))
+            .ok_or(ProgramError::InvalidArguments)?,
+    );
+    let environment_vector = VirtAddr::new(
+        argument_vector
+            .as_u64()
+            .checked_add(env_offset)
             .ok_or(ProgramError::InvalidArguments)?,
     );
 
@@ -565,6 +704,7 @@ fn load_segments(
             stack: VirtAddr::new(USER_STACK_TOP),
             argument_count,
             argument_vector,
+            environment_vector,
             data_start: (data_page_count != 0).then_some(VirtAddr::new(data_start)),
             name: [0; scheduler::TASK_NAME_LENGTH],
             user_stack_size,

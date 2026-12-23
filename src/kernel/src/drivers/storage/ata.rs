@@ -1,3 +1,4 @@
+use crate::devices::block::{BlockDevice, BlockError};
 use crate::sync::Mutex;
 use x86_64::instructions::{interrupts, port::Port};
 
@@ -22,6 +23,38 @@ const MAX_LBA28: u32 = 0x0fff_ffff;
 const WAIT_LIMIT: usize = 1_000_000;
 
 static CHANNEL_LOCK: Mutex<()> = Mutex::new(());
+static ATA_DEVICE: AtaDevice = AtaDevice;
+
+pub struct AtaDevice;
+
+impl From<AtaError> for BlockError {
+    fn from(error: AtaError) -> Self {
+        match error {
+            AtaError::InvalidRequest => BlockError::InvalidRequest,
+            AtaError::NoDevice => BlockError::NoDevice,
+            AtaError::Timeout => BlockError::Timeout,
+            AtaError::Device => BlockError::Device,
+        }
+    }
+}
+
+impl BlockDevice for AtaDevice {
+    fn read_sectors(&self, lba: u32, count: u8, output: &mut [u8]) -> Result<(), BlockError> {
+        read_sectors(lba, count, output).map_err(BlockError::from)
+    }
+
+    fn write_sectors(&self, lba: u32, count: u8, input: &[u8]) -> Result<(), BlockError> {
+        write_sectors(lba, count, input).map_err(BlockError::from)
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        cache_flush().map_err(BlockError::from)
+    }
+}
+
+pub fn register() {
+    crate::devices::partition::register_with_gpt_fallback(&ATA_DEVICE, "LEAFOS-EXT2");
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtaError {
@@ -174,6 +207,26 @@ pub fn write_sectors(lba: u32, count: u8, input: &[u8]) -> Result<(), AtaError> 
     interrupts::without_interrupts(|| {
         let _guard = CHANNEL_LOCK.lock();
         write_sectors_locked(lba, count, input)
+    })
+}
+
+pub fn cache_flush() -> Result<(), AtaError> {
+    interrupts::without_interrupts(|| {
+        let _guard = CHANNEL_LOCK.lock();
+        let mut drive_head = Port::<u8>::new(DRIVE_HEAD);
+        let mut status_command = Port::<u8>::new(STATUS_COMMAND);
+        let mut alt_status = Port::<u8>::new(ALT_STATUS_CONTROL);
+        unsafe {
+            drive_head.write(0xf0);
+        }
+        delay_400ns(&mut alt_status);
+        wait_not_busy(&mut status_command)?;
+        unsafe {
+            status_command.write(CACHE_FLUSH);
+        }
+        delay_400ns(&mut alt_status);
+        wait_not_busy(&mut status_command)?;
+        Ok(())
     })
 }
 

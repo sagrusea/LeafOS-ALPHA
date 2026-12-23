@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "test-hooks")]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::drivers::ata::{self, AtaError};
+use crate::devices::block::{self, BlockError};
 
 const SUPERBLOCK_OFFSET: u32 = 1024;
 const SUPERBLOCK_SIZE: usize = 1024;
@@ -22,7 +22,7 @@ const FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ext2Error {
-    Disk(AtaError),
+    Disk(BlockError),
     InvalidFilesystem,
     InvalidPath,
     NotFound,
@@ -34,6 +34,50 @@ pub enum Ext2Error {
     RecoveryFailed,
     UnsupportedFeature,
     NotInitialized,
+    PermissionDenied,
+}
+
+pub const PERM_READ: u8 = 4;
+pub const PERM_WRITE: u8 = 2;
+pub const PERM_EXEC: u8 = 1;
+
+fn caller_uid() -> u32 {
+    if crate::tasking::scheduler::current_task_id().is_none() {
+        crate::tasking::scheduler::ROOT_UID
+    } else {
+        crate::tasking::scheduler::current_uid()
+    }
+}
+
+fn current_umask() -> u16 {
+    if crate::tasking::scheduler::current_task_id().is_none() {
+        0o022
+    } else {
+        crate::tasking::scheduler::current_umask()
+    }
+}
+
+/// Evaluate POSIX owner/other permission bits against `caller_uid`.
+/// Root (`uid == 0`) bypasses permission checks.
+pub fn check_inode_permission(mode: u16, inode_uid: u16, caller_uid: u32, requested: u8) -> bool {
+    if caller_uid == crate::tasking::scheduler::ROOT_UID {
+        return true;
+    }
+    let req = u16::from(requested & 0o7);
+    let granted = if caller_uid == u32::from(inode_uid) {
+        (mode >> 6) & 0o7
+    } else {
+        mode & 0o7
+    };
+    (granted & req) == req
+}
+
+fn require_inode_permission(inode: Inode, requested: u8) -> Result<(), Ext2Error> {
+    if check_inode_permission(inode.mode, inode.uid, caller_uid(), requested) {
+        Ok(())
+    } else {
+        Err(Ext2Error::PermissionDenied)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +96,8 @@ struct Metadata {
 #[derive(Clone, Copy)]
 struct Inode {
     mode: u16,
+    uid: u16,
+    _gid: u16,
     links: u16,
     size: u64,
     allocated_blocks_512: u32,
@@ -135,7 +181,7 @@ fn read_block(metadata: Metadata, block: u32, output: &mut [u8]) -> Result<(), E
     let lba = block
         .checked_mul(u32::from(sectors))
         .ok_or(Ext2Error::InvalidFilesystem)?;
-    ata::read_sectors(lba, sectors, &mut output[..length]).map_err(Ext2Error::Disk)
+    block::read_sectors(lba, sectors, &mut output[..length]).map_err(Ext2Error::Disk)
 }
 
 fn write_block(metadata: Metadata, block: u32, input: &[u8]) -> Result<(), Ext2Error> {
@@ -144,14 +190,14 @@ fn write_block(metadata: Metadata, block: u32, input: &[u8]) -> Result<(), Ext2E
     }
     #[cfg(feature = "test-hooks")]
     if fail_test_write() {
-        return Err(Ext2Error::Disk(AtaError::Device));
+        return Err(Ext2Error::Disk(BlockError::Device));
     }
     let length = metadata.block_size;
     let sectors = disk_block_size(length)?;
     let lba = block
         .checked_mul(u32::from(sectors))
         .ok_or(Ext2Error::InvalidFilesystem)?;
-    ata::write_sectors(lba, sectors, &input[..length]).map_err(Ext2Error::Disk)
+    block::write_sectors(lba, sectors, &input[..length]).map_err(Ext2Error::Disk)
 }
 
 #[cfg(feature = "test-hooks")]
@@ -185,7 +231,7 @@ pub fn fail_next_write_after(successful_writes: usize) {
 fn mount() -> Result<Metadata, Ext2Error> {
     let mut superblock = [0; SUPERBLOCK_SIZE];
     let superblock_lba = SUPERBLOCK_OFFSET / 512;
-    ata::read_sectors(superblock_lba, 2, &mut superblock).map_err(Ext2Error::Disk)?;
+    block::read_sectors(superblock_lba, 2, &mut superblock).map_err(Ext2Error::Disk)?;
 
     if le16(&superblock, 56) != 0xef53 {
         return Err(Ext2Error::InvalidFilesystem);
@@ -408,6 +454,8 @@ fn read_inode(metadata: Metadata, inode_number: u32) -> Result<Inode, Ext2Error>
     }
     Ok(Inode {
         mode: le16(raw, 0),
+        uid: le16(raw, 2),
+        _gid: le16(raw, 24),
         links: le16(raw, 26),
         size,
         allocated_blocks_512: le32(raw, 28),
@@ -618,6 +666,8 @@ fn write_inode_fields(
     let inode = &mut block[within_block..within_block + metadata.inode_size];
     if is_new {
         inode.fill(0);
+        let owner_uid = caller_uid().min(u16::MAX as u32) as u16;
+        inode[2..4].copy_from_slice(&owner_uid.to_le_bytes());
     }
     inode[0..2].copy_from_slice(&mode.to_le_bytes());
     inode[4..8].copy_from_slice(&size.to_le_bytes());
@@ -860,6 +910,15 @@ fn remove_directory_entry(
     directory: Inode,
     name: &[u8],
 ) -> Result<(), Ext2Error> {
+    remove_directory_entry_tx(metadata, directory, name, None)
+}
+
+fn remove_directory_entry_tx(
+    metadata: Metadata,
+    directory: Inode,
+    name: &[u8],
+    transaction: Option<&mut BlockTransaction>,
+) -> Result<(), Ext2Error> {
     if directory.mode & 0xf000 != 0x4000
         || inode_block_count(metadata, directory)? != 1
         || directory.blocks[0] == 0
@@ -903,7 +962,10 @@ fn remove_directory_entry(
                 block[offset + 7] = 0;
                 block[offset + 8..offset + record_len].fill(0);
             }
-            return write_block(metadata, directory.blocks[0], &block);
+            return match transaction {
+                Some(transaction) => transaction.write(metadata, directory.blocks[0], &block),
+                None => write_block(metadata, directory.blocks[0], &block),
+            };
         }
         previous_offset = Some(offset);
         offset += record_len;
@@ -1110,6 +1172,15 @@ fn update_directory_link_count(
     inode_number: u32,
     increase: bool,
 ) -> Result<(), Ext2Error> {
+    update_directory_link_count_tx(metadata, inode_number, increase, None)
+}
+
+fn update_directory_link_count_tx(
+    metadata: Metadata,
+    inode_number: u32,
+    increase: bool,
+    transaction: Option<&mut BlockTransaction>,
+) -> Result<(), Ext2Error> {
     let root = read_inode(metadata, inode_number)?;
     let links = if increase {
         root.links.checked_add(1)
@@ -1128,8 +1199,49 @@ fn update_directory_link_count(
         root.double_indirect,
         root.allocated_blocks_512,
         false,
-        None,
+        transaction,
     )
+}
+
+fn update_dotdot_entry(
+    metadata: Metadata,
+    directory: Inode,
+    new_parent_number: u32,
+    transaction: &mut BlockTransaction,
+) -> Result<(), Ext2Error> {
+    if directory.mode & 0xf000 != 0x4000
+        || inode_block_count(metadata, directory)? != 1
+        || directory.blocks[0] == 0
+    {
+        return Err(Ext2Error::UnsupportedFeature);
+    }
+    let mut block = zeroed_block();
+    read_block(metadata, directory.blocks[0], &mut block)?;
+    let mut offset = 0;
+    while offset + 8 <= metadata.block_size {
+        let inode = le32(&block, offset);
+        let record_len = usize::from(le16(&block, offset + 4));
+        if record_len < 8
+            || !record_len.is_multiple_of(4)
+            || offset + record_len > metadata.block_size
+        {
+            return Err(Ext2Error::InvalidFilesystem);
+        }
+        let name_len = if metadata.incompat_features & FEATURE_INCOMPAT_FILETYPE != 0 {
+            usize::from(block[offset + 6])
+        } else {
+            usize::from(le16(&block, offset + 6))
+        };
+        if name_len > record_len - 8 {
+            return Err(Ext2Error::InvalidFilesystem);
+        }
+        if inode != 0 && &block[offset + 8..offset + 8 + name_len] == b".." {
+            block[offset..offset + 4].copy_from_slice(&new_parent_number.to_le_bytes());
+            return transaction.write(metadata, directory.blocks[0], &block);
+        }
+        offset += record_len;
+    }
+    Err(Ext2Error::InvalidFilesystem)
 }
 
 fn update_inode_bitmap(
@@ -1227,10 +1339,11 @@ fn create_directory_in(
 
     let mut inode_blocks = [0; DIRECT_BLOCKS];
     inode_blocks[0] = data_block;
+    let dir_mode = 0x4000 | (0o777 & !current_umask());
     write_inode_fields(
         metadata,
         inode_number,
-        0x41ed,
+        dir_mode,
         metadata.block_size as u32,
         2,
         &inode_blocks,
@@ -1305,6 +1418,7 @@ pub fn create_directory(path: &str) -> Result<(), Ext2Error> {
     let _guard = EXT2_WRITE_LOCK.lock();
     let metadata = writable_metadata()?;
     let (parent_number, parent, name) = resolve_parent(metadata, path)?;
+    require_inode_permission(parent, PERM_WRITE)?;
     if find_child(metadata, parent, name)?.is_some() {
         return Err(Ext2Error::AlreadyExists);
     }
@@ -1315,6 +1429,7 @@ pub fn remove_file(path: &str) -> Result<(), Ext2Error> {
     let _guard = EXT2_WRITE_LOCK.lock();
     let metadata = writable_metadata()?;
     let (parent_number, parent, name) = resolve_parent(metadata, path)?;
+    require_inode_permission(parent, PERM_WRITE)?;
     let inode_number = find_child(metadata, parent, name)?.ok_or(Ext2Error::NotFound)?;
     let inode = read_inode(metadata, inode_number)?;
     if inode.mode & 0xf000 != 0x8000 {
@@ -1339,6 +1454,7 @@ pub fn remove_empty_directory(path: &str) -> Result<(), Ext2Error> {
     let _guard = EXT2_WRITE_LOCK.lock();
     let metadata = writable_metadata()?;
     let (parent_number, parent, name) = resolve_parent(metadata, path)?;
+    require_inode_permission(parent, PERM_WRITE)?;
     let inode_number = find_child(metadata, parent, name)?.ok_or(Ext2Error::NotFound)?;
     let inode = read_inode(metadata, inode_number)?;
     if inode.mode & 0xf000 != 0x4000 {
@@ -1388,12 +1504,16 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
             if inode.mode & 0xf000 != 0x8000 {
                 return Err(Ext2Error::InvalidPath);
             }
+            require_inode_permission(inode, PERM_WRITE)?;
             if inode.size > max_file_size as u64 {
                 return Err(Ext2Error::UnsupportedFeature);
             }
             (inode_number, Some(inode))
         }
-        None => (0, None),
+        None => {
+            require_inode_permission(parent, PERM_WRITE)?;
+            (0, None)
+        }
     };
     let new_inode = existing_inode.is_none();
     if new_inode {
@@ -1513,10 +1633,14 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
             Some(&mut transaction),
         )?;
 
+        let file_mode = match existing_inode {
+            Some(inode) => inode.mode,
+            None => 0x8000 | (0o666 & !current_umask()),
+        };
         write_inode_fields(
             metadata,
             allocated_inode,
-            0x81a4,
+            file_mode,
             u32::try_from(contents.len()).map_err(|_| Ext2Error::UnsupportedFeature)?,
             1,
             &direct_blocks,
@@ -1639,6 +1763,178 @@ pub fn directory_exists(path: &str) -> Result<bool, Ext2Error> {
     Ok(lookup(path)?.is_some_and(|inode| inode.mode & 0xf000 == 0x4000))
 }
 
+pub const FILE_TYPE_REGULAR: u64 = 0;
+pub const FILE_TYPE_DIRECTORY: u64 = 1;
+
+/// Return `(size, kind)` for a path, where `kind` is `FILE_TYPE_REGULAR` (0)
+/// or `FILE_TYPE_DIRECTORY` (1).
+pub fn stat(path: &str) -> Result<Option<(u64, u64)>, Ext2Error> {
+    let Some(inode) = lookup(path)? else {
+        return Ok(None);
+    };
+    let kind = match inode.mode & 0xf000 {
+        0x8000 => FILE_TYPE_REGULAR,
+        0x4000 => FILE_TYPE_DIRECTORY,
+        _ => return Err(Ext2Error::UnsupportedFeature),
+    };
+    Ok(Some((inode.size, kind)))
+}
+
+/// Return `(size, kind)` for an open ext2 inode number.
+pub fn stat_by_inode(inode_number: u32) -> Result<(u64, u64), Ext2Error> {
+    let metadata = metadata()?;
+    let inode = read_inode(metadata, inode_number)?;
+    let kind = match inode.mode & 0xf000 {
+        0x8000 => FILE_TYPE_REGULAR,
+        0x4000 => FILE_TYPE_DIRECTORY,
+        _ => return Err(Ext2Error::UnsupportedFeature),
+    };
+    Ok((inode.size, kind))
+}
+
+/// Flush disk write caches for the mounted ext2 device.
+pub fn sync() -> Result<(), Ext2Error> {
+    let _guard = EXT2_WRITE_LOCK.lock();
+    let _ = metadata()?;
+    block::flush().map_err(Ext2Error::Disk)
+}
+
+/// Atomically rename a regular file or directory within the ext2 filesystem.
+/// If `new_path` already exists and both paths are regular files, the target
+/// is replaced atomically.
+pub fn rename(old_path: &str, new_path: &str) -> Result<(), Ext2Error> {
+    let _guard = EXT2_WRITE_LOCK.lock();
+    let metadata = writable_metadata()?;
+    let (old_parent_number, old_parent, old_name) = resolve_parent(metadata, old_path)?;
+    let (new_parent_number, new_parent, new_name) = resolve_parent(metadata, new_path)?;
+    require_inode_permission(old_parent, PERM_WRITE)?;
+    require_inode_permission(new_parent, PERM_WRITE)?;
+    let old_inode_number =
+        find_child(metadata, old_parent, old_name)?.ok_or(Ext2Error::NotFound)?;
+    let old_inode = read_inode(metadata, old_inode_number)?;
+    let is_dir = match old_inode.mode & 0xf000 {
+        0x4000 => true,
+        0x8000 => false,
+        _ => return Err(Ext2Error::InvalidPath),
+    };
+    if old_parent_number == new_parent_number && old_name == new_name {
+        return Ok(());
+    }
+    if is_dir && old_parent_number != new_parent_number {
+        let old_trimmed = old_path.trim_end_matches('/');
+        if let Some(rest) = new_path.strip_prefix(old_trimmed)
+            && rest.starts_with('/')
+        {
+            return Err(Ext2Error::InvalidPath);
+        }
+    }
+
+    let replaced = match find_child(metadata, new_parent, new_name)? {
+        Some(target_inode_number) => {
+            if target_inode_number == old_inode_number {
+                return Ok(());
+            }
+            let target_inode = read_inode(metadata, target_inode_number)?;
+            if is_dir || target_inode.mode & 0xf000 != 0x8000 {
+                return Err(Ext2Error::AlreadyExists);
+            }
+            if target_inode.links != 1 {
+                return Err(Ext2Error::UnsupportedFeature);
+            }
+            let blocks = collect_file_allocations(metadata, target_inode)?;
+            Some((target_inode_number, blocks))
+        }
+        None => None,
+    };
+
+    let file_type = if is_dir { 2 } else { 1 };
+    let mut transaction = BlockTransaction::new();
+    let commit_result = (|| {
+        if replaced.is_some() {
+            remove_directory_entry_tx(metadata, new_parent, new_name, Some(&mut transaction))?;
+        }
+        remove_directory_entry_tx(metadata, old_parent, old_name, Some(&mut transaction))?;
+        add_directory_entry(
+            metadata,
+            new_parent,
+            new_name,
+            old_inode_number,
+            file_type,
+            Some(&mut transaction),
+        )?;
+        if is_dir && old_parent_number != new_parent_number {
+            update_dotdot_entry(metadata, old_inode, new_parent_number, &mut transaction)?;
+            update_directory_link_count_tx(
+                metadata,
+                old_parent_number,
+                false,
+                Some(&mut transaction),
+            )?;
+            update_directory_link_count_tx(
+                metadata,
+                new_parent_number,
+                true,
+                Some(&mut transaction),
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = commit_result {
+        transaction.rollback(metadata)?;
+        return Err(error);
+    }
+
+    if let Some((target_inode_number, target_blocks)) = replaced {
+        let mut cleanup_transaction = BlockTransaction::new();
+        let cleanup_result = (|| {
+            let (
+                block_bitmap_number,
+                inode_bitmap_number,
+                mut descriptor,
+                mut block_bitmap,
+                mut inode_bitmap,
+            ) = read_allocation_tables(metadata)?;
+            update_inode_bitmap(&mut inode_bitmap, target_inode_number, false)?;
+            for &block in &target_blocks {
+                update_block_bitmap(metadata, &mut block_bitmap, block, false)?;
+            }
+            cleanup_transaction.write(metadata, block_bitmap_number, &block_bitmap)?;
+            cleanup_transaction.write(metadata, inode_bitmap_number, &inode_bitmap)?;
+            update_free_counters(
+                metadata,
+                &mut descriptor,
+                i32::try_from(target_blocks.len()).map_err(|_| Ext2Error::InvalidFilesystem)?,
+                1,
+                Some(&mut cleanup_transaction),
+            )?;
+            let empty_blocks = [0; DIRECT_BLOCKS];
+            write_inode_fields(
+                metadata,
+                target_inode_number,
+                0,
+                0,
+                0,
+                &empty_blocks,
+                0,
+                0,
+                0,
+                true,
+                Some(&mut cleanup_transaction),
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = cleanup_result {
+            let cleanup_rollback = cleanup_transaction.rollback(metadata);
+            let commit_rollback = transaction.rollback(metadata);
+            if cleanup_rollback.is_err() || commit_rollback.is_err() {
+                return Err(Ext2Error::RecoveryFailed);
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 pub fn for_each_entry(path: &str, visit: impl FnMut(&str, bool, u64)) -> Result<(), Ext2Error> {
     match lookup(path)? {
         Some(directory) if directory.mode & 0xf000 == 0x4000 => for_each_child(directory, visit),
@@ -1663,8 +1959,9 @@ fn validate_lookup_path(path: &str) -> Result<(), Ext2Error> {
     Ok(())
 }
 
-/// Resolve an existing regular file path to its ext2 inode number for read-only streaming.
-pub fn open_read_only(path: &str) -> Result<u32, Ext2Error> {
+/// Resolve an existing regular file path to its ext2 inode number without
+/// enforcing read permissions (used by `open` before checking requested mode).
+pub(crate) fn open_read_only_unchecked(path: &str) -> Result<u32, Ext2Error> {
     validate_lookup_path(path)?;
     let metadata = metadata()?;
     let inode_number = find_inode_number(metadata, path)?.ok_or(Ext2Error::NotFound)?;
@@ -1674,6 +1971,65 @@ pub fn open_read_only(path: &str) -> Result<u32, Ext2Error> {
     }
     let _ = inode_block_count(metadata, inode)?;
     Ok(inode_number)
+}
+
+/// Resolve an existing regular file path to its ext2 inode number for read-only streaming.
+pub fn open_read_only(path: &str) -> Result<u32, Ext2Error> {
+    let inode_number = open_read_only_unchecked(path)?;
+    let metadata = metadata()?;
+    let inode = read_inode(metadata, inode_number)?;
+    require_inode_permission(inode, PERM_READ)?;
+    Ok(inode_number)
+}
+
+/// Check that the current caller has read permission on `path`.
+pub fn check_read_permission(path: &str) -> Result<(), Ext2Error> {
+    let inode = lookup(path)?.ok_or(Ext2Error::NotFound)?;
+    require_inode_permission(inode, PERM_READ)
+}
+
+/// Check that the current caller has write permission on `path`.
+pub fn check_write_permission(path: &str) -> Result<(), Ext2Error> {
+    let inode = lookup(path)?.ok_or(Ext2Error::NotFound)?;
+    require_inode_permission(inode, PERM_WRITE)
+}
+
+/// Check that the current caller has execute permission on `path`.
+pub fn check_exec_permission(path: &str) -> Result<(), Ext2Error> {
+    let inode = lookup(path)?.ok_or(Ext2Error::NotFound)?;
+    require_inode_permission(inode, PERM_EXEC)
+}
+
+/// Return the raw POSIX mode bits of `path`.
+pub fn inode_mode(path: &str) -> Result<Option<u16>, Ext2Error> {
+    Ok(lookup(path)?.map(|inode| inode.mode))
+}
+
+/// Update the permission bits (`0o7777`) of an ext2 inode.
+/// Only root (`uid == 0`) or the inode owner may change its permissions.
+pub fn chmod(path: &str, mode: u16) -> Result<(), Ext2Error> {
+    let _guard = EXT2_WRITE_LOCK.lock();
+    let metadata = writable_metadata()?;
+    let inode_number = find_inode_number(metadata, path)?.ok_or(Ext2Error::NotFound)?;
+    let inode = read_inode(metadata, inode_number)?;
+    let uid = caller_uid();
+    if uid != crate::tasking::scheduler::ROOT_UID && uid != u32::from(inode.uid) {
+        return Err(Ext2Error::PermissionDenied);
+    }
+    let new_mode = (inode.mode & 0xf000) | (mode & 0o7777);
+    write_inode_fields(
+        metadata,
+        inode_number,
+        new_mode,
+        u32::try_from(inode.size).map_err(|_| Ext2Error::UnsupportedFeature)?,
+        inode.links,
+        &inode.blocks,
+        inode.single_indirect,
+        inode.double_indirect,
+        inode.allocated_blocks_512,
+        false,
+        None,
+    )
 }
 
 /// Return the byte size of an open regular file inode.
@@ -1709,6 +2065,7 @@ pub fn read_file(path: &str, output: &mut [u8]) -> Result<Option<(usize, u64)>, 
     if inode.mode & 0xf000 != 0x8000 {
         return Ok(None);
     }
+    require_inode_permission(inode, PERM_READ)?;
     read_inode_contents(metadata, inode, output).map(Some)
 }
 
@@ -1720,6 +2077,7 @@ pub fn read_file_vec(path: &str, max_size: usize) -> Result<Option<Vec<u8>>, Ext
     if inode.mode & 0xf000 != 0x8000 {
         return Ok(None);
     }
+    require_inode_permission(inode, PERM_READ)?;
     let size = usize::try_from(inode.size).map_err(|_| Ext2Error::UnsupportedFeature)?;
     if size > max_size {
         return Err(Ext2Error::FileTooLarge);

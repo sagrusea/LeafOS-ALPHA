@@ -5,8 +5,6 @@ use crate::tasking::user_program::{USER_STACK_SIZE, USER_STACK_TOP};
 use crate::serial_println;
 use crate::sync::Mutex;
 use crate::tasking::fd::{self, FileDescriptor, MAX_FDS};
-use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use x86_64::VirtAddr;
@@ -14,8 +12,139 @@ use x86_64::VirtAddr;
 pub const PER_CORE_MAX_TASKS: usize = 8;
 pub const MAX_TASKS: usize = PER_CORE_MAX_TASKS * crate::arch::syscall::MAX_CPUS;
 pub const TASK_NAME_LENGTH: usize = 32;
+pub const ROOT_UID: u32 = 0;
+pub const CAP_SYS_BOOT: u64 = 1 << 0;
+pub const CAP_KILL: u64 = 1 << 1;
+pub const CAP_ALL: u64 = u64::MAX;
+pub const DEFAULT_UMASK: u16 = 0o022;
 const KERNEL_STACK_SIZE: usize = 64 * 1024;
+const KERNEL_STACK_GUARD_SIZE: usize = PAGE_SIZE as usize;
+const KERNEL_STACK_PAGES: usize = KERNEL_STACK_SIZE / PAGE_SIZE as usize;
+const KERNEL_STACK_SLOT_STRIDE: usize = KERNEL_STACK_GUARD_SIZE + KERNEL_STACK_SIZE;
+const MAX_KERNEL_STACK_SLOTS: usize = MAX_TASKS + 128;
+const STACK_SLOT_WORDS: usize = MAX_KERNEL_STACK_SLOTS.div_ceil(64);
 const STACK_ALIGNMENT: usize = 16;
+
+static KERNEL_STACK_SLOTS: Mutex<[u64; STACK_SLOT_WORDS]> = Mutex::new([0; STACK_SLOT_WORDS]);
+
+fn allocate_kernel_stack_slot() -> Option<usize> {
+    let mut bitmap = KERNEL_STACK_SLOTS.lock();
+    for (word_index, word) in bitmap.iter_mut().enumerate() {
+        if *word != u64::MAX {
+            let bit = (!*word).trailing_zeros() as usize;
+            let slot = word_index * 64 + bit;
+            if slot < MAX_KERNEL_STACK_SLOTS {
+                *word |= 1u64 << bit;
+                return Some(slot);
+            }
+        }
+    }
+    None
+}
+
+fn free_kernel_stack_slot(slot: usize) {
+    if slot >= MAX_KERNEL_STACK_SLOTS {
+        return;
+    }
+    let mut bitmap = KERNEL_STACK_SLOTS.lock();
+    bitmap[slot / 64] &= !(1u64 << (slot % 64));
+}
+
+/// A 64 KiB kernel task stack mapped into dedicated virtual memory with an
+/// unmapped 4 KiB guard page directly below its base address.
+struct KernelStack {
+    slot: usize,
+    guard_page: VirtAddr,
+    base: VirtAddr,
+}
+
+impl KernelStack {
+    fn allocate() -> Result<Self, SchedulerError> {
+        use x86_64::structures::paging::{Page, PageTableFlags, Size4KiB};
+
+        let slot = allocate_kernel_stack_slot().ok_or(SchedulerError::Full)?;
+        let guard_addr = mm::KERNEL_STACK_REGION_START
+            .checked_add((slot as u64) * (KERNEL_STACK_SLOT_STRIDE as u64))
+            .ok_or_else(|| {
+                free_kernel_stack_slot(slot);
+                SchedulerError::InvalidContext
+            })?;
+        let base_addr = guard_addr
+            .checked_add(KERNEL_STACK_GUARD_SIZE as u64)
+            .ok_or_else(|| {
+                free_kernel_stack_slot(slot);
+                SchedulerError::InvalidContext
+            })?;
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE;
+
+        let map_result = mm::with_manager(|manager| -> Result<(), ()> {
+            let mut mapped_pages = 0usize;
+            for page_index in 0..KERNEL_STACK_PAGES {
+                let page_addr = base_addr + (page_index as u64) * PAGE_SIZE;
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_addr));
+                if unsafe { manager.allocate_and_map(page, flags) }.is_err() {
+                    for rollback_index in (0..mapped_pages).rev() {
+                        let rollback_addr = base_addr + (rollback_index as u64) * PAGE_SIZE;
+                        let rollback_page =
+                            Page::<Size4KiB>::containing_address(VirtAddr::new(rollback_addr));
+                        let _ = unsafe { manager.unmap_and_deallocate(rollback_page) };
+                    }
+                    return Err(());
+                }
+                mapped_pages += 1;
+            }
+            Ok(())
+        });
+
+        match map_result {
+            Ok(Ok(())) => {
+                unsafe {
+                    core::ptr::write_bytes(base_addr as *mut u8, 0, KERNEL_STACK_SIZE);
+                }
+                Ok(Self {
+                    slot,
+                    guard_page: VirtAddr::new(guard_addr),
+                    base: VirtAddr::new(base_addr),
+                })
+            }
+            _ => {
+                free_kernel_stack_slot(slot);
+                Err(SchedulerError::InvalidContext)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn guard_page(&self) -> VirtAddr {
+        self.guard_page
+    }
+
+    fn base(&self) -> VirtAddr {
+        self.base
+    }
+
+    fn top(&self) -> VirtAddr {
+        self.base + KERNEL_STACK_SIZE as u64
+    }
+}
+
+impl Drop for KernelStack {
+    fn drop(&mut self) {
+        use x86_64::structures::paging::{Page, Size4KiB};
+
+        let base_addr = self.base.as_u64();
+        let _ = mm::with_manager(|manager| {
+            for page_index in (0..KERNEL_STACK_PAGES).rev() {
+                let page_addr = base_addr + (page_index as u64) * PAGE_SIZE;
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_addr));
+                let _ = unsafe { manager.unmap_and_deallocate(page) };
+            }
+        });
+        free_kernel_stack_slot(self.slot);
+    }
+}
 
 fn task_name_from_bytes(name: &[u8]) -> [u8; TASK_NAME_LENGTH] {
     let mut output = [0; TASK_NAME_LENGTH];
@@ -62,6 +191,8 @@ pub struct TaskInfo {
     pub exit_code: Option<u64>,
     pub is_idle: bool,
     pub is_user: bool,
+    pub uid: u32,
+    pub capabilities: u64,
     pub name: [u8; TASK_NAME_LENGTH],
 }
 
@@ -154,6 +285,14 @@ const _: () = {
     assert!(core::mem::offset_of!(CpuContext, rflags) == 56);
 };
 
+pub const MAX_CWD_LENGTH: usize = 255;
+
+fn root_cwd() -> ([u8; MAX_CWD_LENGTH], usize) {
+    let mut cwd = [0u8; MAX_CWD_LENGTH];
+    cwd[0] = b'/';
+    (cwd, 1)
+}
+
 struct Task {
     id: TaskId,
     name: [u8; TASK_NAME_LENGTH],
@@ -163,7 +302,7 @@ struct Task {
     context: CpuContext,
     entry: Option<KernelTaskEntry>,
     user: Option<UserTask>,
-    _stack: Option<Box<[u128]>>,
+    _stack: Option<KernelStack>,
     stack_top: Option<VirtAddr>,
     wake_at: Option<u64>,
     is_idle: bool,
@@ -176,6 +315,11 @@ struct Task {
     reaping: bool,
     // `None` is unpinned; `Some(cpu)` is an explicit CPU-affinity constraint.
     cpu_affinity: Option<usize>,
+    uid: u32,
+    capabilities: u64,
+    umask: u16,
+    cwd: [u8; MAX_CWD_LENGTH],
+    cwd_len: usize,
     fds: [Option<FileDescriptor>; MAX_FDS],
 }
 
@@ -347,6 +491,11 @@ impl RunQueue {
         name: [u8; TASK_NAME_LENGTH],
         parent: Option<TaskId>,
         parent_fds: Option<[Option<FileDescriptor>; MAX_FDS]>,
+        parent_cwd: ([u8; MAX_CWD_LENGTH], usize),
+        parent_uid: u32,
+        parent_capabilities: u64,
+        parent_umask: u16,
+        parent_memory_limit: usize,
         fd_mappings: &[FdMapping],
         fd_closes: &[usize],
         user_stack_size: usize,
@@ -378,7 +527,7 @@ impl RunQueue {
                 context,
                 syscall_user_rsp: 0,
                 dynamic_pages: 0,
-                memory_limit: 0,
+                memory_limit: parent_memory_limit,
                 user_stack_size,
                 surfaces: [None; MAX_TASK_SURFACES],
                 next_surface_id: 1,
@@ -395,6 +544,11 @@ impl RunQueue {
             cleanup_pending: false,
             reaping: false,
             cpu_affinity: None,
+            uid: parent_uid,
+            capabilities: parent_capabilities,
+            umask: parent_umask,
+            cwd: parent_cwd.0,
+            cwd_len: parent_cwd.1,
             fds,
         });
         Ok(id)
@@ -421,7 +575,7 @@ impl RunQueue {
         parent: Option<TaskId>,
         entry: Option<KernelTaskEntry>,
         user: Option<UserTask>,
-        stack: Option<Box<[u128]>>,
+        stack: Option<KernelStack>,
         stack_top: Option<VirtAddr>,
     ) -> Result<TaskId, SchedulerError> {
         let slot = self.check_task_capacity()?;
@@ -441,7 +595,7 @@ impl RunQueue {
         parent: Option<TaskId>,
         entry: Option<KernelTaskEntry>,
         user: Option<UserTask>,
-        stack: Option<Box<[u128]>>,
+        stack: Option<KernelStack>,
         stack_top: Option<VirtAddr>,
     ) -> Result<TaskId, SchedulerError> {
         let slot = self.check_task_capacity()?;
@@ -457,7 +611,7 @@ impl RunQueue {
         parent: Option<TaskId>,
         entry: Option<KernelTaskEntry>,
         user: Option<UserTask>,
-        stack: Option<Box<[u128]>>,
+        stack: Option<KernelStack>,
         stack_top: Option<VirtAddr>,
     ) {
         self.tasks[slot] = Some(Task {
@@ -481,6 +635,11 @@ impl RunQueue {
             cleanup_pending: false,
             reaping: false,
             cpu_affinity: None,
+            uid: ROOT_UID,
+            capabilities: CAP_ALL,
+            umask: DEFAULT_UMASK,
+            cwd: root_cwd().0,
+            cwd_len: root_cwd().1,
             fds: fd::initial_table(),
         });
     }
@@ -868,6 +1027,8 @@ impl RunQueue {
                     exit_code: task.exit_code,
                     is_idle: task.is_idle,
                     is_user: task.user.is_some(),
+                    uid: task.uid,
+                    capabilities: task.capabilities,
                     name: task.name,
                 });
             }
@@ -998,6 +1159,7 @@ pub enum SchedulerError {
     NoChild,
     ChildRunning,
     NotChild,
+    PermissionDenied,
 }
 
 static RUN_QUEUES: [Mutex<RunQueue>; crate::arch::syscall::MAX_CPUS] =
@@ -1284,13 +1446,10 @@ unsafe extern "C" {
     fn leafos_context_switch(old: *mut CpuContext, new: *const CpuContext);
 }
 
-fn create_task_stack() -> Result<(CpuContext, Box<[u128]>, VirtAddr), SchedulerError> {
-    let mut stack =
-        vec![0u128; KERNEL_STACK_SIZE / core::mem::size_of::<u128>()].into_boxed_slice();
-    let stack_base = stack.as_mut_ptr().cast::<u8>() as usize;
-    let stack_top = stack_base
-        .checked_add(stack.len() * core::mem::size_of::<u128>())
-        .ok_or(SchedulerError::InvalidContext)?;
+fn create_task_stack() -> Result<(CpuContext, KernelStack, VirtAddr), SchedulerError> {
+    let stack = KernelStack::allocate()?;
+    let stack_base = stack.base().as_u64() as usize;
+    let stack_top = stack.top().as_u64() as usize;
     let aligned_top = stack_top & !(STACK_ALIGNMENT - 1);
     let initial_stack = aligned_top
         .checked_sub(2 * core::mem::size_of::<u64>())
@@ -1423,13 +1582,40 @@ pub fn spawn_user_with_name_and_arguments_and_fds(
     fd_closes: &[usize],
     user_stack_size: usize,
 ) -> Result<TaskId, SchedulerError> {
+    spawn_user_with_name_and_arguments_and_env_and_fds(
+        name,
+        address_space,
+        entry,
+        stack,
+        argument_count,
+        argument_vector,
+        VirtAddr::zero(),
+        fd_mappings,
+        fd_closes,
+        user_stack_size,
+    )
+}
+
+pub fn spawn_user_with_name_and_arguments_and_env_and_fds(
+    name: [u8; TASK_NAME_LENGTH],
+    address_space: AddressSpace,
+    entry: VirtAddr,
+    stack: VirtAddr,
+    argument_count: u64,
+    argument_vector: VirtAddr,
+    environment_vector: VirtAddr,
+    fd_mappings: &[FdMapping],
+    fd_closes: &[usize],
+    user_stack_size: usize,
+) -> Result<TaskId, SchedulerError> {
     let mut address_space = Some(address_space);
-    let context = match UserContext::for_address_space_with_arguments(
+    let context = match UserContext::for_address_space_with_arguments_and_env(
         address_space.as_ref().expect("user address space missing"),
         entry,
         stack,
         argument_count,
         argument_vector,
+        environment_vector,
     ) {
         Ok(context) => context,
         Err(error) => {
@@ -1438,13 +1624,31 @@ pub fn spawn_user_with_name_and_arguments_and_fds(
         }
     };
 
-    let (parent, parent_fds) = {
+    let (
+        parent,
+        parent_fds,
+        parent_cwd,
+        parent_uid,
+        parent_capabilities,
+        parent_umask,
+        parent_memory_limit,
+    ) = {
         let queue = current_runqueue().lock();
         let current = queue.current_index(current_runqueue_index());
         current
             .and_then(|index| queue.tasks[index].as_ref())
-            .map(|task| (Some(task.id), Some(task.fds.clone())))
-            .unwrap_or((None, None))
+            .map(|task| {
+                (
+                    Some(task.id),
+                    Some(task.fds.clone()),
+                    (task.cwd, task.cwd_len),
+                    task.uid,
+                    task.capabilities,
+                    task.umask,
+                    task.user.as_ref().map_or(0, |user| user.memory_limit),
+                )
+            })
+            .unwrap_or((None, None, root_cwd(), ROOT_UID, CAP_ALL, DEFAULT_UMASK, 0))
     };
     let result = match select_runqueue() {
         Ok(index) => RUN_QUEUES[index].lock().create_user_task(
@@ -1453,6 +1657,11 @@ pub fn spawn_user_with_name_and_arguments_and_fds(
             name,
             parent,
             parent_fds,
+            parent_cwd,
+            parent_uid,
+            parent_capabilities,
+            parent_umask,
+            parent_memory_limit,
             fd_mappings,
             fd_closes,
             user_stack_size,
@@ -2298,6 +2507,64 @@ pub fn munmap_current(addr: u64, length: u64) -> Result<(), SchedulerError> {
     Ok(())
 }
 
+/// Update page protections for a mapped range in the current task's address space.
+pub fn mprotect_current(
+    addr: u64,
+    length: u64,
+    access: crate::mm::UserPageAccess,
+) -> Result<(), SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let cpu_index = current_runqueue_index();
+    let mut scheduler = RUN_QUEUES[cpu_index].lock();
+    let current = scheduler
+        .current_index(cpu_index)
+        .ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    let user = task.user.as_mut().ok_or(SchedulerError::InvalidContext)?;
+
+    if length == 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if addr < crate::mm::USER_SPACE_START || addr >= crate::mm::USER_SPACE_END {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if addr & (PAGE_SIZE - 1) != 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    if length & (PAGE_SIZE - 1) != 0 {
+        return Err(SchedulerError::InvalidContext);
+    }
+    let end = addr
+        .checked_add(length)
+        .ok_or(SchedulerError::InvalidContext)?;
+    if end > crate::mm::USER_SPACE_END {
+        return Err(SchedulerError::InvalidContext);
+    }
+
+    let page_count = (length / PAGE_SIZE) as usize;
+    for i in 0..page_count {
+        let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            x86_64::VirtAddr::new(addr + i as u64 * PAGE_SIZE),
+        );
+        if user.address_space.user_page_access(page).is_none() {
+            return Err(SchedulerError::InvalidState);
+        }
+    }
+
+    for i in 0..page_count {
+        let page = x86_64::structures::paging::Page::<x86_64::structures::paging::Size4KiB>::containing_address(
+            x86_64::VirtAddr::new(addr + i as u64 * PAGE_SIZE),
+        );
+        user.address_space
+            .set_user_page_access(page, access)
+            .map_err(|_| SchedulerError::InvalidState)?;
+    }
+
+    Ok(())
+}
+
 /// Create a per-task pixel surface entry on the current user task.
 pub fn create_surface_current(
     window_id: u32,
@@ -2374,9 +2641,10 @@ pub fn destroy_surface_current(surface_id: u64) -> Result<(), SchedulerError> {
     Ok(())
 }
 
-/// Get or set the current task's memory limit.
+/// Get or lower the current task's memory limit.
 /// If `limit` is 0, returns the current limit without changing it.
-/// Otherwise, sets the new limit (must be >= current usage).
+/// Otherwise, sets the new limit (must be >= current usage and, if a limit is
+/// already set, <= the current limit granted by parent/kernel).
 pub fn memory_limit_current(limit: u64) -> Result<u64, SchedulerError> {
     let _interrupt_guard = InterruptGuard::new();
     let cpu_index = current_runqueue_index();
@@ -2394,6 +2662,10 @@ pub fn memory_limit_current(limit: u64) -> Result<u64, SchedulerError> {
 
     if limit == 0 {
         return Ok(current_limit as u64);
+    }
+
+    if current_limit != 0 && limit > current_limit as u64 {
+        return Err(SchedulerError::PermissionDenied);
     }
 
     if limit < current_usage as u64 {
@@ -2513,6 +2785,7 @@ pub fn open_file_read_for_current(path: &str) -> Result<usize, SchedulerError> {
         fd::OpenError::InvalidFlags => SchedulerError::InvalidPath,
         fd::OpenError::InvalidPath => SchedulerError::InvalidPath,
         fd::OpenError::NotFound => SchedulerError::FileNotFound,
+        fd::OpenError::PermissionDenied => SchedulerError::PermissionDenied,
         fd::OpenError::Io => SchedulerError::Io,
     })?;
     let mut scheduler = current_runqueue().lock();
@@ -2548,6 +2821,7 @@ pub fn open_file_for_current(path: &str, flags: u64) -> Result<usize, SchedulerE
         fd::OpenError::InvalidFlags => SchedulerError::InvalidPath,
         fd::OpenError::InvalidPath => SchedulerError::InvalidPath,
         fd::OpenError::NotFound => SchedulerError::FileNotFound,
+        fd::OpenError::PermissionDenied => SchedulerError::PermissionDenied,
         fd::OpenError::Io => SchedulerError::Io,
     })?;
     let mut scheduler = current_runqueue().lock();
@@ -2560,6 +2834,151 @@ pub fn open_file_for_current(path: &str, flags: u64) -> Result<usize, SchedulerE
     }
     task.fds[file_fd] = Some(descriptor);
     Ok(file_fd)
+}
+
+pub fn stat_current_fd(fd_number: usize) -> Result<(u64, u64), SchedulerError> {
+    let descriptor = {
+        let _interrupt_guard = InterruptGuard::new();
+        let scheduler = current_runqueue().lock();
+        let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
+        let task = scheduler.tasks[current]
+            .as_ref()
+            .ok_or(SchedulerError::UnknownTask)?;
+        task.fds
+            .get(fd_number)
+            .and_then(|slot| slot.as_ref())
+            .cloned()
+            .ok_or(SchedulerError::InvalidFd)?
+    };
+    fd::stat(&descriptor).map_err(|error| match error {
+        fd::StatError::Invalid => SchedulerError::InvalidFd,
+        fd::StatError::Io => SchedulerError::Io,
+    })
+}
+
+pub fn current_umask() -> u16 {
+    let _interrupt_guard = InterruptGuard::new();
+    let scheduler = current_runqueue().lock();
+    running_task_index(&scheduler)
+        .and_then(|index| scheduler.tasks[index].as_ref())
+        .map(|task| task.umask)
+        .unwrap_or(DEFAULT_UMASK)
+}
+
+pub fn set_current_umask(mask: u16) -> u16 {
+    let _interrupt_guard = InterruptGuard::new();
+    let mut scheduler = current_runqueue().lock();
+    let Some(current) = running_task_index(&scheduler) else {
+        return DEFAULT_UMASK;
+    };
+    let Some(task) = scheduler.tasks[current].as_mut() else {
+        return DEFAULT_UMASK;
+    };
+    let previous = task.umask;
+    task.umask = mask & 0o777;
+    previous
+}
+
+pub fn current_uid() -> u32 {
+    let _interrupt_guard = InterruptGuard::new();
+    let scheduler = current_runqueue().lock();
+    running_task_index(&scheduler)
+        .and_then(|index| scheduler.tasks[index].as_ref())
+        .map(|task| task.uid)
+        .unwrap_or(u32::MAX)
+}
+
+pub fn current_capabilities() -> u64 {
+    let _interrupt_guard = InterruptGuard::new();
+    let scheduler = current_runqueue().lock();
+    running_task_index(&scheduler)
+        .and_then(|index| scheduler.tasks[index].as_ref())
+        .map(|task| task.capabilities)
+        .unwrap_or(0)
+}
+
+pub fn current_is_privileged() -> bool {
+    current_uid() == ROOT_UID
+}
+
+pub fn current_has_capability(capability: u64) -> bool {
+    let _interrupt_guard = InterruptGuard::new();
+    let scheduler = current_runqueue().lock();
+    let Some(task) = running_task_index(&scheduler)
+        .and_then(|index| scheduler.tasks[index].as_ref())
+    else {
+        return false;
+    };
+    task.uid == ROOT_UID || (task.capabilities & capability) != 0
+}
+
+pub fn can_current_kill(target: TaskId) -> Result<bool, SchedulerError> {
+    let (current_id, current_uid, current_caps) = {
+        let _interrupt_guard = InterruptGuard::new();
+        let scheduler = current_runqueue().lock();
+        let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
+        let task = scheduler.tasks[current]
+            .as_ref()
+            .ok_or(SchedulerError::UnknownTask)?;
+        (task.id, task.uid, task.capabilities)
+    };
+    let (target_parent, target_is_user) = with_task_queue(target, |_, queue| {
+        queue
+            .task(target)
+            .map(|task| (task.parent, task.user.is_some()))
+    })?;
+    if !target_is_user {
+        return Ok(false);
+    }
+    Ok(target == current_id
+        || target_parent == Some(current_id)
+        || current_uid == ROOT_UID
+        || (current_caps & CAP_KILL) != 0)
+}
+
+pub fn set_current_credentials(uid: u32, capabilities: u64) -> Result<(), SchedulerError> {
+    let _interrupt_guard = InterruptGuard::new();
+    let mut scheduler = current_runqueue().lock();
+    let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    task.uid = uid;
+    task.capabilities = capabilities;
+    Ok(())
+}
+
+pub fn current_cwd() -> ([u8; MAX_CWD_LENGTH], usize) {
+    let _interrupt_guard = InterruptGuard::new();
+    let scheduler = current_runqueue().lock();
+    let Some(current) = running_task_index(&scheduler) else {
+        return root_cwd();
+    };
+    let Some(task) = scheduler.tasks[current].as_ref() else {
+        return root_cwd();
+    };
+    if task.cwd_len == 0 {
+        root_cwd()
+    } else {
+        (task.cwd, task.cwd_len)
+    }
+}
+
+pub fn set_current_cwd(path: &str) -> Result<(), SchedulerError> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CWD_LENGTH || !bytes.starts_with(b"/") {
+        return Err(SchedulerError::InvalidPath);
+    }
+    let _interrupt_guard = InterruptGuard::new();
+    let mut scheduler = current_runqueue().lock();
+    let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
+    let task = scheduler.tasks[current]
+        .as_mut()
+        .ok_or(SchedulerError::UnknownTask)?;
+    task.cwd.fill(0);
+    task.cwd[..bytes.len()].copy_from_slice(bytes);
+    task.cwd_len = bytes.len();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2651,6 +3070,11 @@ pub(crate) fn with_test_user_task<R>(
             cleanup_pending: false,
             reaping: false,
             cpu_affinity: None,
+            uid: ROOT_UID,
+            capabilities: CAP_ALL,
+            umask: DEFAULT_UMASK,
+            cwd: root_cwd().0,
+            cwd_len: root_cwd().1,
             fds,
         });
         scheduler.current = Some(0);
@@ -2679,6 +3103,47 @@ pub(crate) fn with_test_user_task<R>(
     }
     drop(removed_task);
     result
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_test_user_task(parent: Option<TaskId>) -> Result<TaskId, SchedulerError> {
+    use crate::mm::UserPageAccess;
+    use x86_64::structures::paging::Page;
+
+    let mut address_space = mm::create_address_space().map_err(|_| SchedulerError::InvalidContext)?;
+    let code_page = Page::containing_address(VirtAddr::new(mm::USER_SPACE_START + 0x1000));
+    let data_page = Page::containing_address(VirtAddr::new(mm::USER_SPACE_START + 0x2000));
+    address_space
+        .map_user_page(code_page, UserPageAccess::ReadExecute)
+        .map_err(|_| SchedulerError::InvalidContext)?;
+    address_space
+        .map_user_page(data_page, UserPageAccess::ReadWrite)
+        .map_err(|_| SchedulerError::InvalidContext)?;
+    let context = UserContext::for_address_space(
+        &address_space,
+        VirtAddr::new(mm::USER_SPACE_START + 0x1000),
+        VirtAddr::new(mm::USER_SPACE_START + 0x3000),
+    )
+    .map_err(|_| SchedulerError::InvalidContext)?;
+
+    let mut address_space = Some(address_space);
+    let _interrupt_guard = InterruptGuard::new();
+    let mut scheduler = current_runqueue().lock();
+    scheduler.create_user_task(
+        &mut address_space,
+        context,
+        task_name_from_bytes(b"test user child"),
+        parent,
+        None,
+        root_cwd(),
+        ROOT_UID,
+        CAP_ALL,
+        DEFAULT_UMASK,
+        0,
+        &[],
+        &[],
+        crate::tasking::user_program::USER_STACK_SIZE,
+    )
 }
 
 pub fn seek_current_fd(fd_number: usize, offset: i64, whence: u64) -> Result<u64, SchedulerError> {
@@ -2863,6 +3328,21 @@ pub fn active_task_count() -> usize {
     count
 }
 
+/// Count active (non-idle, non-terminated) tasks owned by `uid` across all CPU run queues.
+pub fn active_task_count_for_uid(uid: u32) -> usize {
+    let mut count = 0;
+    for runqueue in RUN_QUEUES.iter() {
+        let queue = runqueue.lock();
+        count += queue
+            .tasks
+            .iter()
+            .flatten()
+            .filter(|task| !task.is_idle && task.state != TaskState::Terminated && task.uid == uid)
+            .count();
+    }
+    count
+}
+
 /// Collect snapshots of all tasks into `output` without allocating a full
 /// `MAX_TASKS` array on the stack.
 pub fn collect_task_snapshot(output: &mut Vec<TaskInfo>) {
@@ -2888,6 +3368,8 @@ pub fn task_snapshot() -> [Option<TaskInfo>; MAX_TASKS] {
                 exit_code: task.exit_code,
                 is_idle: task.is_idle,
                 is_user: task.user.is_some(),
+                uid: task.uid,
+                capabilities: task.capabilities,
                 name: task.name,
             });
             next += 1;
@@ -3237,6 +3719,8 @@ fn scheduler_task_snapshot_reports_current_states() {
             exit_code: None,
             is_idle: false,
             is_user: false,
+            uid: ROOT_UID,
+            capabilities: CAP_ALL,
             name: task_name_from_bytes(b"kernel task"),
         })
     );
@@ -3249,6 +3733,8 @@ fn scheduler_task_snapshot_reports_current_states() {
             exit_code: None,
             is_idle: false,
             is_user: false,
+            uid: ROOT_UID,
+            capabilities: CAP_ALL,
             name: task_name_from_bytes(b"kernel task"),
         })
     );
@@ -3983,8 +4469,8 @@ fn detached_tasks_have_no_parent_and_termination_is_deferred_if_running() {
 #[test_case]
 fn new_task_stack_is_allocated_aligned_and_contains_its_entry() {
     let (context, stack, stack_top) = create_task_stack().expect("allocate task stack");
-    let stack_start = stack.as_ptr() as usize;
-    let stack_end = stack_start + core::mem::size_of_val(&*stack);
+    let stack_start = stack.base().as_u64() as usize;
+    let stack_end = stack.top().as_u64() as usize;
     let initial_stack = context.stack_pointer as usize;
 
     assert_eq!(stack_start % STACK_ALIGNMENT, 0);
@@ -3996,6 +4482,37 @@ fn new_task_stack_is_allocated_aligned_and_contains_its_entry() {
         unsafe { (initial_stack as *const u64).read() },
         task_trampoline as *const () as usize as u64
     );
+}
+
+#[test_case]
+fn kernel_stack_has_unmapped_guard_page_below_base() {
+    let stack_a = KernelStack::allocate().expect("allocate first guarded stack");
+    let stack_b = KernelStack::allocate().expect("allocate second guarded stack");
+    assert_ne!(stack_a.guard_page(), stack_b.guard_page());
+    assert_eq!(stack_a.base().as_u64() - stack_a.guard_page().as_u64(), PAGE_SIZE);
+    assert_eq!(stack_b.base().as_u64() - stack_b.guard_page().as_u64(), PAGE_SIZE);
+
+    let (guard_a, base_a, last_a) = (stack_a.guard_page(), stack_a.base(), stack_a.top() - 1u64);
+    let (guard_b, base_b) = (stack_b.guard_page(), stack_b.base());
+
+    mm::with_manager(|manager| {
+        assert_eq!(manager.translate_addr(guard_a), None);
+        assert_eq!(manager.translate_addr(guard_b), None);
+        assert!(manager.translate_addr(base_a).is_some());
+        assert!(manager.translate_addr(last_a).is_some());
+        assert!(manager.translate_addr(base_b).is_some());
+    })
+    .expect("memory manager initialized");
+
+    // Verify dropping unmaps the stack pages and leaves guard page unmapped.
+    drop(stack_a);
+    mm::with_manager(|manager| {
+        assert_eq!(manager.translate_addr(guard_a), None);
+        assert_eq!(manager.translate_addr(base_a), None);
+        assert_eq!(manager.translate_addr(last_a), None);
+        assert!(manager.translate_addr(base_b).is_some());
+    })
+    .expect("memory manager initialized");
 }
 
 fn dummy_kernel_task() {}

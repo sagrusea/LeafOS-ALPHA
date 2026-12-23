@@ -8,8 +8,9 @@
 /*                              KERNEL SETTINGS                               */
 /* ========================================================================== */
 
-/* Your Rust kernel will be loaded/reserved at 2 MiB. */
+/* Your Rust kernel will be virtually mapped at 2 MiB (allocated dynamically). */
 #define KERNEL_BASE_ADDRESS     0x00200000ULL
+#define SMP_TRAMPOLINE_ADDRESS  0x00009000ULL
 #define PAGE_TABLE_ENTRY_PRESENT 0x001ULL
 #define PAGE_TABLE_ENTRY_WRITABLE 0x002ULL
 #define PAGE_TABLE_ENTRY_HUGE    0x080ULL
@@ -576,6 +577,7 @@ static EFI_STATUS BuildPhysicalMemoryMapping(void)
     EFI_MEMORY_DESCRIPTOR *Map = NULL;
     UINT64 *Level4 = (UINT64 *)(UINTN)gKernelPageTableRoot;
     UINTN DescriptorCount;
+    UINT64 MaxPhysicalAddress = 0;
 
     for (gPhysicalMemoryPml4Index = 256;
          gPhysicalMemoryPml4Index < PAGE_TABLE_ENTRY_COUNT;
@@ -602,54 +604,59 @@ static EFI_STATUS BuildPhysicalMemoryMapping(void)
     }
 
     MapSize += DescriptorSize * 32;
-    for (UINTN Attempt = 0; Attempt < 8; Attempt++) {
-        Status = gBS->AllocatePool(EfiLoaderData, MapSize, (VOID **)&Map);
-        if (EFI_ERROR(Status)) {
-            return Status;
-        }
-
-        UINTN CurrentSize = MapSize;
-        Status = gBS->GetMemoryMap(
-            &CurrentSize,
-            Map,
-            &MapKey,
-            &DescriptorSize,
-            &DescriptorVersion
-        );
-        if (Status == EFI_BUFFER_TOO_SMALL) {
-            gBS->FreePool(Map);
-            Map = NULL;
-            MapSize = CurrentSize + DescriptorSize * 32;
-            continue;
-        }
-        if (EFI_ERROR(Status)) {
-            gBS->FreePool(Map);
-            return Status;
-        }
-
-        DescriptorCount = CurrentSize / DescriptorSize;
-        for (UINTN Index = 0; Index < DescriptorCount; Index++) {
-            EFI_MEMORY_DESCRIPTOR *Descriptor =
-                (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Index * DescriptorSize);
-            if (!IsDirectMappedRamType(Descriptor->Type)) {
-                continue;
-            }
-
-            Status = MapPhysicalMemoryRange(
-                Descriptor->PhysicalStart,
-                Descriptor->NumberOfPages
-            );
-            if (EFI_ERROR(Status)) {
-                gBS->FreePool(Map);
-                return Status;
-            }
-        }
-
-        gBS->FreePool(Map);
-        return EFI_SUCCESS;
+    Status = gBS->AllocatePool(EfiLoaderData, MapSize, (VOID **)&Map);
+    if (EFI_ERROR(Status)) {
+        return Status;
     }
 
-    return EFI_OUT_OF_RESOURCES;
+    Status = gBS->GetMemoryMap(
+        &MapSize,
+        Map,
+        &MapKey,
+        &DescriptorSize,
+        &DescriptorVersion
+    );
+    if (EFI_ERROR(Status)) {
+        gBS->FreePool(Map);
+        return Status;
+    }
+
+    DescriptorCount = MapSize / DescriptorSize;
+    for (UINTN Index = 0; Index < DescriptorCount; Index++) {
+        EFI_MEMORY_DESCRIPTOR *Descriptor =
+            (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Index * DescriptorSize);
+        if (!IsDirectMappedRamType(Descriptor->Type) || Descriptor->NumberOfPages == 0) {
+            continue;
+        }
+        UINT64 End = Descriptor->PhysicalStart + Descriptor->NumberOfPages * EFI_PAGE_SIZE;
+        if (End <= PHYSICAL_MAP_WINDOW_SIZE && End > MaxPhysicalAddress) {
+            MaxPhysicalAddress = End;
+        }
+    }
+    gBS->FreePool(Map);
+
+    if (MaxPhysicalAddress == 0) {
+        return EFI_NOT_FOUND;
+    }
+
+    if (MaxPhysicalAddress < gKernelPageTableRoot + HUGE_PAGE_SIZE) {
+        MaxPhysicalAddress = gKernelPageTableRoot + HUGE_PAGE_SIZE;
+    }
+
+    /* Round up to 2 MiB boundary so every RAM & loader page is covered by 2 MiB huge pages */
+    MaxPhysicalAddress = (MaxPhysicalAddress + HUGE_PAGE_SIZE - 1) & ~(HUGE_PAGE_SIZE - 1);
+    if (MaxPhysicalAddress > PHYSICAL_MAP_WINDOW_SIZE) {
+        MaxPhysicalAddress = PHYSICAL_MAP_WINDOW_SIZE;
+    }
+
+    for (UINT64 Address = 0; Address < MaxPhysicalAddress; Address += HUGE_PAGE_SIZE) {
+        Status = MapPhysicalPage2MiB(Address);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+    }
+
+    return EFI_SUCCESS;
 }
 
 static EFI_STATUS MapIdentityTrampolinePage(void)
@@ -697,6 +704,143 @@ static EFI_STATUS MapIdentityTrampolinePage(void)
 
     Level1 = (UINT64 *)(UINTN)(Level2[0] & PAGE_TABLE_ADDRESS_MASK);
     Level1[9] = 0x9000 | PAGE_TABLE_ENTRY_PRESENT | PAGE_TABLE_ENTRY_WRITABLE;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS EnsureKernelPageTable(UINT64 VirtualAddress, UINT64 **PageTable)
+{
+    EFI_STATUS Status;
+    UINT64 *Level4 = (UINT64 *)(UINTN)gKernelPageTableRoot;
+    UINT64 *Level3;
+    UINT64 *Level2;
+    EFI_PHYSICAL_ADDRESS NewPage;
+    UINTN Level4Index = (UINTN)((VirtualAddress >> 39) & 0x1FF);
+    UINTN Level3Index = (UINTN)((VirtualAddress >> 30) & 0x1FF);
+    UINTN Level2Index = (UINTN)((VirtualAddress >> 21) & 0x1FF);
+
+    if ((Level4[Level4Index] & PAGE_TABLE_ENTRY_PRESENT) == 0) {
+        Status = AllocateZeroedPage(&NewPage);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+        Level4[Level4Index] =
+            (NewPage & PAGE_TABLE_ADDRESS_MASK) |
+            PAGE_TABLE_ENTRY_PRESENT |
+            PAGE_TABLE_ENTRY_WRITABLE;
+    }
+
+    Level3 = (UINT64 *)(UINTN)(Level4[Level4Index] & PAGE_TABLE_ADDRESS_MASK);
+    if ((Level3[Level3Index] & PAGE_TABLE_ENTRY_PRESENT) == 0) {
+        Status = AllocateZeroedPage(&NewPage);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+        Level3[Level3Index] =
+            (NewPage & PAGE_TABLE_ADDRESS_MASK) |
+            PAGE_TABLE_ENTRY_PRESENT |
+            PAGE_TABLE_ENTRY_WRITABLE;
+    } else if ((Level3[Level3Index] & PAGE_TABLE_ENTRY_HUGE) != 0) {
+        UINT64 OldEntry = Level3[Level3Index];
+        UINT64 BasePhys = OldEntry & PAGE_TABLE_ADDRESS_MASK;
+        UINT64 Flags = OldEntry & ~(PAGE_TABLE_ADDRESS_MASK | PAGE_TABLE_ENTRY_HUGE);
+        UINT64 *NewLevel2;
+
+        Status = AllocateZeroedPage(&NewPage);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+        NewLevel2 = (UINT64 *)(UINTN)NewPage;
+        for (UINTN i = 0; i < PAGE_TABLE_ENTRY_COUNT; i++) {
+            NewLevel2[i] =
+                ((BasePhys + i * HUGE_PAGE_SIZE) & PAGE_TABLE_ADDRESS_MASK) |
+                Flags |
+                PAGE_TABLE_ENTRY_HUGE;
+        }
+        Level3[Level3Index] =
+            (NewPage & PAGE_TABLE_ADDRESS_MASK) |
+            PAGE_TABLE_ENTRY_PRESENT |
+            PAGE_TABLE_ENTRY_WRITABLE;
+    }
+
+    Level2 = (UINT64 *)(UINTN)(Level3[Level3Index] & PAGE_TABLE_ADDRESS_MASK);
+    if ((Level2[Level2Index] & PAGE_TABLE_ENTRY_PRESENT) == 0) {
+        Status = AllocateZeroedPage(&NewPage);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+        Level2[Level2Index] =
+            (NewPage & PAGE_TABLE_ADDRESS_MASK) |
+            PAGE_TABLE_ENTRY_PRESENT |
+            PAGE_TABLE_ENTRY_WRITABLE;
+    } else if ((Level2[Level2Index] & PAGE_TABLE_ENTRY_HUGE) != 0) {
+        UINT64 OldEntry = Level2[Level2Index];
+        UINT64 BasePhys = OldEntry & PAGE_TABLE_ADDRESS_MASK;
+        UINT64 Flags = OldEntry & ~(PAGE_TABLE_ADDRESS_MASK | PAGE_TABLE_ENTRY_HUGE);
+        UINT64 *NewLevel1;
+
+        Status = AllocateZeroedPage(&NewPage);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+        NewLevel1 = (UINT64 *)(UINTN)NewPage;
+        for (UINTN i = 0; i < PAGE_TABLE_ENTRY_COUNT; i++) {
+            NewLevel1[i] =
+                ((BasePhys + i * EFI_PAGE_SIZE) & PAGE_TABLE_ADDRESS_MASK) |
+                Flags;
+        }
+        Level2[Level2Index] =
+            (NewPage & PAGE_TABLE_ADDRESS_MASK) |
+            PAGE_TABLE_ENTRY_PRESENT |
+            PAGE_TABLE_ENTRY_WRITABLE;
+    }
+
+    *PageTable = (UINT64 *)(UINTN)(Level2[Level2Index] & PAGE_TABLE_ADDRESS_MASK);
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS MapKernelVirtualRange(
+    UINT64 VirtualBase,
+    UINT64 PhysicalBase,
+    UINT64 PageCount
+)
+{
+    for (UINT64 i = 0; i < PageCount; i++) {
+        UINT64 VirtualAddress = VirtualBase + i * EFI_PAGE_SIZE;
+        UINT64 PhysicalAddress = PhysicalBase + i * EFI_PAGE_SIZE;
+        UINT64 *PageTable = NULL;
+        UINTN PageIndex = (UINTN)((VirtualAddress >> 12) & 0x1FF);
+        EFI_STATUS Status = EnsureKernelPageTable(VirtualAddress, &PageTable);
+        if (EFI_ERROR(Status)) {
+            return Status;
+        }
+        PageTable[PageIndex] =
+            (PhysicalAddress & PAGE_TABLE_ADDRESS_MASK) |
+            PAGE_TABLE_ENTRY_PRESENT |
+            PAGE_TABLE_ENTRY_WRITABLE;
+    }
+    return EFI_SUCCESS;
+}
+
+static VOID PrintAscii(const char *Str);
+static VOID PrintHex64(UINT64 Value);
+
+static EFI_STATUS ReserveSmpTrampolinePage(void)
+{
+    EFI_PHYSICAL_ADDRESS Address = SMP_TRAMPOLINE_ADDRESS;
+    EFI_STATUS Status = gBS->AllocatePages(
+        EFI_ALLOCATE_ADDRESS,
+        EfiLoaderData,
+        1,
+        &Address
+    );
+    if (EFI_ERROR(Status)) {
+        PrintAscii("[WARN] Failed to reserve 0x9000 for SMP trampoline, Status=");
+        PrintHex64(Status);
+        PrintAscii("\r\n");
+        return Status;
+    }
+    ZeroMemory((volatile VOID *)(UINTN)Address, EFI_PAGE_SIZE);
+    PrintAscii("[OK] Reserved SMP trampoline page at 0x9000\r\n");
     return EFI_SUCCESS;
 }
 
@@ -1092,7 +1236,7 @@ static EFI_STATUS FindBootFileSystem(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL **OutFs)
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS LoadKernelAt2M(UINT64 *OutFileSize)
+static EFI_STATUS LoadKernel(UINT64 *OutKernelPhysBase, UINT64 *OutFileSize)
 {
     EFI_STATUS Status;
 
@@ -1106,6 +1250,7 @@ static EFI_STATUS LoadKernelAt2M(UINT64 *OutFileSize)
     UINTN InfoSize = 0;
     UINT64 FileSize = 0;
     UINTN ReadSize = 0;
+    EFI_PHYSICAL_ADDRESS AllocatedAddress = 0;
     BOOLEAN PagesAllocated = FALSE;
 
     /* ---- FIXED: Find filesystem by searching all handles ---- */
@@ -1169,37 +1314,29 @@ static EFI_STATUS LoadKernelAt2M(UINT64 *OutFileSize)
     }
 
     /*
-     * Reserve the kernel area at 2 MiB.
-     *
-     * We reserve a fixed area so that .bss can be zero-initialized,
-     * even though the raw kernel.bin file does not contain .bss.
+     * Dynamically allocate physical pages for the kernel + BSS so booting
+     * succeeds on real UEFI firmware where 0x200000 may be occupied.
+     * The cloned page tables will map KERNEL_BASE_ADDRESS -> AllocatedAddress.
      */
     {
-        EFI_PHYSICAL_ADDRESS Address = KERNEL_BASE_ADDRESS;
+        EFI_PHYSICAL_ADDRESS Address = 0;
 
         Status = gBS->AllocatePages(
-            EFI_ALLOCATE_ADDRESS,
+            EFI_ALLOCATE_ANY_PAGES,
             EfiLoaderCode,
             KERNEL_RESERVE_PAGES,
             &Address
         );
 
         if (EFI_ERROR(Status)) {
-            PrintAscii("[ERR] Failed to reserve 2MiB kernel area\r\n");
+            PrintAscii("[ERR] Failed to allocate kernel pages\r\n");
             PrintAscii("       Status=");
             PrintHex64(Status);
             PrintAscii("\r\n");
-            DumpMemoryTypeAt(KERNEL_BASE_ADDRESS);
             goto Cleanup;
         }
 
-        if (Address != KERNEL_BASE_ADDRESS) {
-            PrintAscii("[ERR] Allocator did not give us 0x200000\r\n");
-            gBS->FreePages(Address, KERNEL_RESERVE_PAGES);
-            Status = EFI_LOAD_ERROR;
-            goto Cleanup;
-        }
-
+        AllocatedAddress = Address;
         PagesAllocated = TRUE;
     }
 
@@ -1207,19 +1344,19 @@ static EFI_STATUS LoadKernelAt2M(UINT64 *OutFileSize)
      * Zero reserved kernel area.
      */
     ZeroMemory(
-        (volatile VOID *)(UINTN)KERNEL_BASE_ADDRESS,
+        (volatile VOID *)(UINTN)AllocatedAddress,
         (UINTN)(KERNEL_RESERVE_PAGES * EFI_PAGE_SIZE)
     );
 
     /*
-     * Read kernel file directly to 2 MiB.
+     * Read kernel file into the dynamically allocated pages.
      */
     ReadSize = (UINTN)FileSize;
 
     Status = File->Read(
         File,
         &ReadSize,
-        (VOID *)(UINTN)KERNEL_BASE_ADDRESS
+        (VOID *)(UINTN)AllocatedAddress
     );
 
     if (EFI_ERROR(Status)) {
@@ -1233,6 +1370,7 @@ static EFI_STATUS LoadKernelAt2M(UINT64 *OutFileSize)
         goto Cleanup;
     }
 
+    *OutKernelPhysBase = AllocatedAddress;
     *OutFileSize = FileSize;
     Status = EFI_SUCCESS;
 
@@ -1250,7 +1388,7 @@ Cleanup:
     }
 
     if (EFI_ERROR(Status) && PagesAllocated) {
-        gBS->FreePages(KERNEL_BASE_ADDRESS, KERNEL_RESERVE_PAGES);
+        gBS->FreePages(AllocatedAddress, KERNEL_RESERVE_PAGES);
     }
 
     return Status;
@@ -1368,24 +1506,22 @@ static EFI_STATUS FinalExitBootServices(BootInfo *Info)
     }
 
     /*
-     * Allocate extra room because GetMemoryMap itself can slightly change
-     * the memory map.
+     * Pre-allocate a single large buffer so GetMemoryMap / ExitBootServices
+     * retries do not churn the firmware pool allocator.
      */
-    MapSize += DescriptorSize * 32;
+    MapSize += DescriptorSize * 64;
+    Status = gBS->AllocatePool(
+        EfiLoaderData,
+        MapSize,
+        (VOID **)&Map
+    );
+
+    if (EFI_ERROR(Status)) {
+        PrintAscii("[FATAL] FinalExitBootServices: AllocatePool failed\r\n");
+        return Status;
+    }
 
     while (Tries++ < 8) {
-        if (!Map) {
-            Status = gBS->AllocatePool(
-                EfiLoaderData,
-                MapSize,
-                (VOID **)&Map
-            );
-
-            if (EFI_ERROR(Status)) {
-                return Status;
-            }
-        }
-
         UINTN CurrentSize = MapSize;
 
         Status = gBS->GetMemoryMap(
@@ -1399,11 +1535,21 @@ static EFI_STATUS FinalExitBootServices(BootInfo *Info)
         if (Status == EFI_BUFFER_TOO_SMALL) {
             gBS->FreePool(Map);
             Map = NULL;
-            MapSize = CurrentSize + DescriptorSize * 32;
+            MapSize = CurrentSize + DescriptorSize * 64;
+            Status = gBS->AllocatePool(
+                EfiLoaderData,
+                MapSize,
+                (VOID **)&Map
+            );
+            if (EFI_ERROR(Status)) {
+                PrintAscii("[FATAL] FinalExitBootServices: AllocatePool retry failed\r\n");
+                return Status;
+            }
             continue;
         }
 
         if (EFI_ERROR(Status)) {
+            PrintAscii("[FATAL] FinalExitBootServices: GetMemoryMap failed\r\n");
             gBS->FreePool(Map);
             return Status;
         }
@@ -1427,15 +1573,11 @@ static EFI_STATUS FinalExitBootServices(BootInfo *Info)
 
         /*
          * ExitBootServices failed. Boot services are still active.
-         * Retry with a fresh memory map.
+         * Reuse the existing buffer and retry with a fresh memory map.
          */
-        if (CurrentSize > MapSize) {
-            gBS->FreePool(Map);
-            Map = NULL;
-            MapSize = CurrentSize + DescriptorSize * 32;
-        }
     }
 
+    PrintAscii("[FATAL] FinalExitBootServices: retries exhausted\r\n");
     if (Map) {
         gBS->FreePool(Map);
     }
@@ -1453,6 +1595,7 @@ EFI_STATUS EFIAPI efi_main(
 )
 {
     EFI_STATUS Status;
+    UINT64 KernelPhysBase = 0;
     UINT64 KernelFileSize = 0;
     BootInfo *Info = NULL;
 
@@ -1471,12 +1614,18 @@ EFI_STATUS EFIAPI efi_main(
     );
 
     PrintAscii("LeafOS UEFI boot [ok]\r\n");
-    PrintAscii("Kernel target address: 0x200000\r\n\r\n");
+    PrintAscii("Kernel virtual target: 0x200000 (dynamic physical alloc)\r\n\r\n");
 
     /*
-     * Load kernel.bin to 2 MiB.
+     * Reserve 0x9000 for the real-mode SMP AP trampoline before any
+     * AllocateAnyPages calls so firmware cannot hand it out.
      */
-    Status = LoadKernelAt2M(&KernelFileSize);
+    (void)ReserveSmpTrampolinePage();
+
+    /*
+     * Dynamically allocate and load kernel.bin.
+     */
+    Status = LoadKernel(&KernelPhysBase, &KernelFileSize);
     if (EFI_ERROR(Status)) {
         PrintAscii("[FATAL] Failed to load kernel\r\n");
         PrintAscii("Status=");
@@ -1485,7 +1634,9 @@ EFI_STATUS EFIAPI efi_main(
         return Status;
     }
 
-    PrintAscii("[OK] Loaded kernel.bin to 0x200000\r\n");
+    PrintAscii("[OK] Loaded kernel.bin at phys ");
+    PrintHex64(KernelPhysBase);
+    PrintAscii("\r\n");
 
     /*
      * Allocate boot info for Rust kernel.
@@ -1498,7 +1649,7 @@ EFI_STATUS EFIAPI efi_main(
 
     if (EFI_ERROR(Status)) {
         PrintAscii("[FATAL] Failed to allocate BootInfo\r\n");
-        gBS->FreePages(KERNEL_BASE_ADDRESS, KERNEL_RESERVE_PAGES);
+        gBS->FreePages(KernelPhysBase, KERNEL_RESERVE_PAGES);
         return Status;
     }
 
@@ -1508,7 +1659,7 @@ EFI_STATUS EFIAPI efi_main(
     Info->Version = 2;
     Info->SystemTable = SystemTable;
     Info->AcpiRsdp = FindAcpiRsdp(SystemTable);
-    Info->KernelBase = KERNEL_BASE_ADDRESS;
+    Info->KernelBase = KernelPhysBase;
     Info->KernelFileSize = KernelFileSize;
     Info->KernelReservedSize = (UINT64)KERNEL_RESERVE_PAGES * EFI_PAGE_SIZE;
 
@@ -1536,7 +1687,22 @@ EFI_STATUS EFIAPI efi_main(
         PrintAscii("\r\n");
         return Status;
     }
+    Status = MapKernelVirtualRange(
+        KERNEL_BASE_ADDRESS,
+        KernelPhysBase,
+        KERNEL_RESERVE_PAGES
+    );
+    if (EFI_ERROR(Status)) {
+        PrintAscii("[FATAL] Failed to map kernel virtual range\r\n");
+        PrintAscii("Status=");
+        PrintHex64(Status);
+        PrintAscii("\r\n");
+        return Status;
+    }
     Info->PhysicalMemoryOffset = gPhysicalMemoryOffset;
+    PrintAscii("[OK] Mapped kernel virt 0x200000 -> phys ");
+    PrintHex64(KernelPhysBase);
+    PrintAscii("\r\n");
     PrintAscii("[OK] Cloned active page tables to ");
     PrintHex64(Info->PageTableRoot);
     PrintAscii("\r\n");
@@ -1561,7 +1727,7 @@ EFI_STATUS EFIAPI efi_main(
         PrintHex64(Status);
         PrintAscii("\r\n");
 
-        gBS->FreePages(KERNEL_BASE_ADDRESS, KERNEL_RESERVE_PAGES);
+        gBS->FreePages(KernelPhysBase, KERNEL_RESERVE_PAGES);
         gBS->FreePool(Info);
 
         return Status;
@@ -1580,14 +1746,27 @@ EFI_STATUS EFIAPI efi_main(
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
     /*
-     * Start kernel with interrupts disabled and direction flag cleared.
+     * Execute CR3 switch + jump from our reserved identity-mapped page at 0x9F00
+     * so we never unmap ourselves if firmware loaded BOOTX64.EFI inside
+     * 0x200000..0x6FFFFF.
      */
-    __asm__ volatile("cli");
-    __asm__ volatile("cld");
-    __asm__ volatile("mov %0, %%cr3" : : "r"(Info->PageTableRoot) : "memory");
+    {
+        static const UINT8 TrampolineStub[] = {
+            0xFA,                   /* cli */
+            0xFC,                   /* cld */
+            0x0F, 0x22, 0xDF,       /* mov cr3, rdi */
+            0x48, 0x89, 0xD7,       /* mov rdi, rdx */
+            0xFF, 0xE6              /* jmp rsi */
+        };
+        volatile UINT8 *StubDst = (volatile UINT8 *)(UINTN)(SMP_TRAMPOLINE_ADDRESS + 0xF00);
+        for (UINTN i = 0; i < sizeof(TrampolineStub); i++) {
+            StubDst[i] = TrampolineStub[i];
+        }
+        typedef VOID (SYSV_ABI *TrampolineFn)(UINT64 Cr3, UINT64 EntryAddr, BootInfo *InfoPtr);
+        TrampolineFn Jump = (TrampolineFn)(UINTN)(SMP_TRAMPOLINE_ADDRESS + 0xF00);
+        Jump(Info->PageTableRoot, KERNEL_BASE_ADDRESS, Info);
+    }
 #endif
-
-    Entry(Info);
 
     /*
      * Kernel should never return.

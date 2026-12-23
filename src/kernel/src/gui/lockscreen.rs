@@ -1,9 +1,9 @@
 use super::compositor::{Rect, Surface};
 use super::fonts::{FontId, draw_text_ttf, measure_text_ttf};
-use super::renderer::{format_clock, queue_pending_gui_frame};
+use super::renderer::{queue_pending_gui_frame};
 use super::{backend as framebuffer, state};
 use crate::sync::{Mutex, Once};
-use crate::time::timer::TICKS_PER_SECOND;
+use crate::time::rtc;
 
 const PASSWORD_CAPACITY: usize = 32;
 const CARD_WIDTH: usize = 400;
@@ -192,6 +192,12 @@ impl LockScreenState {
     }
 }
 
+fn rtc_hour_minute() -> (u32, u32) {
+    let (tv_sec, _) = crate::time::rtc::clock_realtime();
+    let secs_today = tv_sec.rem_euclid(86_400) as u32;
+    (secs_today / 3_600, (secs_today % 3_600) / 60)
+}
+
 impl Default for LockScreenState {
     fn default() -> Self {
         Self::new()
@@ -338,7 +344,7 @@ pub(super) fn floating_damage(
 }
 
 fn greeting_str() -> &'static str {
-    let hour = crate::timer::ticks() / TICKS_PER_SECOND / 3600 % 24;
+    let (hour, _) = rtc_hour_minute();
     match hour {
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",
@@ -348,7 +354,8 @@ fn greeting_str() -> &'static str {
 }
 
 fn current_minute() -> u64 {
-    crate::timer::ticks() / TICKS_PER_SECOND / 60
+    let (hour, minute) = rtc_hour_minute();
+    u64::from(hour * 60 + minute)
 }
 
 /// True when the floating clock or greeting differs from the last painted one.
@@ -452,8 +459,14 @@ pub(super) fn draw_floating(wallpaper: &Surface) {
     };
     copy_wallpaper_rect_into(wallpaper, bounds.0, bounds.1, &mut surface);
 
-    let mut clock = [0; 8];
-    format_clock(&mut clock, crate::timer::ticks());
+    let (hour, minute) = rtc_hour_minute();
+    let clock = [
+        b'0' + (hour / 10) as u8,
+        b'0' + (hour % 10) as u8,
+        b':',
+        b'0' + (minute / 10) as u8,
+        b'0' + (minute % 10) as u8,
+    ];
     let clock_text = core::str::from_utf8(&clock[..5]).unwrap_or("00:00");
     let (clock_width, clock_height) = measure_text_ttf(FontId::Bold, CLOCK_FONT_SIZE, clock_text);
     let clock_x = bounds.2.saturating_sub(clock_width) / 2;

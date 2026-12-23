@@ -32,6 +32,8 @@ const RECLAIMED_FRAME_CAPACITY: usize = 260;
 const MAX_FRAMES_RECLAIMED_PER_UNMAP: usize = 4;
 const EFI_MEMORY_MAP_VERSION: u32 = 2;
 const EFI_MEMORY_DESCRIPTOR_VERSION: u32 = 1;
+pub const KERNEL_STACK_PML4_INDEX: usize = 254;
+pub const KERNEL_STACK_REGION_START: u64 = (KERNEL_STACK_PML4_INDEX as u64) << 39;
 pub const USER_PML4_INDEX: usize = 255;
 pub const USER_SPACE_START: u64 = (USER_PML4_INDEX as u64) << 39;
 pub const USER_SPACE_END: u64 = USER_SPACE_START + (1 << 39);
@@ -57,6 +59,7 @@ pub enum MappingError {
     PhysicalAddressOutOfRange,
     InvalidPageTableRoot,
     Mapper(MapToError<Size4KiB>),
+    FlagUpdate(x86_64::structures::paging::mapper::FlagUpdateError),
 }
 
 #[derive(Debug)]
@@ -151,6 +154,30 @@ impl AddressSpace {
         self.user_pages
             .iter()
             .find_map(|(mapped, access)| (*mapped == page).then_some(*access))
+    }
+
+    pub fn set_user_page_access(
+        &mut self,
+        page: Page<Size4KiB>,
+        access: UserPageAccess,
+    ) -> Result<(), AddressSpaceError> {
+        let root = self.root.ok_or(AddressSpaceError::Released)?;
+        if usize::from(page.p4_index()) != USER_PML4_INDEX {
+            return Err(AddressSpaceError::InvalidUserPage);
+        }
+        let entry = self
+            .user_pages
+            .iter_mut()
+            .find(|(mapped, _)| *mapped == page)
+            .ok_or(AddressSpaceError::UserPageNotMapped)?;
+        if entry.1 == access {
+            return Ok(());
+        }
+        with_manager(|manager| manager.update_user_page_access(root, page, access))
+            .map_err(AddressSpaceError::Memory)?
+            .map_err(AddressSpaceError::Mapping)?;
+        entry.1 = access;
+        Ok(())
     }
 
     /// Check an entire user buffer before touching it. `length == 0` is
@@ -347,6 +374,9 @@ fn validate_memory_map(
     for index in 0..descriptor_count {
         let descriptor = read_descriptor(memory_map, descriptor_size, index)
             .ok_or(MemoryError::InvalidMemoryMap)?;
+        if descriptor.memory_type != EFI_CONVENTIONAL_MEMORY {
+            continue;
+        }
         let region_size = descriptor
             .number_of_pages
             .checked_mul(PAGE_SIZE)
@@ -371,6 +401,9 @@ fn validate_memory_map(
         for other_index in 0..index {
             let other = read_descriptor(memory_map, descriptor_size, other_index)
                 .ok_or(MemoryError::InvalidMemoryMap)?;
+            if other.memory_type != EFI_CONVENTIONAL_MEMORY {
+                continue;
+            }
             let other_size = other
                 .number_of_pages
                 .checked_mul(PAGE_SIZE)
@@ -913,12 +946,39 @@ impl MemoryManager<'_> {
             // of allocator-owned virtual memory.
             .take(256)
             .skip(1)
-            .filter(|(index, _)| *index != USER_PML4_INDEX)
+            .filter(|(index, _)| {
+                *index != USER_PML4_INDEX && *index != KERNEL_STACK_PML4_INDEX
+            })
             .find(|(_, entry)| entry.is_unused())
             .map(|(index, _)| Page::containing_address(VirtAddr::new((index as u64) << 39)))
     }
 
+    fn ensure_kernel_stack_pml4_entry(&mut self) -> Result<(), MemoryError> {
+        let kernel_table = self.mapper.level_4_table_mut();
+        if !kernel_table[KERNEL_STACK_PML4_INDEX].is_unused() {
+            return Ok(());
+        }
+        let pdpt_frame = self
+            .frame_allocator
+            .allocate_frame()
+            .ok_or(MemoryError::FrameAllocationFailed)?;
+        let Some(pdpt_virtual) = self.physical_to_virtual(pdpt_frame) else {
+            assert!(self.frame_allocator.reclaim_frame(pdpt_frame));
+            return Err(MemoryError::InvalidPhysicalMemoryOffset);
+        };
+        unsafe {
+            pdpt_virtual.as_mut_ptr::<PageTable>().write(PageTable::new());
+        }
+        let kernel_table = self.mapper.level_4_table_mut();
+        kernel_table[KERNEL_STACK_PML4_INDEX].set_addr(
+            pdpt_frame.start_address(),
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+        );
+        Ok(())
+    }
+
     fn create_address_space(&mut self) -> Result<AddressSpace, MemoryError> {
+        self.ensure_kernel_stack_pml4_entry()?;
         let kernel_table = self.mapper.level_4_table();
         if !kernel_table[USER_PML4_INDEX].is_unused() {
             return Err(MemoryError::NoUserAddressSpaceSlot);
@@ -964,6 +1024,40 @@ impl MemoryManager<'_> {
         Ok(unsafe { OffsetPageTable::new(table, self.mapper.phys_offset()) })
     }
 
+    fn user_page_flags(access: UserPageAccess) -> PageTableFlags {
+        match access {
+            UserPageAccess::ReadOnly => {
+                PageTableFlags::PRESENT
+                    | PageTableFlags::USER_ACCESSIBLE
+                    | PageTableFlags::NO_EXECUTE
+            }
+            UserPageAccess::ReadWrite => {
+                PageTableFlags::PRESENT
+                    | PageTableFlags::WRITABLE
+                    | PageTableFlags::USER_ACCESSIBLE
+                    | PageTableFlags::NO_EXECUTE
+            }
+            UserPageAccess::ReadExecute => {
+                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
+            }
+        }
+    }
+
+    fn update_user_page_access(
+        &mut self,
+        root: PhysFrame<Size4KiB>,
+        page: Page<Size4KiB>,
+        access: UserPageAccess,
+    ) -> Result<(), MappingError> {
+        let mut mapper = self
+            .root_mapper(root)
+            .map_err(|_| MappingError::InvalidPageTableRoot)?;
+        let flags = Self::user_page_flags(access);
+        let flush = unsafe { mapper.update_flags(page, flags) }.map_err(MappingError::FlagUpdate)?;
+        flush.flush();
+        Ok(())
+    }
+
     fn map_user_page(
         &mut self,
         root: PhysFrame<Size4KiB>,
@@ -983,22 +1077,7 @@ impl MemoryManager<'_> {
                 .as_mut_ptr::<u8>()
                 .write_bytes(0, PAGE_SIZE as usize)
         };
-        let flags = match access {
-            UserPageAccess::ReadOnly => {
-                PageTableFlags::PRESENT
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::NO_EXECUTE
-            }
-            UserPageAccess::ReadWrite => {
-                PageTableFlags::PRESENT
-                    | PageTableFlags::WRITABLE
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::NO_EXECUTE
-            }
-            UserPageAccess::ReadExecute => {
-                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE
-            }
-        };
+        let flags = Self::user_page_flags(access);
         let mut mapper = match self.root_mapper(root) {
             Ok(mapper) => mapper,
             Err(_) => {
@@ -1284,6 +1363,11 @@ unsafe fn create<'a>(
 
     let frame_allocator =
         unsafe { BootInfoFrameAllocator::new(boot_info, boot_info_address, physical_limit)? };
+    unsafe {
+        x86_64::registers::model_specific::Efer::update(|flags| {
+            flags.insert(x86_64::registers::model_specific::EferFlags::NO_EXECUTE_ENABLE);
+        });
+    }
     let level_4_table = unsafe { active_level_4_table(physical_memory_offset)? };
     let mapper = unsafe { OffsetPageTable::new(level_4_table, physical_memory_offset) };
 
