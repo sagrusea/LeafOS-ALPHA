@@ -2,31 +2,86 @@
 
 use super::compositor::Surface;
 
+const PATH: &str = "etc/wallpaper.conf";
+
+/// A preset name, an absolute image path, or a fallback preset followed by a path.
+pub(super) fn load() -> Option<(WallpaperPreset, Option<crate::image::Image>)> {
+    let mut buf = [0; 320];
+    let (len, total) = crate::fs::ext2::read_file(PATH, &mut buf).ok()??;
+    if total != len as u64 {
+        return None;
+    }
+    let mut lines = buf[..len].trim_ascii().split(|&b| b == b'\n');
+    let first = lines.next()?.trim_ascii();
+    let (fallback, path) = if first.starts_with(b"/") {
+        (WallpaperPreset::AuroraSlate, Some(first))
+    } else {
+        let preset = WallpaperPreset::ALL.into_iter().find(|p| p.label() == first)?;
+        (preset, lines.next().map(|line| line.trim_ascii()))
+    };
+    let image = path.and_then(|path| {
+        let path = core::str::from_utf8(path).ok()?.strip_prefix('/')?;
+        let limits = crate::image::WALLPAPER;
+        let bytes = crate::fs::ext2::read_file_vec(path, limits.max_file).ok()??;
+        limits.decode(&bytes).ok()
+    });
+    if path.is_some() && image.is_none() {
+        crate::serial_println!("[WARN] Wallpaper image unavailable, using {:?}", fallback);
+    }
+    Some((fallback, image))
+}
+
+pub(super) fn save() {
+    // Serialize mouse devices, but release GUI state before touching disk.
+    static SAVE: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+    let _guard = SAVE.lock();
+    let preset = super::state().lock().wallpaper_preset;
+    if let Err(error) = crate::fs::ext2::write_config(PATH, preset.label()) {
+        crate::serial_println!("[WARN] Wallpaper not saved: {:?}", error);
+    }
+}
+
 const PIXEL_BYTES: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WallpaperPreset {
+    Image,
     AuroraSlate,
     HorizonDusk,
     MinimalGrid,
+    BlueHour,
 }
 
 impl WallpaperPreset {
-    pub(super) const ALL: [Self; 3] = [Self::AuroraSlate, Self::HorizonDusk, Self::MinimalGrid];
+    pub(super) const ALL: [Self; 4] = [
+        Self::AuroraSlate,
+        Self::HorizonDusk,
+        Self::MinimalGrid,
+        Self::BlueHour,
+    ];
+
+    pub(super) fn next(self) -> Self {
+        let next = Self::ALL.iter().position(|&p| p == self).map_or(0, |i| i + 1);
+        Self::ALL[next % Self::ALL.len()]
+    }
 
     pub(super) const fn label(self) -> &'static [u8] {
         match self {
+            Self::Image => b"Image",
             Self::AuroraSlate => b"Aurora Slate",
             Self::HorizonDusk => b"Horizon Dusk",
             Self::MinimalGrid => b"Minimal Grid",
+            Self::BlueHour => b"Blue Hour",
         }
     }
 
     pub(super) const fn swatch(self) -> (u8, u8, u8) {
         match self {
+            Self::Image => (16, 25, 35),
             Self::AuroraSlate => (28, 74, 86),
             Self::HorizonDusk => (64, 38, 50),
             Self::MinimalGrid => (28, 32, 38),
+            Self::BlueHour => (68, 96, 153),
         }
     }
 }
@@ -69,9 +124,54 @@ pub(super) fn generate_wallpaper(surface: &mut Surface, preset: WallpaperPreset)
     }
     let pixels = surface.pixels_mut();
     match preset {
+        WallpaperPreset::Image => pixels.chunks_exact_mut(4).for_each(|p| {
+            p.copy_from_slice(&[16, 25, 35, 255]);
+        }),
         WallpaperPreset::AuroraSlate => generate_aurora_slate(pixels, width, height),
         WallpaperPreset::HorizonDusk => generate_horizon_dusk(pixels, width, height),
         WallpaperPreset::MinimalGrid => generate_minimal_grid(pixels, width, height),
+        WallpaperPreset::BlueHour => generate_blue_hour(pixels, width, height),
+    }
+}
+
+/// Moonrise over three ridgelines. Heights are in thousandths of the screen.
+fn generate_blue_hour(pixels: &mut [u8], width: usize, height: usize) {
+    const RIDGES: [([i32; 9], [u8; 3]); 3] = [
+        ([510, 420, 580, 540, 630, 490, 570, 405, 520], [71, 87, 143]),
+        ([540, 630, 590, 695, 660, 720, 610, 580, 480], [40, 63, 106]),
+        ([660, 710, 790, 760, 835, 800, 730, 665, 640], [16, 35, 65]),
+    ];
+    let scale = width.min(height) as i64;
+    let radius = (scale / 14).max(1);
+    for x in 0..width {
+        let phase = x * 8 * 256 / width;
+        let segment = phase / 256;
+        let t = (phase % 256) as i32;
+        let heights =
+            RIDGES.map(|(points, _)| (points[segment] * (256 - t) + points[segment + 1] * t) / 256);
+        let dx = x as i64 - (width * 3 / 4) as i64;
+        for y in 0..height {
+            let v = (y * 1000 / height) as i32;
+            let dy = y as i64 - (height * 3 / 10) as i64;
+            let distance2 = dx * dx + dy * dy;
+            let moon = ((radius * radius - distance2) * 128 / radius + 128).clamp(0, 256) as u32;
+            let glow = (110 - distance2 * 6 / (radius * radius)).max(0) as u32;
+            let offset = (y * width + x) * PIXEL_BYTES;
+            for c in 0..3 {
+                let sky = lerp_u8([14, 23, 58][c], [142, 164, 222][c], (v * 256 / 640) as u32);
+                let mut color = blend_channel(
+                    blend_channel(sky, [232, 179, 214][c], glow),
+                    [255, 238, 211][c],
+                    moon,
+                );
+                for (ridge, (_, rgb)) in RIDGES.iter().enumerate() {
+                    let opacity = ((v - heights[ridge]) * 128 + 128).clamp(0, 256) as u32;
+                    color = blend_channel(color, rgb[c], opacity);
+                }
+                pixels[offset + c] = clamp_u8(i32::from(color) + dither_offset(x, y));
+            }
+            pixels[offset + 3] = 255;
+        }
     }
 }
 

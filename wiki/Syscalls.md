@@ -98,8 +98,24 @@ non-empty (except where noted), and contain no NUL bytes.
 | 34 | `surface_create` | `leafos_surface_create` |
 | 35 | `surface_present` | `leafos_surface_present` |
 | 36 | `surface_destroy` | `leafos_surface_destroy` |
+| 62 | `resolve` | `leafos_resolve` |
+| 63 | `dns_server` | `leafos_dns_server` |
 
 ---
+
+## DNS
+
+`leafos_resolve(host, length)` accepts a numeric IPv4 address or an ASCII
+hostname of up to 253 characters plus an optional trailing dot. Exclude the
+terminating NUL. The result is a nonnegative IPv4 value, most significant
+octet first, suitable for `leafos_connect` or `leafos_ping`. Numeric addresses
+skip DNS. A failed lookup returns `LEAFOS_EHOSTUNREACH` and the eight-second
+deadline returns `LEAFOS_ETIMEDOUT`.
+
+`leafos_dns_server(0, 0)` returns the active IPv4 resolver. Root can call
+`leafos_dns_server(1, ipv4)` to set the override and save it on ext2 or pass zero as the
+address to follow DHCP. The default and fallback are `1.1.1.1`.
+`leafos_net_info` continues to report the address advertised by DHCP.
 
 ## Console and input
 
@@ -589,12 +605,20 @@ per task.
 
 - **Arguments:** `RDI=surface ID`, `RSI=x`, `RDX=y`, `R10=width`, `R8=height`
 - **Returns:** `0` on success, or `LEAFOS_EINVAL` (unknown surface or window),
-  `LEAFOS_EFAULT` (buffer no longer readable)
+  `LEAFOS_EFAULT` (buffer no longer readable), `LEAFOS_ENOMEM` (snapshot allocation failed)
 - **C wrapper:** `leafos_result_t leafos_surface_present(leafos_u64 surface_id, leafos_size_t x, leafos_size_t y, leafos_size_t width, leafos_size_t height)`
 
-Copies the dirty sub-rectangle `(x, y, width, height)` from the surface's user
-buffer into the owning window's content area. The rectangle is clipped to the
-surface, window, and screen bounds.
+Copies the dirty sub-rectangle `(x, y, width, height)` from the user buffer
+to the window's retained pixel layer. Coordinates are relative to the client
+area, which excludes the 40-pixel title bar and one-pixel side and bottom
+borders. The compositor clips the update, preserves other pixels and queues
+the result for the next frame. A failed copy leaves the previous frame intact.
+Within a `gui_frame` transaction the replacement becomes visible on commit.
+
+Applications decode images and video in user space and submit pixels through
+the same surface API. The compositor draws rectangles and text over the
+snapshot. A full client background clears the snapshot. See the
+[viewer and benchmarks](cmd.md#image-viewer).
 
 ### 36 — `surface_destroy`
 

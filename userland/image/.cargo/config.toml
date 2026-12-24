@@ -1,0 +1,11 @@
+[build]
+target = "../../src/kernel/x86_64-leafos.json"
+target-dir = "../../build/view-app/rust"
+
+[unstable]
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
+
+[target.x86_64-leafos]
+rustflags = ["-C", "code-model=large", "-C", "relocation-model=static"]

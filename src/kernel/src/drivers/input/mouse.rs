@@ -200,6 +200,9 @@ pub fn initialize() {
 pub fn interrupt_byte() -> bool {
     let value = unsafe { Port::<u8>::new(DATA).read() };
     if let Some(event) = MOUSE.lock().byte(value) {
+        if crate::drivers::usb::hid::mouse_active() {
+            return false;
+        }
         EVENTS.lock().push(event);
         true
     } else {
@@ -207,7 +210,19 @@ pub fn interrupt_byte() -> bool {
     }
 }
 
+pub(crate) fn resume_at(x: i32, y: i32) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut mouse = MOUSE.lock();
+        mouse.x = x;
+        mouse.y = y;
+        *EVENTS.lock() = MouseEventQueue::new();
+    });
+}
+
 pub fn process_pending() {
+    if crate::drivers::usb::hid::mouse_active() {
+        return;
+    }
     let mut pending: Option<MouseEvent> = None;
     for _ in 0..EVENT_CAPACITY {
         let event = EVENTS.lock().pop();

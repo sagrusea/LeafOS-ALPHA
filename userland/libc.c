@@ -924,6 +924,11 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
 
     while (done < total) {
         ssize_t n = read(stream->fd, out + done, total - done);
+        if (n < 0 && stream->fd == STDIN_FILENO && errno == EAGAIN) {
+            if (done) break;
+            leafos_yield();
+            continue;
+        }
         if (n < 0) {
             stream->err = 1;
             break;

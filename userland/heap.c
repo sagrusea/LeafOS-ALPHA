@@ -44,12 +44,17 @@ static inline int is_valid_header(block_header_t *header) {
 
 /* Add a block to the free list */
 static void add_to_free_list(block_header_t *block) {
-    block->next = free_list;
-    block->prev = NULL;
-    if (free_list) {
-        free_list->prev = block;
+    block_header_t *next = free_list;
+    block_header_t *prev = NULL;
+    while (next && (leafos_size_t)next < (leafos_size_t)block) {
+        prev = next;
+        next = next->next;
     }
-    free_list = block;
+    block->prev = prev;
+    block->next = next;
+    if (prev) prev->next = block;
+    else free_list = block;
+    if (next) next->prev = block;
 }
 
 /* Remove a block from the free list */
@@ -66,28 +71,13 @@ static void remove_from_free_list(block_header_t *block) {
     block->prev = NULL;
 }
 
-/* Coalesce adjacent free blocks */
-static block_header_t *coalesce(block_header_t *block) {
-    /* Try to coalesce with next block */
-    block_header_t *next = (block_header_t *)((char *)block + block->size);
-    if ((char *)next < (char *)block + block->size + 4096 && /* sanity check */
-        is_valid_header(next) && next->free) {
+/* Only inspect known free blocks. An allocation can end at an unmapped page. */
+static void merge_next(block_header_t *block) {
+    block_header_t *next = block->next;
+    if (next && (char *)block + block->size == (char *)next) {
         remove_from_free_list(next);
         block->size += next->size;
     }
-
-    /* Try to coalesce with previous block */
-    block_header_t *prev = block->prev;
-    if (prev && is_valid_header(prev) && prev->free) {
-        /* Check if prev is actually adjacent */
-        if ((char *)prev + prev->size == (char *)block) {
-            remove_from_free_list(prev);
-            prev->size += block->size;
-            block = prev;
-        }
-    }
-
-    return block;
 }
 
 /* Split a block if it's large enough */
@@ -114,7 +104,7 @@ static block_header_t *request_memory(leafos_size_t size) {
     void *addr = leafos_mmap(NULL, pages, LEAFOS_PROT_READ | LEAFOS_PROT_WRITE,
                              LEAFOS_MAP_PRIVATE | LEAFOS_MAP_ANONYMOUS, -1, 0);
     
-    if (addr == (void *)-1 || addr == NULL) {
+    if ((leafos_result_t)addr < 0 || addr == NULL) {
         return NULL;
     }
 
@@ -192,8 +182,9 @@ void leafos_free(void *ptr) {
     }
 
     block->free = 1;
-    block = coalesce(block);
     add_to_free_list(block);
+    merge_next(block);
+    if (block->prev) merge_next(block->prev);
 }
 
 void *leafos_realloc(void *ptr, leafos_size_t size) {

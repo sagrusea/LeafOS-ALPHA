@@ -10,10 +10,10 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use fontdue::{Font, FontSettings, Metrics};
 
-const REGULAR_BYTES: &[u8] = include_bytes!("../../../../../rootfs/fonts/DMSans-Regular.ttf");
-const SEMIBOLD_BYTES: &[u8] = include_bytes!("../../../../../rootfs/fonts/DMSans-SemiBold.ttf");
-const BOLD_BYTES: &[u8] = include_bytes!("../../../../../rootfs/fonts/DMSans-Bold.ttf");
-const MONO_BYTES: &[u8] = include_bytes!("../../../../../rootfs/fonts/IBMPlexMono-Regular.ttf");
+const REGULAR_BYTES: &[u8] = include_bytes!("../../../../../rootfs/usr/share/fonts/DMSans-Regular.ttf");
+const SEMIBOLD_BYTES: &[u8] = include_bytes!("../../../../../rootfs/usr/share/fonts/DMSans-SemiBold.ttf");
+const BOLD_BYTES: &[u8] = include_bytes!("../../../../../rootfs/usr/share/fonts/DMSans-Bold.ttf");
+const MONO_BYTES: &[u8] = include_bytes!("../../../../../rootfs/usr/share/fonts/IBMPlexMono-Regular.ttf");
 
 const PIXEL_BYTES: usize = 4;
 

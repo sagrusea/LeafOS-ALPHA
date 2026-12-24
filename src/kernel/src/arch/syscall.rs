@@ -124,6 +124,21 @@ pub const SYS_CHMOD: u64 = 47;
 /// `rdi=mask`.
 pub const SYS_UMASK: u64 = 48;
 pub const SYS_HWINFO: u64 = 49;
+pub const SYS_GUI_FRAME: u64 = 50;
+pub const SYS_AUDIO_WRITE: u64 = 51;
+/// Same arguments as FD_READ/WRITE, but never sleep waiting for pipe data or space.
+pub const SYS_FD_TRY_READ: u64 = 52;
+pub const SYS_FD_TRY_WRITE: u64 = 53;
+pub const SYS_SOCKET: u64 = 54;
+pub const SYS_CONNECT: u64 = 55;
+pub const SYS_BIND: u64 = 56;
+pub const SYS_LISTEN: u64 = 57;
+pub const SYS_ACCEPT: u64 = 58;
+pub const SYS_NET_INFO: u64 = 59;
+pub const SYS_PING: u64 = 60;
+pub const SYS_NET_CONFIG: u64 = 61;
+pub const SYS_RESOLVE: u64 = 62;
+pub const SYS_DNS_SERVER: u64 = 63;
 
 pub const GRND_NONBLOCK: u64 = 1;
 pub const GRND_RANDOM: u64 = 2;
@@ -162,6 +177,12 @@ pub const SYS_ERR_ENOENT: u64 = (-2i64) as u64;
 pub const SYS_ERR_EEXIST: u64 = (-17i64) as u64;
 pub const SYS_ERR_ENOTDIR: u64 = (-20i64) as u64;
 pub const SYS_ERR_EMFILE: u64 = (-24i64) as u64;
+pub const SYS_ERR_ENFILE: u64 = (-23i64) as u64;
+pub const SYS_ERR_EADDRINUSE: u64 = (-98i64) as u64;
+pub const SYS_ERR_ENETDOWN: u64 = (-100i64) as u64;
+pub const SYS_ERR_ETIMEDOUT: u64 = (-110i64) as u64;
+pub const SYS_ERR_ECONNREFUSED: u64 = (-111i64) as u64;
+pub const SYS_ERR_EHOSTUNREACH: u64 = (-113i64) as u64;
 pub const SYS_ERR_ERANGE: u64 = (-34i64) as u64;
 pub const SYS_ERR_ENOTEMPTY: u64 = (-39i64) as u64;
 pub const SYSCALL_NOT_IMPLEMENTED: u64 = (-38i64) as u64;
@@ -381,8 +402,8 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_SPAWN => sys_spawn(frame),
         SYS_WAIT => sys_wait(frame),
         SYS_SPAWN_WITH_ARGUMENTS => sys_spawn_with_arguments(frame),
-        SYS_FD_READ => sys_fd_read(frame),
-        SYS_FD_WRITE => sys_fd_write(frame),
+        SYS_FD_READ | SYS_FD_TRY_READ => sys_fd_read(frame),
+        SYS_FD_WRITE | SYS_FD_TRY_WRITE => sys_fd_write(frame),
         SYS_PIPE => sys_pipe(frame),
         SYS_CLOSE => sys_close(frame),
         SYS_DUP2 => sys_dup2(frame),
@@ -390,6 +411,19 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_GUI_CREATE_WINDOW => sys_gui_create_window(frame),
         SYS_GUI_POLL_EVENT => sys_gui_poll_event(frame),
         SYS_GUI_CLOSE_WINDOW => sys_gui_close_window(frame),
+        SYS_GUI_FRAME => {
+            if frame.rdi > u32::MAX as u64 || frame.rsi > 1 {
+                return SYS_ERR_EINVAL;
+            }
+            let owner = crate::tasking::scheduler::current_task_id()
+                .map(|task| task.get())
+                .unwrap_or(0);
+            if crate::gui::window_frame(owner, frame.rdi as u32, frame.rsi == 1) {
+                0
+            } else {
+                SYS_ERR_EINVAL
+            }
+        }
         SYS_GUI_DRAW_RECT => sys_gui_draw_rect(frame),
         SYS_GUI_DRAW_TEXT => sys_gui_draw_text(frame),
         SYS_GUI_DRAW_TEXT_ROWS => sys_gui_draw_text_rows(frame),
@@ -419,6 +453,13 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_CHMOD => sys_chmod(frame),
         SYS_UMASK => sys_umask(frame),
         SYS_HWINFO => sys_hwinfo(frame),
+        SYS_SOCKET | SYS_CONNECT | SYS_BIND | SYS_LISTEN | SYS_ACCEPT | SYS_PING
+        | SYS_RESOLVE | SYS_DNS_SERVER => {
+            sys_network(frame).unwrap_or_else(|error| error)
+        }
+        SYS_NET_INFO => sys_net_info(frame),
+        SYS_NET_CONFIG => sys_net_config(frame),
+        SYS_AUDIO_WRITE => sys_audio_write(frame),
         SYS_SHUTDOWN => sys_shutdown(),
         _ => SYSCALL_NOT_IMPLEMENTED,
     }
@@ -617,6 +658,15 @@ pub(crate) fn hardware_report() -> alloc::string::String {
     if let Some(size) = crate::fs::archive_bytes() {
         let _ = writeln!(report, "Boot archive: {} KiB (read-only)", size.div_ceil(1024));
     }
+    crate::drivers::usb::hid::append_mouse_info(&mut report);
+    let network = crate::drivers::net::status();
+    // Older shells reserve 512 bytes for the entire hardware report.
+    for line in network.split_inclusive('\n') {
+        if report.len() + line.len() > 512 {
+            break;
+        }
+        report.push_str(line);
+    }
     report
 }
 
@@ -637,14 +687,16 @@ fn hardware_report_fits_shell_buffer() {
     let report = hardware_report();
     crate::serial_println!("{}", report);
     assert!(report.len() <= 512);
-    for label in ["RAM:", "GPU:", "Storage (ext2):", "Online CPUs:"] {
+    for label in ["RAM:", "GPU:", "Storage (ext2):", "Online CPUs:", "Net:"] {
         assert!(report.contains(label));
     }
 }
 
 #[inline(never)]
 fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
-    let required = core::mem::size_of::<SysInfo>();
+    // Keep the original five-word ABI for existing applications.
+    let base = core::mem::size_of::<SysInfo>();
+    let required = if frame.rsi >= (base + 8) as u64 { base + 8 } else { base };
     if frame.rsi < required as u64 {
         return SYS_ERR_EINVAL;
     }
@@ -680,12 +732,13 @@ fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
         info.active_task_count,
         info.max_task_count,
         info.cpu_count,
+        crate::drivers::battery::status(),
     ];
-    let mut output = [0u8; core::mem::size_of::<SysInfo>()];
+    let mut output = [0u8; core::mem::size_of::<SysInfo>() + 8];
     for (index, field) in fields.into_iter().enumerate() {
         output[index * 8..index * 8 + 8].copy_from_slice(&field.to_le_bytes());
     }
-    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, &output).is_err() {
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, &output[..required]).is_err() {
         return SYS_ERR_EFAULT;
     }
     0
@@ -777,6 +830,11 @@ fn encode_gui_event(event: crate::gui::GuiEvent) -> [u8; 32] {
             output[8..16].copy_from_slice(&i64::from(x).to_le_bytes());
             output[16..24].copy_from_slice(&i64::from(y).to_le_bytes());
             output[24] = button;
+        }
+        crate::gui::GuiEvent::Resized { width, height } => {
+            output[0] = 5;
+            output[8..16].copy_from_slice(&(width as u64).to_le_bytes());
+            output[16..24].copy_from_slice(&(height as u64).to_le_bytes());
         }
         crate::gui::GuiEvent::Closed => {
             output[0] = 3;
@@ -890,13 +948,13 @@ fn sys_gui_draw_text(frame: &SyscallFrame) -> u64 {
 fn sys_gui_draw_text_rows(frame: &SyscallFrame) -> u64 {
     if frame.rdi > u32::MAX as u64
         || frame.rdx == 0
-        || frame.rdx > crate::gui::MAX_WINDOW_TEXT as u64
+        || frame.rdx > crate::gui::MAX_TEXT_BATCH as u64
     {
         return SYS_ERR_EINVAL;
     }
     let count = frame.rdx as usize;
     let byte_length = count * core::mem::size_of::<crate::gui::GuiTextRow>();
-    let mut rows = [crate::gui::GuiTextRow::EMPTY; crate::gui::MAX_WINDOW_TEXT];
+    let mut rows = [crate::gui::GuiTextRow::EMPTY; crate::gui::MAX_TEXT_BATCH];
     if crate::tasking::scheduler::copy_from_current_user(frame.rsi, unsafe {
         core::slice::from_raw_parts_mut(rows.as_mut_ptr().cast::<u8>(), byte_length)
     })
@@ -978,6 +1036,195 @@ fn sys_task_list(frame: &SyscallFrame) -> u64 {
     }
 }
 
+fn net_errno(error: crate::net::Error) -> u64 {
+    use crate::net::Error;
+    match error {
+        Error::Offline => SYS_ERR_ENETDOWN,
+        Error::Invalid => SYS_ERR_EINVAL,
+        Error::Full => SYS_ERR_ENFILE,
+        Error::InUse => SYS_ERR_EADDRINUSE,
+        Error::WouldBlock => SYS_ERR_EAGAIN,
+        Error::Refused => SYS_ERR_ECONNREFUSED,
+        Error::DnsFailed => SYS_ERR_EHOSTUNREACH,
+        Error::Timeout => SYS_ERR_ETIMEDOUT,
+        Error::BrokenPipe => SYS_ERR_EPIPE,
+        Error::ConfigIo => SYS_ERR_EIO,
+    }
+}
+
+fn install_socket(socket: crate::net::Socket) -> Result<u64, u64> {
+    let fd = crate::tasking::fd::FileDescriptor::Socket(alloc::sync::Arc::new(socket));
+    crate::scheduler::install_current_fd(fd)
+        .map(|id| id as u64)
+        .map_err(|error| match error {
+            crate::scheduler::SchedulerError::Full => SYS_ERR_EMFILE,
+            _ => SYS_ERR_EIO,
+        })
+}
+
+// Never keep an extra socket reference on a sleeping task's kernel stack.
+// Task termination can discard that stack without unwinding it.
+fn wait_socket<T>(
+    fd: usize,
+    operation: impl Fn(&crate::net::Socket) -> Result<T, crate::net::Error>,
+) -> Result<T, u64> {
+    loop {
+        let result = operation(
+            crate::scheduler::current_socket(fd)
+                .as_deref()
+                .ok_or(SYS_ERR_EINVAL)?,
+        );
+        match result {
+            Err(crate::net::Error::WouldBlock) => {
+                crate::scheduler::sleep_ticks(1).map_err(|_| SYS_ERR_EIO)?
+            }
+            other => return other.map_err(net_errno),
+        }
+    }
+}
+
+#[inline(never)]
+fn sys_network(frame: &SyscallFrame) -> Result<u64, u64> {
+    use crate::net::Socket;
+    let ip = |value| {
+        u32::try_from(value)
+            .map(core::net::Ipv4Addr::from)
+            .map_err(|_| SYS_ERR_EINVAL)
+    };
+    if frame.rax == SYS_SOCKET {
+        // AF_INET, SOCK_STREAM, default protocol or IPPROTO_TCP.
+        if frame.rdi != 2 || frame.rsi != 1 || !matches!(frame.rdx, 0 | 6) {
+            return Err(SYS_ERR_EINVAL);
+        }
+        return install_socket(Socket::open().map_err(net_errno)?);
+    }
+    if frame.rax == SYS_PING {
+        return crate::net::ping(ip(frame.rdi)?).map_err(net_errno);
+    }
+    if frame.rax == SYS_DNS_SERVER {
+        return match frame.rdi {
+            0 => Ok(crate::net::dns_server().to_bits() as u64),
+            1 if !crate::scheduler::current_is_privileged() => Err(SYS_ERR_EPERM),
+            1 => {
+                let server = ip(frame.rsi)?;
+                crate::net::settings::change_dns((!server.is_unspecified()).then_some(server))
+                    .map_err(net_errno)?;
+                Ok(0)
+            }
+            _ => Err(SYS_ERR_EINVAL),
+        };
+    }
+    if frame.rax == SYS_RESOLVE {
+        // Up to 253 ASCII characters and an optional final dot.
+        let mut name = [0; 254];
+        if !(1..=name.len() as u64).contains(&frame.rsi) {
+            return Err(SYS_ERR_EINVAL);
+        }
+        let bytes = &mut name[..frame.rsi as usize];
+        crate::scheduler::copy_from_current_user(frame.rdi, bytes).map_err(|_| SYS_ERR_EFAULT)?;
+        let host = core::str::from_utf8(bytes).map_err(|_| SYS_ERR_EINVAL)?;
+        return crate::net::resolve(host).map(|ip| ip.to_bits() as u64).map_err(net_errno);
+    }
+    let fd = frame.rdi as usize;
+    let socket = || crate::scheduler::current_socket(fd).ok_or(SYS_ERR_EINVAL);
+    match frame.rax {
+        SYS_CONNECT | SYS_BIND => {
+            let address = ip(frame.rsi)?;
+            let port = u16::try_from(frame.rdx).map_err(|_| SYS_ERR_EINVAL)?;
+            if frame.rax == SYS_BIND {
+                socket()?.bind(address, port).map_err(net_errno)?;
+            } else {
+                socket()?.connect(address, port).map_err(net_errno)?;
+                wait_socket(fd, Socket::connected)?;
+            }
+        }
+        SYS_LISTEN if frame.rsi == 1 => socket()?.listen().map_err(net_errno)?,
+        SYS_ACCEPT => return install_socket(wait_socket(fd, Socket::accept)?),
+        _ => return Err(SYS_ERR_EINVAL),
+    }
+    Ok(0)
+}
+
+fn sys_net_config(frame: &SyscallFrame) -> u64 {
+    if !crate::scheduler::current_is_privileged() {
+        return SYS_ERR_EPERM;
+    }
+    let (Ok(address), Ok(prefix), Ok(gateway)) = (
+        u32::try_from(frame.rdi), u8::try_from(frame.rsi), u32::try_from(frame.rdx),
+    ) else {
+        return SYS_ERR_EINVAL;
+    };
+    match crate::net::settings::change_address(address.into(), prefix, gateway.into()) {
+        Ok(()) => 0,
+        Err(error) => net_errno(error),
+    }
+}
+
+fn sys_net_info(frame: &SyscallFrame) -> u64 {
+    // leafos_net_info_t uses octet arrays so there is no native padding or endianness.
+    let mut bytes = [0u8; 20];
+    if frame.rsi < bytes.len() as u64 {
+        return SYS_ERR_EINVAL;
+    }
+    if crate::scheduler::validate_current_user_range(frame.rdi, bytes.len(), true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    // Callers opting into leafos_net_report_t get a status line even when
+    // DHCP hasn't acquired an address. Preserve the 20-byte ABI and errno.
+    let config = crate::net::ipv4_config();
+    if frame.rsi >= 180 {
+        // The original extended ABI has a 160-byte text field.
+        let mut storage = [0u8; 384];
+        let capacity = if frame.rsi >= 404 { 384 } else { 160 };
+        let line = &mut storage[..capacity];
+        let status = crate::drivers::net::status();
+        let count = status.len().min(line.len() - 1);
+        line[..count].copy_from_slice(&status.as_bytes()[..count]);
+        let Some(dst) = frame.rdi.checked_add(bytes.len() as u64) else {
+            return SYS_ERR_EFAULT;
+        };
+        if crate::scheduler::copy_to_current_user(dst, line).is_err() {
+            return SYS_ERR_EFAULT;
+        }
+        if config.is_none() {
+            if let Some(mac) = crate::net::mac_address() {
+                bytes[..6].copy_from_slice(&mac);
+            }
+            if crate::scheduler::copy_to_current_user(frame.rdi, &bytes).is_err() {
+                return SYS_ERR_EFAULT;
+            }
+        }
+    }
+    let Some(config) = config else {
+        return SYS_ERR_ENETDOWN;
+    };
+    bytes[..6].copy_from_slice(&config.mac);
+    bytes[6] = config.prefix_len;
+    bytes[8..12].copy_from_slice(&config.address.octets());
+    if let Some(ip) = config.gateway {
+        bytes[12..16].copy_from_slice(&ip.octets());
+    }
+    if let Some(ip) = config.dns {
+        bytes[16..20].copy_from_slice(&ip.octets());
+    }
+    if crate::scheduler::copy_to_current_user(frame.rdi, &bytes).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    0
+}
+
+// Socket readiness changes on the next service poll. Sleeping one tick avoids
+// a missed wakeup between checking the socket and blocking the current task.
+fn wait_for_fd(fd: usize, reading: bool) -> Result<(), u64> {
+    if crate::scheduler::current_socket(fd).is_some() {
+        crate::scheduler::sleep_ticks(1).map_err(|_| SYS_ERR_EIO)
+    } else if reading && fd == crate::tasking::fd::STDIN {
+        Err(SYS_ERR_EAGAIN)
+    } else {
+        crate::scheduler::block_now().map_err(|_| SYS_ERR_EIO)
+    }
+}
+
 #[inline(never)]
 fn sys_fd_read(frame: &SyscallFrame) -> u64 {
     if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 {
@@ -996,11 +1243,11 @@ fn sys_fd_read(frame: &SyscallFrame) -> u64 {
             Ok(count) => break count,
             Err(crate::tasking::scheduler::SchedulerError::InvalidFd) => return SYS_ERR_EINVAL,
             Err(crate::tasking::scheduler::SchedulerError::WouldBlock) => {
-                if frame.rdi as usize == crate::tasking::fd::STDIN {
+                if frame.rax == SYS_FD_TRY_READ {
                     return SYS_ERR_EAGAIN;
                 }
-                if crate::tasking::scheduler::block_now().is_err() {
-                    return SYS_ERR_EIO;
+                if let Err(error) = wait_for_fd(frame.rdi as usize, true) {
+                    return error;
                 }
             }
             Err(crate::tasking::scheduler::SchedulerError::BrokenPipe) => return SYS_ERR_EPIPE,
@@ -1079,8 +1326,11 @@ fn sys_fd_write(frame: &SyscallFrame) -> u64 {
             }
             Err(crate::tasking::scheduler::SchedulerError::InvalidFd) => return SYS_ERR_EINVAL,
             Err(crate::tasking::scheduler::SchedulerError::WouldBlock) => {
-                if crate::tasking::scheduler::block_now().is_err() {
-                    return SYS_ERR_EIO;
+                if frame.rax == SYS_FD_TRY_WRITE {
+                    return SYS_ERR_EAGAIN;
+                }
+                if let Err(error) = wait_for_fd(frame.rdi as usize, false) {
+                    return error;
                 }
             }
             Err(crate::tasking::scheduler::SchedulerError::BrokenPipe) => return SYS_ERR_EPIPE,
@@ -1354,6 +1604,20 @@ fn sys_wait(frame: &SyscallFrame) -> u64 {
         Err(crate::tasking::scheduler::SchedulerError::ChildRunning) => SYS_ERR_EIO,
         Err(_) => SYS_ERR_EIO,
     }
+}
+
+#[inline(never)]
+fn sys_audio_write(frame: &SyscallFrame) -> u64 {
+    let len = frame.rsi as usize;
+    if len > MAX_SYSCALL_BUFFER || len % 4 != 0 {
+        return SYS_ERR_EINVAL;
+    }
+    let Some(task) = crate::scheduler::current_task_id() else { return SYS_ERR_EIO };
+    let mut buffer = [0u8; MAX_SYSCALL_BUFFER];
+    if len != 0 && crate::scheduler::copy_from_current_user(frame.rdi, &mut buffer[..len]).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    crate::devices::audio::write(task.get() as u64, &buffer[..len]).unwrap_or(SYS_ERR_EIO)
 }
 
 #[inline(never)]
@@ -1826,6 +2090,7 @@ fn sys_surface_present(frame: &SyscallFrame) -> u64 {
     ) {
         Ok(_) => 0,
         Err(crate::gui::PresentSurfaceError::InvalidWindow) => SYS_ERR_EINVAL,
+        Err(crate::gui::PresentSurfaceError::NoMemory) => SYS_ERR_ENOMEM,
         Err(crate::gui::PresentSurfaceError::CopyFailed) => SYS_ERR_EFAULT,
     }
 }
@@ -2085,7 +2350,7 @@ fn fallback_random_u64() -> u64 {
     z ^ (z >> 31)
 }
 
-fn next_random_u64(prefer_rdseed: bool) -> u64 {
+pub(crate) fn next_random_u64(prefer_rdseed: bool) -> u64 {
     if prefer_rdseed {
         if let Some(value) = try_rdseed_u64() {
             return value;
@@ -2239,6 +2504,53 @@ pub unsafe fn install_cpu_local(cpu_index: usize) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn network_syscalls_reject_invalid_arguments_before_blocking() {
+        let call = |rax, rdi, rsi, rdx| {
+            let mut frame = SyscallFrame {
+                rax,
+                rdi,
+                rsi,
+                rdx,
+                ..SyscallFrame::default()
+            };
+            syscall_dispatch(&mut frame)
+        };
+        assert_eq!(call(SYS_SOCKET, 2, 2, 0), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_SOCKET, 2, 1, 17), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_CONNECT, 1, 1 << 32, 80), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_BIND, 0, 0, 65536), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_PING, 1 << 32, 0, 0), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_RESOLVE, 0, 0, 0), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_RESOLVE, 0, 255, 0), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_DNS_SERVER, 2, 0, 0), SYS_ERR_EINVAL);
+        assert_eq!(call(SYS_NET_INFO, 0, 19, 0), SYS_ERR_EINVAL);
+        crate::scheduler::with_test_user_task(&[], || {
+            assert_eq!(call(SYS_NET_INFO, 0, 20, 0), SYS_ERR_EFAULT);
+            assert_eq!(call(SYS_RESOLVE, 0, 3, 0), SYS_ERR_EFAULT);
+            assert_eq!(call(SYS_DNS_SERVER, 0, 0, 0), 0x01010101);
+            assert_eq!(call(SYS_DNS_SERVER, 1, 0xe0000001, 0), SYS_ERR_EINVAL);
+            assert_eq!(call(SYS_DNS_SERVER, 1, 0x08080808, 0), 0);
+            assert_eq!(call(SYS_DNS_SERVER, 0, 0, 0), 0x08080808);
+            assert_eq!(call(SYS_DNS_SERVER, 1, 0, 0), 0);
+            assert_eq!(call(SYS_DNS_SERVER, 0, 0, 0), 0x01010101);
+            assert_eq!(call(SYS_DNS_SERVER, 1, 0x01010101, 0), 0);
+            assert_eq!(call(SYS_ACCEPT, 1, 0, 0), SYS_ERR_EINVAL);
+            assert_eq!(call(SYS_LISTEN, 1, 1, 0), SYS_ERR_EINVAL);
+        });
+    }
+
+    #[test_case]
+    fn gui_resize_event_encodes_pixel_dimensions() {
+        let resized = encode_gui_event(crate::gui::GuiEvent::Resized {
+            width: 1024,
+            height: 768,
+        });
+        assert_eq!(resized[0], 5);
+        assert_eq!(&resized[8..16], &1024u64.to_le_bytes());
+        assert_eq!(&resized[16..24], &768u64.to_le_bytes());
+    }
 
     #[test_case]
     fn gui_click_event_encoding_preserves_signed_local_coordinates() {
@@ -3838,7 +4150,7 @@ mod tests {
 
         scheduler::with_test_user_task(&[], || {
             let self_id = scheduler::current_task_id().expect("test task id");
-            let kernel_id = scheduler::spawn_detached(|| loop {
+            let kernel_id = scheduler::spawn_detached("kill test", || loop {
                 core::hint::spin_loop();
             })
             .expect("spawn kernel task");
@@ -3891,7 +4203,7 @@ mod tests {
                 SYS_ERR_EPERM
             );
 
-            // Unprivileged task is authorized to target self (returns EINVAL because running).
+            // A running task can request its own termination at the next switch.
             assert_eq!(scheduler::can_current_kill(self_id), Ok(true));
             let kill_self = SyscallFrame {
                 rax: SYS_KILL,
@@ -3900,7 +4212,7 @@ mod tests {
             };
             assert_eq!(
                 syscall_dispatch(&kill_self as *const SyscallFrame as *mut SyscallFrame),
-                SYS_ERR_EINVAL
+                0
             );
 
             // Unprivileged task can kill its own child user task.
@@ -3963,7 +4275,7 @@ mod tests {
             assert!(buf >= mm::USER_SPACE_START && buf < mm::USER_SPACE_END);
 
             let self_id = scheduler::current_task_id().expect("self task id");
-            let other_id = scheduler::spawn_detached(|| loop {
+            let other_id = scheduler::spawn_detached("signal test", || loop {
                 core::hint::spin_loop();
             })
             .expect("spawn privileged peer");
@@ -4001,6 +4313,29 @@ mod tests {
             let mut prefix = [0; 11];
             scheduler::copy_from_current_user(buf, &mut prefix).expect("copy hardware info");
             assert_eq!(&prefix, b"Online CPUs");
+
+            let net_info = |len| dispatch(SyscallFrame {
+                rax: SYS_NET_INFO,
+                rdi: buf,
+                rsi: len,
+                ..SyscallFrame::default()
+            });
+            assert_eq!(net_info(20), SYS_ERR_ENETDOWN);
+            assert_eq!(net_info(180), SYS_ERR_ENETDOWN);
+            let mut line = [0; 160];
+            scheduler::copy_from_current_user(buf + 20, &mut line).expect("network status");
+            assert!(line.starts_with(b"Net: "));
+            assert_eq!(line[159], 0);
+            assert_eq!(net_info(404), SYS_ERR_ENETDOWN);
+            assert_eq!(dispatch(SyscallFrame {
+                rax: SYS_NET_CONFIG,
+                ..SyscallFrame::default()
+            }), SYS_ERR_EPERM);
+            assert_eq!(dispatch(SyscallFrame {
+                rax: SYS_DNS_SERVER,
+                rdi: 1,
+                ..SyscallFrame::default()
+            }), SYS_ERR_EPERM);
 
             // sys_task_list must hide privileged/other-user tasks.
             let count = dispatch(SyscallFrame {

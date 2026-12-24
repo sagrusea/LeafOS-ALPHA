@@ -1,0 +1,5 @@
+UEFI system partition (ESP)
+Loader   /EFI/BOOT/BOOTX64.EFI
+Kernel   /EFI/BOOT/kernel.bin
+Initrd   /EFI/BOOT/initrd.tar (ustar)
+Startup  /EFI/BOOT/startup.nsh

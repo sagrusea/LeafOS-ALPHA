@@ -850,7 +850,24 @@ fn writable_metadata() -> Result<Metadata, Ext2Error> {
     Ok(metadata)
 }
 
-fn resolve_parent<'a>(
+// All namespace mutations go through resolve_parent, including both
+// sides of a rename. Even uid 0 apps must use the typed settings calls.
+fn check_mutable_path(path: &str) -> Result<(), Ext2Error> {
+    match path.trim_start_matches('/').split('/').next() {
+        Some("etc" | "boot") => Err(Ext2Error::PermissionDenied),
+        _ => Ok(()),
+    }
+}
+
+fn resolve_parent(
+    metadata: Metadata,
+    path: &str,
+) -> Result<(u32, Inode, &[u8]), Ext2Error> {
+    check_mutable_path(path)?;
+    resolve_parent_inner(metadata, path)
+}
+
+fn resolve_parent_inner<'a>(
     metadata: Metadata,
     path: &'a str,
 ) -> Result<(u32, Inode, &'a [u8]), Ext2Error> {
@@ -1487,19 +1504,34 @@ pub fn remove_empty_directory(path: &str) -> Result<(), Ext2Error> {
 }
 
 pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
+    check_mutable_path(path)?;
+    write_file_inner(path, contents, None).map(|_| ())
+}
+
+/// Return false for a seek or a partial last block. The descriptor then uses
+/// the ordinary read/modify/write path. Check EOF under the writer lock.
+pub(crate) fn try_append_blocks(path: &str, offset: usize, data: &[u8]) -> Result<bool, Ext2Error> {
+    check_mutable_path(path)?;
+    write_file_inner(path, data, Some(offset))
+}
+
+pub(crate) fn write_config(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
+    if !matches!(path, "etc/dns.conf" | "etc/net.conf" | "etc/wallpaper.conf") {
+        return Err(Ext2Error::PermissionDenied);
+    }
+    write_file_inner(path, contents, None).map(|_| ())
+}
+
+fn write_file_inner(path: &str, contents: &[u8], append_at: Option<usize>) -> Result<bool, Ext2Error> {
     let _guard = EXT2_WRITE_LOCK.lock();
     let metadata = writable_metadata()?;
-    let (_, parent, name) = resolve_parent(metadata, path)?;
+    let (_, parent, name) = resolve_parent_inner(metadata, path)?;
     let pointer_capacity = metadata.block_size / 4;
     let single_capacity = single_indirect_capacity(metadata)?;
     let max_file_size = metadata
         .block_size
         .checked_mul(double_indirect_capacity(metadata)?)
         .ok_or(Ext2Error::UnsupportedFeature)?;
-    if contents.len() > max_file_size || contents.len() > u32::MAX as usize {
-        return Err(Ext2Error::UnsupportedFeature);
-    }
-
     let (inode_number, existing_inode) = match find_child(metadata, parent, name)? {
         Some(inode_number) => {
             let inode = read_inode(metadata, inode_number)?;
@@ -1517,12 +1549,25 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
             (0, None)
         }
     };
+    let prefix = append_at.unwrap_or(0);
+    if append_at.is_some()
+        && (prefix % metadata.block_size != 0
+            || existing_inode.is_none_or(|inode| inode.size != prefix as u64))
+    {
+        return Ok(false);
+    }
+    let size = prefix
+        .checked_add(contents.len())
+        .ok_or(Ext2Error::FileTooLarge)?;
+    if size > max_file_size || size > u32::MAX as usize {
+        return Err(Ext2Error::UnsupportedFeature);
+    }
     let new_inode = existing_inode.is_none();
     if new_inode {
         ensure_directory_entry_space(metadata, parent, name)?;
     }
 
-    let old_blocks = match existing_inode {
+    let mut old_blocks = match existing_inode {
         Some(inode) => collect_file_allocations(metadata, inode)?,
         None => Vec::new(),
     };
@@ -1540,12 +1585,43 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
     } else {
         inode_number
     };
-    let required_blocks = contents.len().div_ceil(metadata.block_size);
+    let required_blocks = size.div_ceil(metadata.block_size);
     let mut data_blocks = Vec::new();
     data_blocks
         .try_reserve_exact(required_blocks)
         .map_err(|_| Ext2Error::AllocationFailed)?;
     data_blocks.resize(required_blocks, 0);
+    // Keep complete data blocks in place. Rebuild pointer blocks privately,
+    // so rollback can always restore the original inode and its entire tree.
+    let retained = prefix / metadata.block_size;
+    if retained != 0 {
+        let inode = existing_inode.ok_or(Ext2Error::InvalidFilesystem)?;
+        let mut single = zeroed_block();
+        let mut double = zeroed_block();
+        let (mut single_id, mut double_id) = (0, 0);
+        // Writable volumes have one block group, hence one block bitmap.
+        let mut keep = zeroed_block();
+        for (index, block) in data_blocks[..retained].iter_mut().enumerate() {
+            *block = inode_data_block(
+                metadata,
+                inode,
+                index,
+                &mut single,
+                &mut single_id,
+                &mut double,
+                &mut double_id,
+            )?;
+            if *block == 0 {
+                return Ok(false);
+            }
+            let bit = (*block - metadata.first_data_block) as usize;
+            keep[bit / 8] |= 1 << (bit % 8);
+        }
+        old_blocks.retain(|&block| {
+            let bit = (block - metadata.first_data_block) as usize;
+            keep[bit / 8] & (1 << (bit % 8)) == 0
+        });
+    }
     let mut single_indirect = 0;
     let mut double_indirect = 0;
     let required_single_indirect = required_blocks > DIRECT_BLOCKS;
@@ -1566,7 +1642,7 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
     for leaf in &mut double_leaves {
         *leaf = allocate_data_block(metadata, &mut block_bitmap)?;
     }
-    for data_block in &mut data_blocks {
+    for data_block in &mut data_blocks[retained..] {
         *data_block = allocate_data_block(metadata, &mut block_bitmap)?;
     }
     let allocated_blocks = required_blocks
@@ -1574,12 +1650,12 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
         + usize::from(required_double_leaves != 0)
         + required_double_leaves;
     let allocated_block_count =
-        i32::try_from(allocated_blocks).map_err(|_| Ext2Error::InvalidFilesystem)?;
+        i32::try_from(allocated_blocks - retained).map_err(|_| Ext2Error::InvalidFilesystem)?;
 
     for (index, contents_chunk) in contents.chunks(metadata.block_size).enumerate() {
         let mut data = zeroed_block();
         data[..contents_chunk.len()].copy_from_slice(contents_chunk);
-        write_block(metadata, data_blocks[index], &data)?;
+        write_block(metadata, data_blocks[retained + index], &data)?;
     }
     if single_indirect != 0 {
         let mut pointer_block = zeroed_block();
@@ -1643,7 +1719,7 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
             metadata,
             allocated_inode,
             file_mode,
-            u32::try_from(contents.len()).map_err(|_| Ext2Error::UnsupportedFeature)?,
+            u32::try_from(size).map_err(|_| Ext2Error::UnsupportedFeature)?,
             1,
             &direct_blocks,
             single_indirect,
@@ -1677,7 +1753,7 @@ pub fn write_file(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
         }
         return Err(error);
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn capacity_bytes() -> Option<(u64, u64)> {
@@ -2000,6 +2076,7 @@ pub fn check_read_permission(path: &str) -> Result<(), Ext2Error> {
 
 /// Check that the current caller has write permission on `path`.
 pub fn check_write_permission(path: &str) -> Result<(), Ext2Error> {
+    check_mutable_path(path)?;
     let inode = lookup(path)?.ok_or(Ext2Error::NotFound)?;
     require_inode_permission(inode, PERM_WRITE)
 }
@@ -2018,6 +2095,7 @@ pub fn inode_mode(path: &str) -> Result<Option<u16>, Ext2Error> {
 /// Update the permission bits (`0o7777`) of an ext2 inode.
 /// Only root (`uid == 0`) or the inode owner may change its permissions.
 pub fn chmod(path: &str, mode: u16) -> Result<(), Ext2Error> {
+    check_mutable_path(path)?;
     let _guard = EXT2_WRITE_LOCK.lock();
     let metadata = writable_metadata()?;
     let inode_number = find_inode_number(metadata, path)?.ok_or(Ext2Error::NotFound)?;

@@ -78,6 +78,7 @@ pub struct File {
 pub enum FileDescriptor {
     Stdin,
     Console,
+    Socket(Arc<crate::net::Socket>),
     PipeRead(Arc<Mutex<Pipe>>),
     PipeWrite(Arc<Mutex<Pipe>>),
     FileWrite(Arc<Mutex<FileWrite>>),
@@ -90,6 +91,7 @@ impl Clone for FileDescriptor {
         match self {
             Self::Stdin => Self::Stdin,
             Self::Console => Self::Console,
+            Self::Socket(socket) => Self::Socket(socket.clone()),
             Self::PipeRead(pipe) => {
                 pipe.lock().readers += 1;
                 Self::PipeRead(pipe.clone())
@@ -116,7 +118,7 @@ impl Drop for FileDescriptor {
                 let mut pipe = pipe.lock();
                 pipe.writers = pipe.writers.saturating_sub(1);
             }
-            Self::Stdin | Self::Console | Self::FileWrite(_) | Self::FileRead(_) | Self::File(_) => {}
+            Self::Stdin | Self::Console | Self::Socket(_) | Self::FileWrite(_) | Self::FileRead(_) | Self::File(_) => {}
         }
     }
 }
@@ -321,6 +323,7 @@ pub fn stat(descriptor: &FileDescriptor) -> Result<(u64, u64), StatError> {
         FileDescriptor::Stdin
         | FileDescriptor::Console
         | FileDescriptor::PipeRead(_)
+        | FileDescriptor::Socket(_)
         | FileDescriptor::PipeWrite(_) => Err(StatError::Invalid),
     }
 }
@@ -396,12 +399,18 @@ pub fn seek(descriptor: &FileDescriptor, offset: i64, whence: u64) -> Result<u64
         | FileDescriptor::Console
         | FileDescriptor::PipeRead(_)
         | FileDescriptor::PipeWrite(_)
+        | FileDescriptor::Socket(_)
         | FileDescriptor::FileWrite(_) => Err(SeekError::Invalid),
     }
 }
 
 pub fn read(descriptor: &FileDescriptor, output: &mut [u8]) -> Result<usize, ReadError> {
     match descriptor {
+        FileDescriptor::Socket(socket) => socket.read(output).map_err(|error| match error {
+            crate::net::Error::WouldBlock => ReadError::WouldBlock,
+            crate::net::Error::Invalid => ReadError::Invalid,
+            _ => ReadError::Io,
+        }),
         FileDescriptor::Stdin => {
             if output.is_empty() {
                 return Ok(0);
@@ -482,6 +491,12 @@ fn write_inner(
     owner: Option<u64>,
 ) -> Result<usize, WriteError> {
     match descriptor {
+        FileDescriptor::Socket(socket) => socket.write(input).map_err(|error| match error {
+            crate::net::Error::WouldBlock => WriteError::WouldBlock,
+            crate::net::Error::BrokenPipe => WriteError::BrokenPipe,
+            crate::net::Error::Invalid => WriteError::Invalid,
+            _ => WriteError::Io,
+        }),
         FileDescriptor::Console => {
             let owner = match owner {
                 Some(owner) => owner,
@@ -523,14 +538,21 @@ fn write_inner(
             let mut file = file.lock();
             let path =
                 core::str::from_utf8(&file.path[..file.path_len]).map_err(|_| WriteError::Io)?;
-            let mut contents = crate::fs::ext2::read_file_vec(path, usize::MAX)
-                .map_err(|_| WriteError::Io)?
-                .unwrap_or_default();
             let start = usize::try_from(file.offset).map_err(|_| WriteError::Io)?;
             let end = start
                 .checked_add(input.len())
                 .and_then(|end| u64::try_from(end).ok())
                 .ok_or(WriteError::Io)?;
+            if start != 0
+                && crate::fs::ext2::try_append_blocks(path, start, input)
+                    .map_err(|_| WriteError::Io)?
+            {
+                file.offset = end;
+                return Ok(input.len());
+            }
+            let mut contents = crate::fs::ext2::read_file_vec(path, usize::MAX)
+                .map_err(|_| WriteError::Io)?
+                .unwrap_or_default();
             if end > contents.len() as u64 {
                 contents.resize(start, 0);
                 contents.extend_from_slice(input);

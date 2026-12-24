@@ -213,6 +213,7 @@ enum Command<'a> {
     PrintWorkingDirectory,
     Settings,
     SetColor(&'a [u8]),
+    SetDns(&'a [u8]),
     SetResolution(&'a [u8]),
     SetMouseInverse,
     Info(Option<&'a [u8]>),
@@ -344,6 +345,9 @@ fn parse_command(line: &[u8]) -> Command<'_> {
         let (target, payload) = split_first_word(value);
         if target.eq_ignore_ascii_case(b"col") {
             return Command::SetColor(trim_spaces(payload));
+        }
+        if target.eq_ignore_ascii_case(b"dns") {
+            return Command::SetDns(trim_spaces(payload));
         }
         if target.eq_ignore_ascii_case(b"res") {
             return Command::SetResolution(trim_spaces(payload));
@@ -878,7 +882,7 @@ fn print_process_list() {
     sort_task_snapshot(&mut tasks);
     let mut count = 0;
     gop_println!(
-        "{:>5}  {:>8}  {:<12}  {:>8}  TYPE",
+        "{:>5}  {:>8}  {:<12}  {:>8}  TYPE  NAME",
         "ID",
         "PARENT",
         "STATE",
@@ -898,15 +902,16 @@ fn print_process_list() {
         } else if task.is_user {
             "user app"
         } else {
-            "kernel task"
+            "kernel"
         };
         gop_println!(
-            "{:>5}  {:>8}  {:<12}  {:>8?}  {}",
+            "{:>5}  {:>8}  {:<12}  {:>8?}  {}  {}",
             task.id.get(),
             task.parent.map_or(0, |parent| parent.get()),
             state,
             task.exit_code,
-            task_type
+            task_type,
+            task.display_name()
         );
     }
     gop_println!("{} scheduled task(s).", count);
@@ -1479,6 +1484,28 @@ fn print_software_info() {
     );
 }
 
+fn set_dns(value: &[u8]) {
+    if !value.is_empty() {
+        if !crate::scheduler::current_is_privileged() {
+            gop_println!("set dns requires root");
+            return;
+        }
+        let server = if value.eq_ignore_ascii_case(b"dhcp") {
+            None
+        } else if let Some(ip) = core::str::from_utf8(value).ok().and_then(|s| s.parse().ok()) {
+            Some(ip)
+        } else {
+            gop_println!("Usage: set dns [IPv4|dhcp]");
+            return;
+        };
+        if crate::net::set_dns(server).is_err() {
+            gop_println!("Invalid DNS address");
+            return;
+        }
+    }
+    gop_println!("DNS  {}", crate::net::dns_server());
+}
+
 fn execute(
     line: &[u8],
     current_dir: &mut [u8; PATH_CAPACITY],
@@ -1550,6 +1577,7 @@ fn execute(
             gop_println!("  set col <color>      Set text color (name or #RRGGBB)");
             gop_println!("  set res <w>:<h>      Check a requested resolution, e.g. 1280:720");
             gop_println!("  set mouse inverse    Toggle natural mouse-wheel scrolling");
+            gop_println!("  set dns [IPv4|dhcp]  Show or change DNS for this boot");
         }
         Command::Clear => {
             let cleared = crate::scheduler::current_task_id()
@@ -1930,7 +1958,8 @@ fn execute(
                 Err(_) => gop_println!("Invalid current directory."),
             }
         }
-        Command::Settings => gop_println!("set col <name|#RRGGBB> | set res <width>:<height>"),
+        Command::Settings => gop_println!("set col <name|#RRGGBB> | set res <width>:<height> | set dns [IPv4|dhcp]"),
+        Command::SetDns(value) => set_dns(value),
         Command::SetColor(value) => match parse_color(value) {
             Some((red, green, blue)) => {
                 crate::framebuffer::set_color(red, green, blue);
@@ -2256,6 +2285,7 @@ mod tests {
         assert_eq!(parse_command(b"cd"), Command::ChangeDirectory(b""));
         assert_eq!(parse_command(b"pwd"), Command::PrintWorkingDirectory);
         assert_eq!(parse_command(b"set col cyan"), Command::SetColor(b"cyan"));
+        assert_eq!(parse_command(b"set dns dhcp"), Command::SetDns(b"dhcp"));
         assert_eq!(
             parse_command(b"set mouse inverse"),
             Command::SetMouseInverse

@@ -1,23 +1,25 @@
 use super::compositor::{Rect, Surface};
 use super::fonts::{FontId, draw_text_ttf, measure_text_ttf};
-use super::renderer::{queue_pending_gui_frame};
+use super::renderer::queue_pending_gui_frame;
 use super::{backend as framebuffer, state};
 use crate::sync::{Mutex, Once};
 use crate::time::rtc;
 
 const PASSWORD_CAPACITY: usize = 32;
-const CARD_WIDTH: usize = 400;
+const CARD_WIDTH: usize = 368;
 const CARD_HEIGHT: usize = 190;
 const CARD_BACKGROUND: (u8, u8, u8) = (24, 37, 53);
 const CARD_BORDER: (u8, u8, u8) = (58, 79, 100);
 const INPUT_BACKGROUND: (u8, u8, u8) = (13, 22, 34);
-const BUTTON_BACKGROUND: (u8, u8, u8) = (43, 125, 112);
+const BUTTON_BACKGROUND: (u8, u8, u8) = (116, 227, 197);
 const TEXT: (u8, u8, u8) = (234, 243, 252);
 const MUTED: (u8, u8, u8) = (148, 168, 188);
 const ERROR: (u8, u8, u8) = (244, 126, 132);
 const AVATAR_BACKGROUND: (u8, u8, u8) = (43, 125, 112);
 const AVATAR_TEXT: (u8, u8, u8) = (234, 243, 252);
-const CLOCK_FONT_SIZE: u16 = 52;
+fn clock_size(width: usize, height: usize) -> u16 {
+    (height / 7).min(width / 4).clamp(32, 96) as u16
+}
 const GREETING_FONT_SIZE: u16 = 18;
 const AVATAR_INITIAL_FONT_SIZE: u16 = 16;
 const LABEL_FONT_SIZE: u16 = 14;
@@ -193,7 +195,7 @@ impl LockScreenState {
 }
 
 fn rtc_hour_minute() -> (u32, u32) {
-    let (tv_sec, _) = crate::time::rtc::clock_realtime();
+    let (tv_sec, _) = rtc::clock_realtime();
     let secs_today = tv_sec.rem_euclid(86_400) as u32;
     (secs_today / 3_600, (secs_today % 3_600) / 60)
 }
@@ -218,18 +220,9 @@ pub(super) fn is_visible() -> bool {
     lock_state().lock().is_visible()
 }
 
-fn queue_update_at(old_cursor: (i32, i32), full_redraw: bool) {
-    let mut gui = state().lock();
-    queue_pending_gui_frame(&mut gui, old_cursor, full_redraw);
-}
-
 fn queue_update(full_redraw: bool) {
     let mut gui = state().lock();
-    // Key input never moves the pointer: it is still drawn at `gui.cursor`
-    // unless an unflushed mouse frame holds an older position, which
-    // `queue_pending_gui_frame` preserves via `get_or_insert`.
-    let cursor = gui.cursor;
-    queue_pending_gui_frame(&mut gui, cursor, full_redraw);
+    queue_pending_gui_frame(&mut gui, full_redraw);
 }
 
 pub fn lock_screen() {
@@ -281,7 +274,7 @@ pub(super) fn handle_mouse(x: i32, y: i32, buttons: u8) -> bool {
         return false;
     }
 
-    let (click_started, moved, old_cursor) = {
+    let (click_started, moved) = {
         let mut gui = state().lock();
         let old_cursor = gui.cursor;
         let click_started = buttons & 1 != 0 && gui.mouse_buttons & 1 == 0;
@@ -289,7 +282,7 @@ pub(super) fn handle_mouse(x: i32, y: i32, buttons: u8) -> bool {
         gui.mouse_buttons = buttons;
         gui.dragging = None;
         gui.resizing = None;
-        (click_started, old_cursor != (x, y), old_cursor)
+        (click_started, old_cursor != (x, y))
     };
 
     let update = if click_started && point_in_unlock_button(x, y) {
@@ -304,9 +297,9 @@ pub(super) fn handle_mouse(x: i32, y: i32, buttons: u8) -> bool {
     };
 
     match update {
-        Update::FullRedraw => queue_update_at(old_cursor, true),
-        Update::Redraw => queue_update_at(old_cursor, false),
-        Update::Consumed if moved => queue_update_at(old_cursor, false),
+        Update::FullRedraw => queue_update(true),
+        Update::Redraw => queue_update(false),
+        Update::Consumed if moved => queue_update(false),
         _ => {}
     }
     true
@@ -317,7 +310,8 @@ fn card_bounds(screen_width: usize, screen_height: usize) -> (usize, usize, usiz
     let height = CARD_HEIGHT.min(screen_height);
     (
         screen_width.saturating_sub(width) / 2,
-        screen_height.saturating_sub(height) / 2,
+        (screen_height.saturating_sub(height) / 2 + (screen_height / 9).min(88))
+            .min(screen_height.saturating_sub(height)),
         width,
         height,
     )
@@ -328,13 +322,18 @@ pub(super) fn floating_damage(
     screen_width: usize,
     screen_height: usize,
 ) -> (usize, usize, usize, usize) {
-    let (clock_width, clock_height) = measure_text_ttf(FontId::Bold, CLOCK_FONT_SIZE, "88:88");
+    let (clock_width, clock_height) = measure_text_ttf(
+        FontId::Bold,
+        clock_size(screen_width, screen_height),
+        "88:88",
+    );
     let (greeting_width, greeting_height) =
         measure_text_ttf(FontId::Regular, GREETING_FONT_SIZE, greeting_str());
     let band_height = clock_height + FLOATING_GAP + greeting_height + FLOATING_BOTTOM_MARGIN;
     let card = card_bounds(screen_width, screen_height);
     let top = card.1.saturating_sub(band_height);
-    let width = (clock_width.max(greeting_width) + FLOATING_HORIZONTAL_PADDING * 2).min(screen_width);
+    let width =
+        (clock_width.max(greeting_width) + FLOATING_HORIZONTAL_PADDING * 2).min(screen_width);
     (
         screen_width.saturating_sub(width) / 2,
         top,
@@ -418,7 +417,7 @@ fn point_in_unlock_button(x: i32, y: i32) -> bool {
         && (y as usize) < button.1.saturating_add(button.3)
 }
 
-fn copy_wallpaper_rect_into(
+pub(super) fn copy_wallpaper_rect_into(
     wallpaper: &Surface,
     origin_x: usize,
     origin_y: usize,
@@ -468,14 +467,18 @@ pub(super) fn draw_floating(wallpaper: &Surface) {
         b'0' + (minute % 10) as u8,
     ];
     let clock_text = core::str::from_utf8(&clock[..5]).unwrap_or("00:00");
-    let (clock_width, clock_height) = measure_text_ttf(FontId::Bold, CLOCK_FONT_SIZE, clock_text);
+    let (clock_width, clock_height) = measure_text_ttf(
+        FontId::Bold,
+        clock_size(screen_width, screen_height),
+        clock_text,
+    );
     let clock_x = bounds.2.saturating_sub(clock_width) / 2;
     draw_text_ttf(
         &mut surface,
         clock_x,
         0,
         FontId::Bold,
-        CLOCK_FONT_SIZE,
+        clock_size(screen_width, screen_height),
         TEXT,
         clock_text,
     );
@@ -490,7 +493,7 @@ pub(super) fn draw_floating(wallpaper: &Surface) {
         greeting_y,
         FontId::Regular,
         GREETING_FONT_SIZE,
-        MUTED,
+        TEXT,
         greeting,
     );
 
@@ -510,24 +513,34 @@ pub(super) fn draw_floating(wallpaper: &Surface) {
 
 /// Draws the compact lock card (avatar badge, password field, and unlock pill)
 /// into a RAM surface and flushes it once to the framebuffer.
-pub(super) fn draw_card(screen_width: usize, screen_height: usize) {
+pub(super) fn draw_card_background(surface: &mut Surface) {
+    let (width, height) = (surface.width(), surface.height());
+    surface.rounded(Rect::new(0, 0, width, height), 24, CARD_BORDER);
+    surface.rounded(
+        Rect::new(1, 1, width.saturating_sub(2), height.saturating_sub(2)),
+        23,
+        CARD_BACKGROUND,
+    );
+}
+
+pub(super) fn draw_card(wallpaper: &Surface) {
+    let (screen_width, screen_height) = (wallpaper.width(), wallpaper.height());
     let lock = *lock_state().lock();
     let card = card_bounds(screen_width, screen_height);
     let Some(mut surface) = Surface::new(card.2, card.3) else {
         return;
     };
 
-    // Subtle 1px border around the card body.
-    surface.fill_rect(Rect::new(0, 0, card.2, card.3), CARD_BORDER);
-    surface.fill_rect(
-        Rect::new(1, 1, card.2.saturating_sub(2), card.3.saturating_sub(2)),
-        CARD_BACKGROUND,
-    );
+    copy_wallpaper_rect_into(wallpaper, card.0, card.1, &mut surface);
+    draw_card_background(&mut surface);
 
-    // Circular avatar badge for `matej`, centered above the card contents.
     let avatar_x = card.2.saturating_sub(AVATAR_SIZE) / 2;
     let avatar_y = AVATAR_TOP;
-    draw_circle(&mut surface, avatar_x, avatar_y, AVATAR_RADIUS, AVATAR_BACKGROUND);
+    surface.rounded(
+        Rect::new(avatar_x, avatar_y, AVATAR_SIZE, AVATAR_SIZE),
+        AVATAR_RADIUS,
+        AVATAR_BACKGROUND,
+    );
     let (initial_width, initial_height) =
         measure_text_ttf(FontId::SemiBold, AVATAR_INITIAL_FONT_SIZE, "m");
     draw_text_ttf(
@@ -556,17 +569,19 @@ pub(super) fn draw_card(screen_width: usize, screen_height: usize) {
         // Clean centered input box with monospace masked glyphs.
         let input_width = INPUT_WIDTH.min(card.2.saturating_sub(24));
         let input_x = card.2.saturating_sub(input_width) / 2;
-        surface.fill_rect(
+        surface.rounded(
             Rect::new(input_x, INPUT_TOP, input_width, INPUT_HEIGHT),
+            14,
             CARD_BORDER,
         );
-        surface.fill_rect(
+        surface.rounded(
             Rect::new(
                 input_x + 1,
                 INPUT_TOP + 1,
                 input_width.saturating_sub(2),
                 INPUT_HEIGHT.saturating_sub(2),
             ),
+            13,
             INPUT_BACKGROUND,
         );
         let masked = [b'*'; PASSWORD_CAPACITY];
@@ -603,8 +618,9 @@ pub(super) fn draw_card(screen_width: usize, screen_height: usize) {
     let button_height = BUTTON_HEIGHT.min(card.3.saturating_sub(BUTTON_TOP));
     let button_x = (card.2 - button_width) / 2;
     let button_y = BUTTON_TOP;
-    surface.fill_rect(
+    surface.rounded(
         Rect::new(button_x, button_y, button_width, button_height),
+        button_height / 2,
         BUTTON_BACKGROUND,
     );
     let button_label = if lock.setting_password {
@@ -620,7 +636,7 @@ pub(super) fn draw_card(screen_width: usize, screen_height: usize) {
         button_y + button_height.saturating_sub(label_height) / 2,
         FontId::SemiBold,
         BUTTON_FONT_SIZE,
-        TEXT,
+        (13, 36, 42),
         button_label,
     );
 
@@ -638,34 +654,13 @@ pub(super) fn draw_card(screen_width: usize, screen_height: usize) {
     mark_card_drawn(&mut lock_state().lock());
 }
 
-/// Fills an axis-aligned circle into `surface` using its per-row horizontal
-/// extent, so the avatar badge looks round without any per-pixel square
-/// artifacts.
-fn draw_circle(surface: &mut Surface, x: usize, y: usize, radius: usize, color: (u8, u8, u8)) {
-    if radius == 0 {
-        return;
-    }
-    for row in 0..radius * 2 {
-        let dy = row as i64 - radius as i64 + 1;
-        let squared = (radius as i64 * radius as i64 - dy * dy).max(0) as usize;
-        let mut chord = 0usize;
-        while (chord + 1) * (chord + 1) <= squared {
-            chord += 1;
-        }
-        surface.fill_rect(
-            Rect::new(x + radius.saturating_sub(chord), y + row, chord * 2, 1),
-            color,
-        );
-    }
-}
-
 pub(super) fn draw_overlay(wallpaper: &Surface) {
     let lock = *lock_state().lock();
     if !lock.is_visible() {
         return;
     }
     draw_floating(wallpaper);
-    draw_card(wallpaper.width(), wallpaper.height());
+    draw_card(wallpaper);
 }
 
 pub(super) fn card_damage(

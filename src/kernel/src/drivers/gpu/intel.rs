@@ -569,6 +569,38 @@ impl Scanout {
             }
         }
         let ok = self.service(pixels, crate::timer::ticks());
+        self.finish_service(ok)
+    }
+
+    fn busy(&self) -> bool {
+        self.queue.pending.is_some() || self.blitter.pending() || !self.queue.changes.empty()
+    }
+
+    // Shutdown cannot rely on another GUI service pass or on PIT interrupts.
+    // Allow time for an earlier flip, a buffer repair and the final flip.
+    pub(super) fn drain_for_shutdown(&mut self, pixels: &[u8]) -> bool {
+        let start = stats::tsc();
+        self.drain_until(pixels, || stats::tsc().wrapping_sub(start) >= 300_000_000)
+    }
+
+    fn drain_until(&mut self, pixels: &[u8], mut expired: impl FnMut() -> bool) -> bool {
+        for _ in 0..250_000 {
+            if !self.busy() {
+                return self.finish_service(true);
+            }
+            if expired() {
+                break;
+            }
+            if !self.service(pixels, crate::timer::ticks()) {
+                return self.finish_service(false);
+            }
+            core::hint::spin_loop();
+        }
+        crate::serial_println!("[WARN] Intel shutdown frame timed out");
+        self.finish_service(false)
+    }
+
+    fn finish_service(&mut self, ok: bool) -> bool {
         if !ok {
             // Only re-arm our plane on a timeout. Never program a powered
             // down pipe or replace a surface installed by another owner.
@@ -588,12 +620,7 @@ impl Scanout {
             SINGLE.store(true, Ordering::Release);
             stats::update(|c| c.pending = false);
         }
-        NEEDS_SERVICE.store(
-            ok && (self.queue.pending.is_some()
-                || self.blitter.pending()
-                || !self.queue.changes.empty()),
-            Ordering::Release,
-        );
+        NEEDS_SERVICE.store(ok && self.busy(), Ordering::Release);
         ok
     }
 
@@ -867,6 +894,60 @@ mod tests {
         assert!(d.service(&pixels, 4));
         assert!(d.queue.pending.is_none());
         assert!(d.queue.changes.empty());
+    }
+
+    #[test_case]
+    fn shutdown_drains_queued_card_and_its_flip_without_timer_interrupts() {
+        let mut regs = [0; 128];
+        let mut power = [0; 260];
+        let mut buffers = [[0u32; 32]; 2];
+        let mut d = simulation(&mut regs, &mut power, &mut buffers);
+        let mut pixels = [0; 128];
+        let pipe = d.pipe;
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            pixels[0] = 1;
+            assert!(d.present(&pixels, &[(0, 0, 4, 2)]));
+            // The disk flush finished before the first card reached the screen.
+            pixels[0] = 2;
+            assert!(d.present(&pixels, &[(0, 0, 1, 1)]));
+            assert_eq!(buffers[1][0], 1);
+            let mut polls = 0;
+            assert!(d.drain_until(&pixels, || {
+                polls += 1;
+                if polls == 2 || polls == 4 {
+                    pipe.write(PLANE_SURFLIVE, pipe.read(PLANE_SURF));
+                }
+                polls > 4
+            }));
+            assert_eq!(polls, 4);
+            assert_eq!(buffers[d.queue.live][0], 2);
+            assert!(!d.busy());
+            assert!(!needs_service());
+        });
+    }
+
+    #[test_case]
+    fn shutdown_falls_back_when_the_plane_stalls_and_ticks_stop() {
+        let mut regs = [0; 128];
+        let mut power = [0; 260];
+        let mut buffers = [[0u32; 32]; 2];
+        let mut d = simulation(&mut regs, &mut power, &mut buffers);
+        let pixels = [1; 128];
+        let single = single_buffer();
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            assert!(d.present(&pixels, &[(0, 0, 4, 2)]));
+            let before = buffers;
+            let mut polls = 0;
+            assert!(!d.drain_until(&pixels, || {
+                polls += 1;
+                polls >= 3
+            }));
+            assert_eq!(polls, 3);
+            assert_eq!(buffers, before);
+            assert_eq!(d.pipe.read(PLANE_SURF), d.boot);
+            assert!(!needs_service());
+            SINGLE.store(single, Ordering::Release);
+        });
     }
 
     #[test_case]

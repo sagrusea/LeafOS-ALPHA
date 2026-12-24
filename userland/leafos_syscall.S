@@ -59,6 +59,20 @@ leafos_spawn_with_arguments_common:
     syscall
     ret
 
+.global leafos_fd_try_read
+.type leafos_fd_try_read, @function
+leafos_fd_try_read:
+    mov eax, 52
+    syscall
+    ret
+
+.global leafos_fd_try_write
+.type leafos_fd_try_write, @function
+leafos_fd_try_write:
+    mov eax, 53
+    syscall
+    ret
+
 .global leafos_fd_read
 .type leafos_fd_read, @function
 leafos_fd_read:
@@ -154,6 +168,13 @@ leafos_gui_close_window:
     syscall
     ret
 
+.global leafos_gui_frame
+.type leafos_gui_frame, @function
+leafos_gui_frame:
+    mov eax, 50
+    syscall
+    ret
+
 .global leafos_gui_draw_rect
 .type leafos_gui_draw_rect, @function
 leafos_gui_draw_rect:
@@ -243,7 +264,7 @@ leafos_shutdown:
 .global leafos_mmap
 .type leafos_mmap, @function
 leafos_mmap:
-    mov r10, r8
+    mov r10, rcx
     mov eax, 31
     syscall
     ret
@@ -364,9 +385,36 @@ leafos_chmod:
     syscall
     ret
 
+.global leafos_audio_write
+.type leafos_audio_write, @function
+leafos_audio_write:
+    mov eax, 51
+    syscall
+    ret
+
 .global leafos_umask
 .type leafos_umask, @function
 leafos_umask:
     mov eax, 48
     syscall
     ret
+
+.macro net_call name, number
+.global \name
+.type \name, @function
+\name:
+    mov eax, \number
+    syscall
+    ret
+.endm
+
+net_call leafos_socket, 54
+net_call leafos_connect, 55
+net_call leafos_bind, 56
+net_call leafos_listen, 57
+net_call leafos_accept, 58
+net_call leafos_net_info, 59
+net_call leafos_ping, 60
+net_call leafos_net_config, 61
+net_call leafos_resolve, 62
+net_call leafos_dns_server, 63

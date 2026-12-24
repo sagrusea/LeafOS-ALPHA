@@ -19,6 +19,7 @@ pub fn init() {
 
 pub(crate) fn on_interrupt() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::devices::audio::tick();
 }
 
 pub fn ticks() -> u64 {

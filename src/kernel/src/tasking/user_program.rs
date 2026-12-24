@@ -14,12 +14,12 @@ pub const RAW_PROGRAM_MAX_SIZE: usize = 64 * 1024;
 const APP_MAGIC: &[u8; 8] = b"LEAFAPP\0";
 const APP_VERSION: u16 = 1;
 const APP_HEADER_SIZE: usize = 48;
-const APP_MAX_MEMORY_SIZE: usize = 128 * 1024;
+const APP_MAX_MEMORY_SIZE: usize = 512 * 1024;
 pub const MAX_PROGRAM_ARGUMENTS: usize = 16;
 pub const MAX_PROGRAM_ARGUMENT_BYTES: usize = 1024;
 pub const MAX_PROGRAM_ENV_VARS: usize = 16;
 pub const MAX_PROGRAM_ENV_BYTES: usize = 1024;
-pub const DEFAULT_ENV: &[&str] = &["PATH=/apps:/", "TMPDIR=/tmp", "CPATH=/include"];
+pub const DEFAULT_ENV: &[&str] = &["PATH=/apps:/", "TMPDIR=/var/tmp", "CPATH=/usr/include", "HOME=/home/user"];
 pub const USER_STACK_SIZE: usize = 32 * 1024;
 pub const USER_STACK_SIZE_MIN: usize = 4 * 1024;      // 4 KiB minimum
 pub const USER_STACK_SIZE_MAX: usize = 1024 * 1024;   // 1 MiB maximum
@@ -161,6 +161,7 @@ pub fn load_from_ext2_with_arguments_and_stack(
     };
     match crate::fs::ext2::read_file_vec(path, max_size) {
         Ok(Some(image)) => load_image(path, &image, arguments, user_stack_size),
+        Err(crate::fs::ext2::Ext2Error::FileTooLarge) => Err(ProgramError::ImageTooLarge),
         Ok(None) | Err(_) => {
             let rel = path.trim_start_matches('/');
             if let Ok(Some(image)) = crate::fs::read_file(rel) {
@@ -701,7 +702,8 @@ fn load_segments(
         Ok(()) => Ok(LoadedProgram {
             address_space,
             entry: VirtAddr::new(RAW_PROGRAM_BASE + entry_offset as u64),
-            stack: VirtAddr::new(USER_STACK_TOP),
+            // Keep calls and local variables below the argv and envp storage.
+            stack: VirtAddr::new(argument_vector.as_u64() & !15),
             argument_count,
             argument_vector,
             environment_vector,

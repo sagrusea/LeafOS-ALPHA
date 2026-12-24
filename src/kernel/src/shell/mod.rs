@@ -219,18 +219,24 @@ fn rescue_memory(owner: u64, has_gui: bool) {
 }
 
 fn rescue_processes(owner: u64, has_gui: bool) {
-    let mut output = String::from("PID STATE TYPE\n");
     let mut tasks = alloc::vec::Vec::new();
     crate::tasking::scheduler::collect_task_snapshot(&mut tasks);
+    tasks.sort_unstable_by_key(|task| task.id.get());
+    let width = tasks.last().map_or(3, |task| {
+        (task.id.get().ilog10() as usize + 1).max(3)
+    });
+    let mut output = format!("{:>width$}  STATE       TYPE    NAME\n", "PID");
+    output.push_str(&format!("{:->width$}  ----------  ------  ----\n", ""));
     for task in tasks {
         if task.is_idle {
             continue;
         }
         output.push_str(&format!(
-            "{} {:?} {}\n",
+            "{:>width$}  {:<10}  {:<6}  {}\n",
             task.id.get(),
-            task.state,
-            if task.is_user { "user" } else { "kernel" }
+            format!("{:?}", task.state),
+            if task.is_user { "user" } else { "kernel" },
+            task.display_name()
         ));
     }
     rescue_write(owner, has_gui, output.as_bytes());

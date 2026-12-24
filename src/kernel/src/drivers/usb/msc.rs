@@ -419,6 +419,10 @@ pub fn was_detected() -> bool {
     MSC_DETECTED.load(Ordering::Acquire)
 }
 
+pub(super) fn attached_slot() -> Option<u8> {
+    MSC_STATE.get().map(|state| state.lock().slot_id)
+}
+
 pub fn is_available() -> bool {
     MSC_STATE.get().is_some()
 }

@@ -172,10 +172,12 @@ impl DamageTracker {
 }
 
 /// An independent, transparent RGBA backing surface for one window.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Surface {
     width: usize,
     height: usize,
     pixels: Vec<u8>,
+    opaque_inset: Option<usize>,
 }
 
 impl Surface {
@@ -191,6 +193,7 @@ impl Surface {
             width,
             height,
             pixels,
+            opaque_inset: None,
         })
     }
 
@@ -207,14 +210,20 @@ impl Surface {
         if width == 0 || height == 0 {
             return false;
         }
-        let mut pixels = Vec::new();
-        if pixels.try_reserve_exact(byte_len).is_err() {
-            return false;
+        // Keep the allocation across drag samples. Resize callers repaint the surface.
+        if byte_len > self.pixels.capacity() {
+            let extra = byte_len - self.pixels.len();
+            let slack = byte_len / 8;
+            if self.pixels.try_reserve_exact(extra + slack).is_err()
+                && self.pixels.try_reserve_exact(extra).is_err()
+            {
+                return false;
+            }
         }
-        pixels.resize(byte_len, 0);
+        self.opaque_inset = None;
+        self.pixels.resize(byte_len, 0);
         self.width = width;
         self.height = height;
-        self.pixels = pixels;
         true
     }
 
@@ -231,10 +240,16 @@ impl Surface {
     }
 
     pub(super) fn pixels_mut(&mut self) -> &mut [u8] {
+        self.opaque_inset = None;
         &mut self.pixels
     }
 
+    pub(super) fn mark_opaque_interior(&mut self, inset: usize) {
+        self.opaque_inset = Some(inset);
+    }
+
     pub(super) fn clear_transparent(&mut self) {
+        self.opaque_inset = None;
         self.pixels.fill(0);
     }
 
@@ -263,6 +278,9 @@ impl Surface {
             else {
                 break;
             };
+            if byte == b' ' {
+                continue;
+            }
             let glyph = get_glyph_coverage(byte);
             for row in 0..8 {
                 for column in 0..8 {
@@ -280,7 +298,7 @@ impl Surface {
         }
     }
 
-    fn blend_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8), coverage: u8) {
+    pub(super) fn blend_pixel(&mut self, x: usize, y: usize, color: (u8, u8, u8), coverage: u8) {
         if coverage == u8::MAX {
             self.set_pixel(x, y, color);
             return;
@@ -289,6 +307,10 @@ impl Surface {
             return;
         }
         let offset = (y * self.width + x) * PIXEL_BYTES;
+        if self.pixels[offset + 3] == 0 {
+            self.pixels[offset..offset + 4].copy_from_slice(&[color.0, color.1, color.2, coverage]);
+            return;
+        }
         let inverse = u16::from(u8::MAX - coverage);
         let coverage = u16::from(coverage);
         let pixels = &mut self.pixels[offset..offset + PIXEL_BYTES];
@@ -311,9 +333,25 @@ impl Surface {
         self.pixels[offset + 3] = 0xff;
     }
 
+    /// Replace pixels, including transparent ones, without blending.
+    pub(super) fn copy_patch(&mut self, x: usize, y: usize, patch: &Surface) {
+        let w = self.width.saturating_sub(x).min(patch.width);
+        let h = self.height.saturating_sub(y).min(patch.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.opaque_inset = None;
+        for row in 0..h {
+            let dst = ((y + row) * self.width + x) * PIXEL_BYTES;
+            let src = row * patch.width * PIXEL_BYTES;
+            self.pixels[dst..dst + w * PIXEL_BYTES]
+                .copy_from_slice(&patch.pixels[src..src + w * PIXEL_BYTES]);
+        }
+    }
+
     /// Composite this surface at `(origin_x, origin_y)` into `destination`,
     /// touching only pixels inside the supplied destination-space clip.
-    fn composite_into(
+    pub(super) fn composite_into(
         &self,
         destination: &mut [u8],
         stride: usize,
@@ -337,6 +375,12 @@ impl Surface {
             let source_row = &self.pixels[source_row_start..source_row_start + row_bytes];
             let destination_row =
                 &mut destination[destination_row_start..destination_row_start + row_bytes];
+            // Rounded frames only need alpha blending along the top and bottom.
+            let y = source_y + row;
+            if self.opaque_inset.is_some_and(|inset| y >= inset && self.height - y > inset) {
+                destination_row.copy_from_slice(source_row);
+                continue;
+            }
             let mut column = 0;
             while column < target.width {
                 let offset = column * PIXEL_BYTES;
@@ -386,8 +430,10 @@ pub(super) struct Compositor {
     screen: Rect,
     output: Surface,
     wallpaper: Surface,
+    wallpaper_image: Option<crate::image::Image>,
     wallpaper_preset: WallpaperPreset,
     layers: Vec<WindowLayer>,
+    pub(super) dock: Option<super::dock::DockLayer>,
     damage: DamageTracker,
 }
 
@@ -403,8 +449,10 @@ impl Compositor {
             screen: Rect::new(0, 0, width, height),
             output,
             wallpaper,
+            wallpaper_image: None,
             wallpaper_preset,
             layers,
+            dock: None,
             damage: DamageTracker::new(),
         })
     }
@@ -413,21 +461,32 @@ impl Compositor {
         self.wallpaper_preset
     }
 
+    pub(super) fn set_wallpaper_image(&mut self, image: crate::image::Image) {
+        self.wallpaper_image = Some(image);
+        self.wallpaper_preset = WallpaperPreset::Image;
+        self.repaint_wallpaper();
+    }
+
+    fn repaint_wallpaper(&mut self) {
+        generate_wallpaper(&mut self.wallpaper, self.wallpaper_preset);
+        if let Some(image) = &self.wallpaper_image {
+            let (w, h) = (self.wallpaper.width(), self.wallpaper.height());
+            let _ = image.fit(self.wallpaper.pixels_mut(), w, w, h);
+        }
+        self.mark_full_damage();
+    }
+
     pub(super) fn set_wallpaper_preset(&mut self, preset: WallpaperPreset) {
         if self.wallpaper_preset == preset {
             return;
         }
+        self.wallpaper_image = None;
         self.wallpaper_preset = preset;
-        generate_wallpaper(&mut self.wallpaper, preset);
-        self.mark_full_damage();
+        self.repaint_wallpaper();
     }
 
     pub(super) fn cycle_wallpaper_preset(&mut self) -> WallpaperPreset {
-        let index = WallpaperPreset::ALL
-            .iter()
-            .position(|&preset| preset == self.wallpaper_preset)
-            .unwrap_or(0);
-        let next = WallpaperPreset::ALL[(index + 1) % WallpaperPreset::ALL.len()];
+        let next = self.wallpaper_preset.next();
         self.set_wallpaper_preset(next);
         next
     }
@@ -447,8 +506,7 @@ impl Compositor {
             return false;
         }
         self.screen = Rect::new(0, 0, width, height);
-        generate_wallpaper(&mut self.wallpaper, self.wallpaper_preset);
-        self.mark_full_damage();
+        self.repaint_wallpaper();
         true
     }
 
@@ -518,9 +576,10 @@ impl Compositor {
         Some((&mut layer.surface, needs_redraw))
     }
 
-    pub(super) fn can_partial_update(&self, id: u32, bounds: Rect, focused: bool) -> bool {
+    pub(super) fn can_partial_update(&self, id: u32, bounds: Rect, focused: bool, frame_revision: u64) -> bool {
         self.layers.iter().any(|layer| {
             layer.id == id
+                && layer.revision >= frame_revision
                 && layer.bounds.width == bounds.width
                 && layer.bounds.height == bounds.height
                 && layer.focused == focused
@@ -622,6 +681,9 @@ impl Compositor {
                     clip,
                 );
             }
+            if let Some(dock) = &self.dock {
+                dock.surface.composite_into(output_pixels, output_stride, dock.bounds.x, dock.bounds.y, clip);
+            }
         }
     }
 
@@ -632,79 +694,6 @@ impl Compositor {
     pub(super) fn wallpaper(&self) -> &Surface {
         &self.wallpaper
     }
-
-    /// Clip `dirty` once against the source surface, `window_content`, and
-    /// screen/output bounds, copy scanlines directly into the compositor's RAM
-    /// `output` surface, and mark the clipped screen rect dirty.
-    pub(super) fn blit_to_output(
-        &mut self,
-        window_content: Rect,
-        surface_width: usize,
-        surface_height: usize,
-        dirty: Rect,
-        copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
-    ) -> Result<Option<Rect>, ()> {
-        blit_clipped_surface_region(
-            &mut self.output,
-            &mut self.damage,
-            self.screen,
-            window_content,
-            surface_width,
-            surface_height,
-            dirty,
-            copy_scanline,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn blit_clipped_surface_region(
-    output: &mut Surface,
-    damage: &mut DamageTracker,
-    screen: Rect,
-    window_content: Rect,
-    surface_width: usize,
-    surface_height: usize,
-    dirty: Rect,
-    mut copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
-) -> Result<Option<Rect>, ()> {
-    if surface_width == 0 || surface_height == 0 || dirty.is_empty() || window_content.is_empty() {
-        return Ok(None);
-    }
-    let surface_bounds = Rect::new(0, 0, surface_width, surface_height);
-    let Some(local) = dirty.intersection(surface_bounds) else {
-        return Ok(None);
-    };
-    let (Some(screen_x), Some(screen_y)) = (
-        window_content.x.checked_add(local.x),
-        window_content.y.checked_add(local.y),
-    ) else {
-        return Ok(None);
-    };
-    let candidate = Rect::new(screen_x, screen_y, local.width, local.height);
-    let output_bounds = Rect::new(0, 0, output.width(), output.height());
-    let Some(clipped) = candidate
-        .intersection(window_content)
-        .and_then(|rect| rect.intersection(screen))
-        .and_then(|rect| rect.intersection(output_bounds))
-    else {
-        return Ok(None);
-    };
-
-    let source_x = clipped.x - window_content.x;
-    let source_y = clipped.y - window_content.y;
-    let destination_stride = output.width() * PIXEL_BYTES;
-    let row_bytes = clipped.width * PIXEL_BYTES;
-    let destination_pixels = output.pixels_mut();
-    for row in 0..clipped.height {
-        let destination_start = (clipped.y + row) * destination_stride + clipped.x * PIXEL_BYTES;
-        let destination_row =
-            &mut destination_pixels[destination_start..destination_start + row_bytes];
-        copy_scanline(source_x, source_y + row, clipped.width, destination_row)?;
-    }
-
-    damage.add(clipped, screen);
-    Ok(Some(clipped))
 }
 
 #[cfg(test)]
@@ -719,6 +708,18 @@ mod tests {
         let offset = (1 * 4 + 2) * 4;
         assert_eq!(&surface.pixels()[offset..offset + 4], &[10, 20, 30, 255]);
         assert_eq!(surface.pixels().len(), 4 * 3 * 4);
+    }
+
+    #[test_case]
+    fn drag_samples_reuse_surface_capacity() {
+        let mut surface = Surface::new(240, 180).unwrap();
+        assert!(surface.resize(300, 240));
+        let allocation = surface.pixels.as_ptr();
+        for width in 280..320 {
+            assert!(surface.resize(width, 240));
+            assert_eq!(surface.pixels.as_ptr(), allocation);
+            assert_eq!(surface.pixels.len(), width * 240 * PIXEL_BYTES);
+        }
     }
 
     #[test_case]
@@ -863,6 +864,27 @@ mod tests {
     }
 
     #[test_case]
+    fn image_wallpaper_survives_resize_and_can_return_to_presets() {
+        let mut bmp = [0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2] = 58;
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        bmp[22] = 1;
+        bmp[26] = 1;
+        bmp[28] = 24;
+        bmp[54..].copy_from_slice(&[42, 24, 10, 0]);
+        let mut scene = Compositor::new(8, 8).unwrap();
+        scene.set_wallpaper_image(crate::image::WALLPAPER.decode(&bmp).unwrap());
+        assert_eq!(&scene.wallpaper.pixels()[..4], &[10, 24, 42, 255]);
+        assert!(scene.ensure_dimensions(16, 8));
+        assert_eq!(&scene.wallpaper.pixels()[16..20], &[10, 24, 42, 255]);
+        assert_eq!(scene.cycle_wallpaper_preset(), WallpaperPreset::AuroraSlate);
+        assert!(scene.wallpaper_image.is_none());
+    }
+
+    #[test_case]
     fn switching_wallpaper_presets_regenerates_cached_buffer_and_marks_damage() {
         let mut compositor = Compositor::new(32, 24).expect("compositor allocation");
         assert_eq!(compositor.wallpaper_preset(), WallpaperPreset::AuroraSlate);
@@ -881,6 +903,10 @@ mod tests {
             WallpaperPreset::MinimalGrid
         );
         assert_ne!(compositor.wallpaper.pixels(), dusk.as_slice());
+        assert_eq!(compositor.cycle_wallpaper_preset(), WallpaperPreset::BlueHour);
+        assert!(compositor.wallpaper.pixels().chunks_exact(4).all(|p| p[3] == 255));
+        assert_ne!(compositor.wallpaper.pixels(), initial.as_slice());
+        assert_eq!(compositor.cycle_wallpaper_preset(), WallpaperPreset::AuroraSlate);
         let batch = compositor.compose((0, 0, 0));
         assert_eq!(batch.iter().collect::<Vec<_>>(), [Rect::new(0, 0, 32, 24)]);
     }
@@ -895,10 +921,11 @@ mod tests {
             .expect("window surface");
         compositor.finish_scene_update();
 
-        assert!(compositor.can_partial_update(9, bounds, true));
-        assert!(!compositor.can_partial_update(9, Rect::new(2, 3, 11, 12), true));
-        assert!(!compositor.can_partial_update(9, bounds, false));
-        assert!(!compositor.can_partial_update(10, bounds, true));
+        assert!(compositor.can_partial_update(9, bounds, true, 0));
+        assert!(!compositor.can_partial_update(9, bounds, true, 2));
+        assert!(!compositor.can_partial_update(9, Rect::new(2, 3, 11, 12), true, 0));
+        assert!(!compositor.can_partial_update(9, bounds, false, 0));
+        assert!(!compositor.can_partial_update(10, bounds, true, 0));
     }
 
     #[test_case]
@@ -914,55 +941,18 @@ mod tests {
     }
 
     #[test_case]
-    fn blit_to_output_clips_once_and_marks_damage() {
-        let mut compositor = Compositor::new(10, 8).expect("compositor allocation");
-        let source_width = 6;
-        let source_height = 5;
-        let mut source = [0u8; 6 * 5 * PIXEL_BYTES];
-        for y in 0..source_height {
-            for x in 0..source_width {
-                let offset = (y * source_width + x) * PIXEL_BYTES;
-                source[offset] = x as u8;
-                source[offset + 1] = y as u8;
-                source[offset + 2] = 0x77;
-                source[offset + 3] = 0xff;
+    fn partial_surface_update_replaces_only_the_dirty_pixels() {
+        let mut target = Surface::new(4, 3).unwrap();
+        target.fill_rect(Rect::new(0, 0, 4, 3), (10, 20, 30));
+        let mut patch = Surface::new(2, 2).unwrap();
+        patch.fill_rect(Rect::new(0, 0, 2, 2), (60, 70, 80));
+        target.copy_patch(1, 1, &patch);
+        for (i, p) in target.pixels().chunks_exact(4).enumerate() {
+            if matches!(i, 5 | 6 | 9 | 10) {
+                assert_eq!(p, [60, 70, 80, 255]);
+            } else {
+                assert_eq!(p, [10, 20, 30, 255]);
             }
         }
-
-        // Window content starts at (7, 5) with size (5, 4); screen is (10, 8).
-        // Dirty rect (1, 1, 10, 10) clips to surface (1..6, 1..5), window content
-        // (7..12, 5..9), and screen (0..10, 0..8) => screen rect (8, 6, 2, 2).
-        let window_content = Rect::new(7, 5, 5, 4);
-        let clipped = compositor
-            .blit_to_output(
-                window_content,
-                source_width,
-                source_height,
-                Rect::new(1, 1, 10, 10),
-                |sx, sy, width, dst| {
-                    let start = (sy * source_width + sx) * PIXEL_BYTES;
-                    dst.copy_from_slice(&source[start..start + width * PIXEL_BYTES]);
-                    Ok(())
-                },
-            )
-            .expect("blit succeeds");
-        assert_eq!(clipped, Some(Rect::new(8, 6, 2, 2)));
-
-        let pixels = compositor.output().pixels();
-        let pixel_at = |x: usize, y: usize| {
-            let offset = (y * 10 + x) * PIXEL_BYTES;
-            [
-                pixels[offset],
-                pixels[offset + 1],
-                pixels[offset + 2],
-                pixels[offset + 3],
-            ]
-        };
-        assert_eq!(pixel_at(8, 6), [1, 1, 0x77, 0xff]);
-        assert_eq!(pixel_at(9, 7), [2, 2, 0x77, 0xff]);
-        assert_eq!(pixel_at(7, 5), [0, 0, 0, 0]);
-
-        let batch = compositor.damage.take();
-        assert_eq!(batch.iter().collect::<Vec<_>>(), [Rect::new(8, 6, 2, 2)]);
     }
 }

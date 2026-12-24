@@ -6,7 +6,7 @@ use crate::serial_println;
 use crate::sync::Mutex;
 use crate::tasking::fd::{self, FileDescriptor, MAX_FDS};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use x86_64::VirtAddr;
 
 pub const PER_CORE_MAX_TASKS: usize = 8;
@@ -196,11 +196,20 @@ pub struct TaskInfo {
     pub name: [u8; TASK_NAME_LENGTH],
 }
 
+impl TaskInfo {
+    pub fn display_name(&self) -> alloc::borrow::Cow<'_, str> {
+        let bytes = self.name.split(|&byte| byte == 0).next().unwrap_or_default();
+        alloc::string::String::from_utf8_lossy(bytes)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuSchedulerStats {
     pub context_switches: u64,
     pub timer_preemptions: u64,
+    pub total_ticks: u64,
     pub idle_ticks: u64,
+    pub usage_pct: u8,
     pub tasks_executed: u64,
     pub runnable_tasks: usize,
     pub steal_attempts: u64,
@@ -214,9 +223,9 @@ pub struct SchedulerStats {
 }
 
 struct CpuCounters {
+    usage_pct: AtomicU8,
     context_switches: AtomicU64,
     timer_preemptions: AtomicU64,
-    idle_ticks: AtomicU64,
     tasks_executed: AtomicU64,
     steal_attempts: AtomicU64,
     successful_steals: AtomicU64,
@@ -225,9 +234,9 @@ struct CpuCounters {
 impl CpuCounters {
     const fn new() -> Self {
         Self {
+            usage_pct: AtomicU8::new(0),
             context_switches: AtomicU64::new(0),
             timer_preemptions: AtomicU64::new(0),
-            idle_ticks: AtomicU64::new(0),
             tasks_executed: AtomicU64::new(0),
             steal_attempts: AtomicU64::new(0),
             successful_steals: AtomicU64::new(0),
@@ -238,6 +247,7 @@ impl CpuCounters {
 static SCHEDULER_STATS: [CpuCounters; crate::arch::syscall::MAX_CPUS] =
     [const { CpuCounters::new() }; crate::arch::syscall::MAX_CPUS];
 static TOTAL_SUCCESSFUL_STEALS: AtomicU64 = AtomicU64::new(0);
+static NEXT_SPAWN_CPU: AtomicUsize = AtomicUsize::new(0);
 static STEAL_VICTIM_CURSOR: [AtomicU64; crate::arch::syscall::MAX_CPUS] =
     [const { AtomicU64::new(0) }; crate::arch::syscall::MAX_CPUS];
 static LAST_STEAL_TICK: [AtomicU64; crate::arch::syscall::MAX_CPUS] =
@@ -422,11 +432,48 @@ fn apply_fd_mappings(
     Ok(())
 }
 
+// One sample per PIT tick, regardless of how often the CPU receives IPIs or
+// the desktop repaints. All fields are protected by the owning runqueue lock.
+const USAGE_WINDOW: usize = crate::timer::TICKS_PER_SECOND as usize;
+
+struct CpuUsage {
+    total_ticks: u64,
+    idle_ticks: u64,
+    busy: [bool; USAGE_WINDOW],
+    busy_count: usize,
+}
+
+impl CpuUsage {
+    const fn new() -> Self {
+        Self {
+            total_ticks: 0,
+            idle_ticks: 0,
+            busy: [false; USAGE_WINDOW],
+            busy_count: 0,
+        }
+    }
+
+    fn record(&mut self, busy: bool) {
+        let slot = self.total_ticks as usize % USAGE_WINDOW;
+        self.busy_count -= usize::from(self.busy[slot]);
+        self.busy[slot] = busy;
+        self.busy_count += usize::from(busy);
+        self.total_ticks += 1;
+        self.idle_ticks += u64::from(!busy);
+    }
+
+    fn percent(&self) -> u8 {
+        let samples = (self.total_ticks as usize).clamp(1, USAGE_WINDOW);
+        (self.busy_count * 100 / samples) as u8
+    }
+}
+
 pub struct RunQueue {
     tasks: [Option<Task>; PER_CORE_MAX_TASKS],
     current: Option<usize>,
     next_id: u64,
     idle_index: Option<usize>,
+    usage: CpuUsage,
 }
 
 type Scheduler = RunQueue;
@@ -438,6 +485,7 @@ impl RunQueue {
             current: None,
             next_id: 1,
             idle_index: None,
+            usage: CpuUsage::new(),
         }
     }
 
@@ -459,6 +507,7 @@ impl RunQueue {
 
     fn create_kernel_task(
         &mut self,
+        name: &str,
         entry: KernelTaskEntry,
         parent: Option<TaskId>,
     ) -> Result<TaskId, SchedulerError> {
@@ -471,6 +520,7 @@ impl RunQueue {
         let (context, stack, stack_top) = create_task_stack()?;
         let task = self.insert_task_with_id(
             id,
+            name,
             context,
             parent,
             Some(entry),
@@ -584,13 +634,14 @@ impl RunQueue {
             .next_id
             .checked_add(1)
             .ok_or(SchedulerError::TaskIdExhausted)?;
-        self.insert_task_at(slot, id, context, parent, entry, user, stack, stack_top);
+        self.insert_task_at(slot, id, "kernel task", context, parent, entry, user, stack, stack_top);
         Ok(id)
     }
 
     fn insert_task_with_id(
         &mut self,
         id: TaskId,
+        name: &str,
         context: CpuContext,
         parent: Option<TaskId>,
         entry: Option<KernelTaskEntry>,
@@ -599,7 +650,7 @@ impl RunQueue {
         stack_top: Option<VirtAddr>,
     ) -> Result<TaskId, SchedulerError> {
         let slot = self.check_task_capacity()?;
-        self.insert_task_at(slot, id, context, parent, entry, user, stack, stack_top);
+        self.insert_task_at(slot, id, name, context, parent, entry, user, stack, stack_top);
         Ok(id)
     }
 
@@ -607,6 +658,7 @@ impl RunQueue {
         &mut self,
         slot: usize,
         id: TaskId,
+        name: &str,
         context: CpuContext,
         parent: Option<TaskId>,
         entry: Option<KernelTaskEntry>,
@@ -616,7 +668,7 @@ impl RunQueue {
     ) {
         self.tasks[slot] = Some(Task {
             id,
-            name: task_name_from_bytes(b"kernel task"),
+            name: task_name_from_bytes(name.as_bytes()),
             parent,
             state: TaskState::Ready,
             exit_code: None,
@@ -688,6 +740,8 @@ impl RunQueue {
         if task.is_idle && next_state != TaskState::Ready {
             return Err(SchedulerError::InvalidState);
         }
+        // A remote kill may race with a voluntary yield or a blocking pipe read.
+        let next_state = if task.kill_pending { TaskState::Terminated } else { next_state };
         task.state = next_state;
         if next_state == TaskState::Blocked && task.wake_pending {
             task.wake_pending = false;
@@ -718,6 +772,9 @@ impl RunQueue {
         if task.state != TaskState::Running || task.is_idle {
             return Err(SchedulerError::InvalidState);
         }
+        if task.kill_pending {
+            return self.transition_current(TaskState::Terminated);
+        }
         task.state = TaskState::Sleeping;
         task.wake_at = Some(deadline);
         self.set_current_index(cpu_index, None);
@@ -740,7 +797,7 @@ impl RunQueue {
         woke_any
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn has_live_non_idle_tasks(&self) -> bool {
         self.tasks
             .iter()
@@ -767,36 +824,23 @@ impl RunQueue {
     }
 
     pub fn terminate_task(&mut self, id: TaskId, exit_code: u64) -> Result<(), SchedulerError> {
-        let index = self
-            .tasks
-            .iter()
-            .position(|task| task.as_ref().is_some_and(|task| task.id == id))
-            .ok_or(SchedulerError::UnknownTask)?;
-        if self.task_is_running(index) {
-            return Err(SchedulerError::InvalidState);
-        }
-        let should_wake_parent = {
-            let task = self.tasks[index]
-                .as_mut()
-                .ok_or(SchedulerError::UnknownTask)?;
-            if task.is_idle || task.state == TaskState::Terminated {
-                return Err(SchedulerError::InvalidState);
-            }
-            task.exit_code = Some(exit_code);
-            task.state = TaskState::Terminated;
-            task.cleanup_pending = true;
-            task.switch_pending_cpu.is_none()
-        };
-        if should_wake_parent {
-            self.wake_parent(index);
-        }
-        Ok(())
+        self.schedule_termination(id, exit_code, false).map(|_| ())
     }
 
     fn request_terminate_task(
         &mut self,
         id: TaskId,
         exit_code: u64,
+    ) -> Result<bool, SchedulerError> {
+        self.schedule_termination(id, exit_code, true)
+    }
+
+    // Window closure owns reaping. A killed child must remain available to wait().
+    fn schedule_termination(
+        &mut self,
+        id: TaskId,
+        exit_code: u64,
+        auto_reap: bool,
     ) -> Result<bool, SchedulerError> {
         let index = self
             .tasks
@@ -811,8 +855,11 @@ impl RunQueue {
             if task.is_idle {
                 return Err(SchedulerError::InvalidState);
             }
-            task.auto_reap = true;
+            task.auto_reap |= auto_reap;
             if task.state == TaskState::Terminated {
+                if !auto_reap {
+                    return Err(SchedulerError::InvalidState);
+                }
                 return Ok(false);
             }
             let switching_out = task.switch_pending_cpu.is_some();
@@ -1090,17 +1137,21 @@ impl Default for RunQueue {
     }
 }
 
+fn ready_to_migrate(task: &Task) -> bool {
+    task.state == TaskState::Ready
+        && !task.is_idle
+        && !task.kill_pending
+        && !task.cleanup_pending
+        && !task.reaping
+        && task.switch_pending_cpu.is_none()
+}
+
 fn migratable_task_index(source: &RunQueue, destination_cpu: usize) -> Option<usize> {
     source.tasks.iter().enumerate().find_map(|(index, slot)| {
         slot.as_ref()
             .filter(|task| {
-                task.state == TaskState::Ready
+                ready_to_migrate(task)
                     && !source.task_is_running(index)
-                    && !task.is_idle
-                    && !task.kill_pending
-                    && !task.cleanup_pending
-                    && !task.reaping
-                    && task.switch_pending_cpu.is_none()
                     && task
                         .cpu_affinity
                         .is_none_or(|affinity| affinity == destination_cpu)
@@ -1192,7 +1243,7 @@ fn current_runqueue() -> &'static Mutex<RunQueue> {
     &RUN_QUEUES[current_runqueue_index()]
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn has_live_non_idle_tasks() -> bool {
     RUN_QUEUES
         .iter()
@@ -1266,40 +1317,48 @@ fn runnable_task_count(queue: &RunQueue, cpu_index: usize) -> usize {
 }
 
 fn select_runqueue() -> Result<usize, SchedulerError> {
-    RUN_QUEUES
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| online_runqueue(*index))
-        .filter_map(|(index, runqueue)| {
-            let queue = runqueue.lock();
-            let free = queue.tasks.iter().filter(|task| task.is_none()).count();
-            (free > usize::from(queue.idle_index.is_none()))
-                .then_some((index, runnable_task_count(&queue, index)))
+    // Rotate the first candidate so repeated short-lived jobs do not all
+    // land on CPU 0 when several queues have the same runnable load.
+    let start = NEXT_SPAWN_CPU.load(Ordering::Relaxed);
+    let index = (0..RUN_QUEUES.len())
+        .map(|offset| (start + offset) % RUN_QUEUES.len())
+        .filter(|&index| online_runqueue(index))
+        .filter_map(|index| {
+            let queue = RUN_QUEUES[index].lock();
+            queue.check_spawn_capacity().ok()?;
+            Some((index, runnable_task_count(&queue, index)))
         })
-        .min_by_key(|(index, active)| (*active, *index))
-        .map(|(index, _)| index)
-        .ok_or(SchedulerError::Full)
+        .min_by_key(|&(_, load)| load)
+        .ok_or(SchedulerError::Full)?
+        .0;
+    NEXT_SPAWN_CPU.store((index + 1) % RUN_QUEUES.len(), Ordering::Relaxed);
+    Ok(index)
+}
+
+fn can_balance(source: &RunQueue, source_cpu: usize, destination_load: usize) -> bool {
+    // Before bootstrap enters the scheduler even its sole ready task can
+    // usefully run elsewhere. Otherwise a move must reduce the load gap.
+    let keep = usize::from(source.current.is_some());
+    runnable_task_count(source, source_cpu) > destination_load + keep
 }
 
 fn steal_one_from(thief_cpu: usize, victim_cpu: usize) -> bool {
+    SCHEDULER_STATS[thief_cpu]
+        .steal_attempts
+        .fetch_add(1, Ordering::Relaxed);
     let _migration_guard = TASK_MIGRATION_LOCK.lock();
-    let result = if thief_cpu < victim_cpu {
-        let mut thief = RUN_QUEUES[thief_cpu].lock();
-        let mut victim = RUN_QUEUES[victim_cpu].lock();
-        if runnable_task_count(&thief, thief_cpu) != 0 {
-            return false;
-        }
-        migrate_ready_task(&mut victim, &mut thief, thief_cpu)
+    let (mut thief, mut victim) = if thief_cpu < victim_cpu {
+        let thief = RUN_QUEUES[thief_cpu].lock();
+        (thief, RUN_QUEUES[victim_cpu].lock())
     } else {
-        let mut victim = RUN_QUEUES[victim_cpu].lock();
-        let mut thief = RUN_QUEUES[thief_cpu].lock();
-        if runnable_task_count(&thief, thief_cpu) != 0 {
-            return false;
-        }
-        migrate_ready_task(&mut victim, &mut thief, thief_cpu)
+        let victim = RUN_QUEUES[victim_cpu].lock();
+        (RUN_QUEUES[thief_cpu].lock(), victim)
     };
-
-    if result.is_ok() {
+    // The snapshots used for placement can change before we hold both locks.
+    if thief.check_spawn_capacity().is_ok()
+        && can_balance(&victim, victim_cpu, runnable_task_count(&thief, thief_cpu))
+        && migrate_ready_task(&mut victim, &mut thief, thief_cpu).is_ok()
+    {
         SCHEDULER_STATS[thief_cpu]
             .successful_steals
             .fetch_add(1, Ordering::Relaxed);
@@ -1352,39 +1411,11 @@ fn attempt_work_steal(cpu_index: usize, force: bool) -> bool {
         if victim_cpu == cpu_index || !online_runqueue(victim_cpu) {
             continue;
         }
-        SCHEDULER_STATS[cpu_index]
-            .steal_attempts
-            .fetch_add(1, Ordering::Relaxed);
         if steal_one_from(cpu_index, victim_cpu) {
             return true;
         }
     }
     false
-}
-
-fn has_stealable_task_for(source_cpu: usize, destination_cpu: usize) -> bool {
-    let source = RUN_QUEUES[source_cpu].lock();
-    migratable_task_index(&source, destination_cpu).is_some()
-}
-
-fn notify_one_idle_cpu(source_cpu: usize) {
-    for destination_cpu in 1..RUN_QUEUES.len() {
-        if destination_cpu == source_cpu || !online_runqueue(destination_cpu) {
-            continue;
-        }
-        let idle = {
-            let queue = RUN_QUEUES[destination_cpu].lock();
-            queue
-                .current_index(destination_cpu)
-                .and_then(|index| queue.tasks[index].as_ref())
-                .is_some_and(|task| task.is_idle)
-                && runnable_task_count(&queue, destination_cpu) == 0
-        };
-        if idle && has_stealable_task_for(source_cpu, destination_cpu) {
-            crate::smp::wake_cpu(destination_cpu);
-            return;
-        }
-    }
 }
 
 fn bootstrap_context(cpu_index: usize) -> *mut CpuContext {
@@ -1650,8 +1681,8 @@ pub fn spawn_user_with_name_and_arguments_and_env_and_fds(
             })
             .unwrap_or((None, None, root_cwd(), ROOT_UID, CAP_ALL, DEFAULT_UMASK, 0))
     };
-    let result = match select_runqueue() {
-        Ok(index) => RUN_QUEUES[index].lock().create_user_task(
+    let result = spawn_on_available_cpu(|queue| {
+        queue.create_user_task(
             &mut address_space,
             context,
             name,
@@ -1665,67 +1696,57 @@ pub fn spawn_user_with_name_and_arguments_and_env_and_fds(
             fd_mappings,
             fd_closes,
             user_stack_size,
-        ),
-        Err(error) => Err(error),
-    };
+        )
+    });
     if result.is_err() {
         destroy_unspawned_address_space(&mut address_space)?;
-    } else {
-        crate::smp::wake_secondaries();
     }
     result
 }
 
-pub fn spawn(entry: KernelTaskEntry) -> Result<TaskId, SchedulerError> {
+fn spawn_on_available_cpu(
+    create: impl FnOnce(&mut RunQueue) -> Result<TaskId, SchedulerError>,
+) -> Result<TaskId, SchedulerError> {
+    let index = select_runqueue()?;
+    let id = create(&mut RUN_QUEUES[index].lock())?;
+    crate::smp::wake_cpu(index);
+    Ok(id)
+}
+
+pub fn spawn(name: &str, entry: KernelTaskEntry) -> Result<TaskId, SchedulerError> {
     let parent = current_runqueue().lock().current_task();
-    let result = select_runqueue().and_then(|index| {
-        let mut queue = RUN_QUEUES[index].lock();
-        spawn_child_into(&mut queue, entry, parent)
-    });
-    if result.is_ok() {
-        crate::smp::wake_secondaries();
-    }
-    result
+    spawn_on_available_cpu(|queue| spawn_child_into(queue, name, entry, parent))
 }
 
 /// Spawn a kernel task without making it a child of the task interrupted on
 /// the current CPU.
-pub fn spawn_detached(entry: KernelTaskEntry) -> Result<TaskId, SchedulerError> {
-    let result = select_runqueue().and_then(|index| {
-        let mut queue = RUN_QUEUES[index].lock();
-        if queue.idle_index.is_none() {
-            spawn_detached_into(&mut queue, entry)
-        } else {
-            queue.create_kernel_task(entry, None)
-        }
-    });
-    if result.is_ok() {
-        crate::smp::wake_secondaries();
-    }
-    result
+pub fn spawn_detached(name: &str, entry: KernelTaskEntry) -> Result<TaskId, SchedulerError> {
+    spawn_on_available_cpu(|queue| spawn_detached_into(queue, name, entry))
 }
 
 fn spawn_detached_into(
     scheduler: &mut Scheduler,
+    name: &str,
     entry: KernelTaskEntry,
 ) -> Result<TaskId, SchedulerError> {
     scheduler.check_spawn_capacity()?;
-    scheduler.create_kernel_task(entry, None)
+    scheduler.create_kernel_task(name, entry, None)
 }
 
 #[cfg(test)]
 fn spawn_into(scheduler: &mut Scheduler, entry: KernelTaskEntry) -> Result<TaskId, SchedulerError> {
     let parent = scheduler.current_task();
-    spawn_child_into(scheduler, entry, parent)
+    spawn_child_into(scheduler, "test child", entry, parent)
 }
 
 fn spawn_child_into(
     scheduler: &mut Scheduler,
+    name: &str,
     entry: KernelTaskEntry,
     parent: Option<TaskId>,
 ) -> Result<TaskId, SchedulerError> {
     scheduler.check_spawn_capacity()?;
-    scheduler.create_kernel_task(entry, parent)
+    scheduler.create_kernel_task(name, entry, parent)
 }
 
 pub fn run_tasks() -> Result<(), SchedulerError> {
@@ -1734,7 +1755,7 @@ pub fn run_tasks() -> Result<(), SchedulerError> {
     let next_context = {
         let mut scheduler = RUN_QUEUES[cpu_index].lock();
         if scheduler.idle_index.is_none() {
-            let id = scheduler.create_kernel_task(idle_task_entry, None)?;
+            let id = scheduler.create_kernel_task("idle", idle_task_entry, None)?;
             let index = scheduler
                 .tasks
                 .iter()
@@ -1744,10 +1765,6 @@ pub fn run_tasks() -> Result<(), SchedulerError> {
                 .as_mut()
                 .ok_or(SchedulerError::UnknownTask)?
                 .is_idle = true;
-            scheduler.tasks[index]
-                .as_mut()
-                .ok_or(SchedulerError::UnknownTask)?
-                .name = task_name_from_bytes(b"idle");
             scheduler.idle_index = Some(index);
         }
         scheduler.start()?;
@@ -1773,7 +1790,7 @@ pub fn run_secondary(cpu_index: usize) -> ! {
         let mut queue = RUN_QUEUES[cpu_index].lock();
         if queue.idle_index.is_none() {
             let id = queue
-                .create_kernel_task(idle_task_entry, None)
+                .create_kernel_task("idle", idle_task_entry, None)
                 .expect("could not create secondary idle task");
             let index = queue
                 .tasks
@@ -1784,10 +1801,6 @@ pub fn run_secondary(cpu_index: usize) -> ! {
                 .as_mut()
                 .expect("secondary idle slot is empty")
                 .is_idle = true;
-            queue.tasks[index]
-                .as_mut()
-                .expect("secondary idle slot is empty")
-                .name = task_name_from_bytes(b"idle");
             queue.idle_index = Some(index);
         }
     }
@@ -1822,48 +1835,20 @@ pub fn run_secondary(cpu_index: usize) -> ! {
 }
 
 pub fn yield_now() -> Result<(), SchedulerError> {
-    let _interrupt_guard = InterruptGuard::new();
-    let cpu_index = current_runqueue_index();
-    let (old_context, next_context) = {
-        let mut scheduler = RUN_QUEUES[cpu_index].lock();
-        let current = scheduler
-            .current_index(cpu_index)
-            .ok_or(SchedulerError::NotStarted)?;
-        save_current_user_rsp(&mut scheduler, current);
-        scheduler.transition_current(TaskState::Ready)?;
-        let next = scheduler
-            .current_index(cpu_index)
-            .ok_or(SchedulerError::NoRunnableTasks)?;
-        scheduler.mark_switch_pending(current, cpu_index);
-        activate_task_address_space(&scheduler, Some(next));
-        let old_context = &mut scheduler.tasks[current]
-            .as_mut()
-            .ok_or(SchedulerError::UnknownTask)?
-            .context as *mut CpuContext;
-        let next_context = &scheduler.tasks[next]
-            .as_ref()
-            .ok_or(SchedulerError::UnknownTask)?
-            .context as *const CpuContext;
-        (old_context, next_context)
-    };
-    unsafe { leafos_context_switch(old_context, next_context) };
-    complete_cpu_switch(current_runqueue_index(), true);
-    Ok(())
+    switch_current(TaskState::Ready)
 }
 
-/// Rotate away from the interrupted task after a timer tick.
+/// Rotate away from the interrupted task on a PIT tick or reschedule IPI.
 ///
 /// The interrupt handler's compiler-generated register saves and hardware
 /// interrupt frame remain on the interrupted task's stack. Switching from
 /// this call boundary suspends that entire frame until the task is resumed.
-pub(crate) fn preempt_from_timer(interrupted_user_rsp: Option<u64>, force_steal: bool) {
+pub(crate) fn preempt(interrupted_user_rsp: Option<u64>) {
     let _interrupt_guard = InterruptGuard::new();
     let cpu_index = current_runqueue_index();
-    let woke_sleepers = wake_expired_sleepers_all(crate::time::timer::ticks());
-    attempt_work_steal(cpu_index, force_steal);
     let (switch, notify_secondaries) = {
         let mut scheduler = RUN_QUEUES[cpu_index].lock();
-        let mut notify_secondaries = woke_sleepers;
+        let mut notify_secondaries = false;
         let switch = if let Some(current) = scheduler.current_index(cpu_index) {
             if let Some(user_rsp) = interrupted_user_rsp
                 && let Some(user) = scheduler.tasks[current]
@@ -1892,14 +1877,6 @@ pub(crate) fn preempt_from_timer(interrupted_user_rsp: Option<u64>, force_steal:
             } else {
                 TaskState::Ready
             };
-            if scheduler.tasks[current]
-                .as_ref()
-                .is_some_and(|task| task.is_idle)
-            {
-                SCHEDULER_STATS[cpu_index]
-                    .idle_ticks
-                    .fetch_add(1, Ordering::Relaxed);
-            }
             let no_runnable_tasks = match scheduler.transition_current(next_state) {
                 Ok(_) => false,
                 Err(SchedulerError::NoRunnableTasks) => true,
@@ -1959,6 +1936,10 @@ pub(crate) fn preempt_from_timer(interrupted_user_rsp: Option<u64>, force_steal:
 /// when this task is later woken and scheduled again, this call resumes and
 /// returns `Ok(())`.
 pub fn block_now() -> Result<(), SchedulerError> {
+    switch_current(TaskState::Blocked)
+}
+
+fn switch_current(next_state: TaskState) -> Result<(), SchedulerError> {
     let _interrupt_guard = InterruptGuard::new();
     let cpu_index = current_runqueue_index();
     let (old_context, next_context) = {
@@ -1968,7 +1949,7 @@ pub fn block_now() -> Result<(), SchedulerError> {
             .ok_or(SchedulerError::NotStarted)?;
         save_current_user_rsp(&mut scheduler, current);
 
-        match scheduler.transition_current(TaskState::Blocked) {
+        match scheduler.transition_current(next_state) {
             Ok(_) | Err(SchedulerError::NoRunnableTasks) => {}
             Err(error) => return Err(error),
         }
@@ -1999,7 +1980,7 @@ pub fn block_now() -> Result<(), SchedulerError> {
 }
 
 /// Sleep the current task for a number of PIT ticks without polling.
-/// The idle task wakes expired sleepers after each timer interrupt.
+/// The PIT wakes expired sleepers on all online CPUs.
 pub fn sleep_ticks(duration: u64) -> Result<(), SchedulerError> {
     if duration == 0 {
         return Ok(());
@@ -2044,7 +2025,7 @@ pub fn sleep_ticks(duration: u64) -> Result<(), SchedulerError> {
 
 fn idle_task_entry() {
     loop {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         if current_runqueue_index() == 0 && !has_live_non_idle_tasks() {
             let _interrupt_guard = InterruptGuard::new();
             let (old_context, next_context) = {
@@ -2079,25 +2060,63 @@ fn idle_task_entry() {
     }
 }
 
-fn wake_expired_sleepers_all(now: u64) -> bool {
-    let mut woke_any = false;
+/// Only the BSP receives the PIT. Account for all CPUs before dispatching
+/// newly ready work. An IPI may be coalesced or sent many times in one tick.
+pub(crate) fn on_timer_tick(now: u64) {
+    let mut busiest = (0, 0);
+    let mut lightest = (0, usize::MAX);
+    let mut reschedule = [false; crate::arch::syscall::MAX_CPUS];
     for (index, runqueue) in RUN_QUEUES.iter().enumerate() {
-        if online_runqueue(index) {
-            woke_any |= runqueue.lock().wake_expired_sleepers(now);
+        if !online_runqueue(index) {
+            continue;
+        }
+        let mut queue = runqueue.lock();
+        let current = queue.current.and_then(|slot| queue.tasks[slot].as_ref());
+        let busy = current.is_some_and(|task| !task.is_idle);
+        let kill_pending = current.is_some_and(|task| task.kill_pending);
+        queue.usage.record(busy);
+        SCHEDULER_STATS[index]
+            .usage_pct
+            .store(queue.usage.percent(), Ordering::Relaxed);
+        queue.wake_expired_sleepers(now);
+        if queue.current.is_none() {
+            continue;
+        }
+        let load = runnable_task_count(&queue, index);
+        // APs with another runnable task need a time slice even if no new
+        // tasks have been spawned and no sleepers have expired.
+        reschedule[index] = kill_pending || load > usize::from(busy);
+        // A queue with only pinned work must not hide another donor.
+        if load > busiest.1.max(1)
+            && queue.tasks.iter().flatten().any(|task| {
+                task.cpu_affinity.is_none() && ready_to_migrate(task)
+            })
+        {
+            busiest = (index, load);
+        }
+        if load < lightest.1 && queue.check_task_capacity().is_ok() {
+            lightest = (index, load);
         }
     }
-    woke_any
+
+    // Bound migration work in the interrupt handler to one move per tick.
+    if busiest.1 > lightest.1.saturating_add(1) && steal_one_from(lightest.0, busiest.0) {
+        reschedule[lightest.0] = true;
+    }
+    for (cpu, needed) in reschedule.into_iter().enumerate().skip(1) {
+        if needed {
+            crate::smp::wake_cpu(cpu);
+        }
+    }
 }
 
 /// Wake a blocked task. Waking changes its state to `Ready` but does not
 /// preempt a currently running task. If the scheduler is idle, call
 /// `run_tasks()` to resume scheduling from the bootstrap context.
 pub fn wake_task(id: TaskId) -> Result<(), SchedulerError> {
-    let result = with_task_queue(id, |_, queue| queue.wake(id));
-    if result.is_ok() {
-        crate::smp::wake_secondaries();
-    }
-    result
+    let index = with_task_queue(id, |index, queue| queue.wake(id).map(|()| index))?;
+    crate::smp::wake_cpu(index);
+    Ok(())
 }
 
 /// Set the auto-reap flag for a task. When enabled, terminated tasks will be
@@ -2740,7 +2759,11 @@ pub fn write_current_fd(fd_number: usize, input: &[u8]) -> Result<usize, Schedul
         .get(fd_number)
         .and_then(Option::as_ref)
         .ok_or(SchedulerError::InvalidFd)?;
-    fd::write_with_owner(descriptor, input, task.id.get()).map_err(|error| match error {
+    // ext2 permission checks query the current task and take the runqueue lock.
+    let owner = task.id.get();
+    let descriptor = descriptor.clone();
+    drop(scheduler);
+    fd::write_with_owner(&descriptor, input, owner).map_err(|error| match error {
         fd::WriteError::Invalid => SchedulerError::InvalidFd,
         fd::WriteError::WouldBlock => SchedulerError::WouldBlock,
         fd::WriteError::BrokenPipe => SchedulerError::BrokenPipe,
@@ -2981,8 +3004,16 @@ pub fn set_current_cwd(path: &str) -> Result<(), SchedulerError> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn install_current_test_fd(descriptor: FileDescriptor) -> Result<usize, SchedulerError> {
+pub(crate) fn current_socket(number: usize) -> Option<alloc::sync::Arc<crate::net::Socket>> {
+    let scheduler = current_runqueue().lock();
+    let task = scheduler.tasks[running_task_index(&scheduler)?].as_ref()?;
+    match task.fds.get(number)?.as_ref()? {
+        FileDescriptor::Socket(socket) => Some(socket.clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn install_current_fd(descriptor: FileDescriptor) -> Result<usize, SchedulerError> {
     let _interrupt_guard = InterruptGuard::new();
     let mut scheduler = current_runqueue().lock();
     let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
@@ -3390,7 +3421,9 @@ pub fn scheduler_stats() -> SchedulerStats {
         cpus[index] = Some(CpuSchedulerStats {
             context_switches: counters.context_switches.load(Ordering::Relaxed),
             timer_preemptions: counters.timer_preemptions.load(Ordering::Relaxed),
-            idle_ticks: counters.idle_ticks.load(Ordering::Relaxed),
+            total_ticks: queue.usage.total_ticks,
+            idle_ticks: queue.usage.idle_ticks,
+            usage_pct: queue.usage.percent(),
             tasks_executed: counters.tasks_executed.load(Ordering::Relaxed),
             runnable_tasks,
             steal_attempts: counters.steal_attempts.load(Ordering::Relaxed),
@@ -3401,6 +3434,12 @@ pub fn scheduler_stats() -> SchedulerStats {
         cpus,
         work_stealing_events: TOTAL_SUCCESSFUL_STEALS.load(Ordering::Relaxed),
     }
+}
+
+/// Read the latest one-second utilization without locking queues during a repaint.
+pub fn cpu_usage_pct(cpu_index: usize) -> Option<u8> {
+    let counters = SCHEDULER_STATS.get(cpu_index)?;
+    online_runqueue(cpu_index).then(|| counters.usage_pct.load(Ordering::Relaxed))
 }
 
 pub fn cpu_is_idle(cpu_index: usize) -> Option<bool> {
@@ -3426,12 +3465,25 @@ fn smp_steal_test_task() {
 }
 
 #[cfg(test)]
+static SMP_WORKERS_STARTED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static SMP_WORKERS_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn smp_busy_worker() {
+    SMP_WORKERS_STARTED.fetch_add(1, Ordering::Release);
+    while !SMP_WORKERS_STOP.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
 pub fn run_smp_work_stealing_test() {
     serial_println!("SMP work-stealing integration...");
     SMP_STEAL_TEST_CPU.store(u64::MAX, Ordering::Relaxed);
     SMP_STEAL_TEST_RUNS.store(0, Ordering::Relaxed);
     let steals_before = scheduler_stats().work_stealing_events;
-    let task = spawn_detached(smp_steal_test_task).expect("queue SMP migration test task");
+    let task = spawn_detached("smp_steal_test_task", smp_steal_test_task).expect("queue SMP migration test task");
     let started = crate::smp::start_secondaries();
     assert!(
         started >= 2,
@@ -3475,6 +3527,53 @@ pub fn run_smp_work_stealing_test() {
         task_cpu,
         scheduler_stats().work_stealing_events - steals_before
     );
+
+    // Two pinned workers must take turns without yielding. The
+    // third can migrate to an idle AP. Send only one initial wakeup.
+    {
+        let mut queue = RUN_QUEUES[task_cpu].lock();
+        for i in 0..3 {
+            let id = spawn_detached_into(&mut queue, "busy worker", smp_busy_worker).unwrap();
+            if i < 2 {
+                queue.task_mut_by_id(id).unwrap().cpu_affinity = Some(task_cpu);
+            }
+        }
+    }
+    crate::smp::wake_cpu(task_cpu);
+    let start = crate::timer::ticks();
+    while SMP_WORKERS_STARTED.load(Ordering::Acquire) != 3 {
+        assert!(
+            crate::timer::ticks().wrapping_sub(start) < 5 * crate::timer::TICKS_PER_SECOND,
+            "secondary CPU did not time-slice busy workers"
+        );
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
+    crate::timer::sleep_ticks(crate::timer::TICKS_PER_SECOND + 1);
+    let busy = scheduler_stats();
+    let saturated = busy.cpus.iter().flatten().filter(|cpu| cpu.usage_pct == 100);
+    assert_eq!(saturated.count(), 2);
+    assert_eq!(cpu_usage_pct(task_cpu), Some(100));
+    SMP_WORKERS_STOP.store(true, Ordering::Release);
+    let start = crate::timer::ticks();
+    while cpu_usage_pct(task_cpu) != Some(0) {
+        assert!(
+            crate::timer::ticks().wrapping_sub(start) < 5 * crate::timer::TICKS_PER_SECOND,
+            "expired CPU samples did not return to idle"
+        );
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
+    // A burst of wake-ups must not manufacture idle time on the target AP.
+    let before = x86_64::instructions::interrupts::without_interrupts(scheduler_stats);
+    for _ in 0..32 {
+        crate::smp::wake_cpu(task_cpu);
+    }
+    crate::timer::sleep_ticks(2);
+    let after = x86_64::instructions::interrupts::without_interrupts(scheduler_stats);
+    let elapsed = after.cpus[0].unwrap().total_ticks - before.cpus[0].unwrap().total_ticks;
+    let idle = after.cpus[task_cpu].unwrap().idle_ticks - before.cpus[task_cpu].unwrap().idle_ticks;
+    assert_eq!(idle, elapsed);
+    assert_ne!(select_runqueue().unwrap(), select_runqueue().unwrap());
+    serial_println!("[OK] AP preemption, load balancing and rolling utilization");
 }
 
 fn reap_task_from_runqueue(index: usize, id: TaskId, reserved: bool) -> Result<(), SchedulerError> {
@@ -3630,7 +3729,6 @@ fn complete_cpu_switch(cpu_index: usize, allow_cleanup: bool) {
     if allow_cleanup {
         process_deferred_cleanup();
     }
-    notify_one_idle_cpu(cpu_index);
 }
 
 extern "C" fn task_trampoline() -> ! {
@@ -3793,10 +3891,14 @@ fn scheduler_terminates_non_running_task_and_retains_exit_code() {
         scheduler.task(second).map(|task| task.exit_code),
         Ok(Some(130))
     );
-    assert_eq!(
-        scheduler.terminate_task(first, 130),
-        Err(SchedulerError::InvalidState)
-    );
+    assert_eq!(scheduler.terminate_task(first, 137), Ok(()));
+    assert_eq!(scheduler.task_state(first), Ok(TaskState::Running));
+    assert_eq!(scheduler.block_current(), Err(SchedulerError::NoRunnableTasks));
+    assert_eq!(scheduler.task_state(first), Ok(TaskState::Terminated));
+    let killed = scheduler.task(first).unwrap();
+    assert_eq!(killed.exit_code, Some(137));
+    assert!(!killed.auto_reap);
+    assert!(killed.cleanup_pending);
     assert_eq!(scheduler.reap_terminated(second), Ok(()));
 }
 
@@ -3815,7 +3917,7 @@ fn migration_moves_a_ready_kernel_task_with_its_stack_and_saved_context() {
         rflags: 0x202,
     };
     let id = source
-        .create_kernel_task(dummy_kernel_task, None)
+        .create_kernel_task("migration", dummy_kernel_task, None)
         .expect("create migratable kernel task");
     let source_index = source
         .tasks
@@ -3905,6 +4007,44 @@ fn migration_respects_affinity_and_competing_stealers_cannot_duplicate_a_task() 
     );
     assert_eq!(first_destination.task(id).unwrap().cpu_affinity, Some(1));
     assert!(second_destination.task(id).is_err());
+}
+
+#[test_case]
+fn cpu_usage_tracks_a_sliding_second_and_lifetime_idle_ticks() {
+    let mut usage = CpuUsage::new();
+    assert_eq!(usage.percent(), 0);
+    usage.record(true);
+    assert_eq!(usage.percent(), 100);
+    usage.record(false);
+    assert_eq!(usage.percent(), 50);
+    for _ in 0..USAGE_WINDOW {
+        usage.record(true);
+    }
+    assert_eq!(usage.percent(), 100);
+    for _ in 0..USAGE_WINDOW / 4 {
+        usage.record(false);
+    }
+    assert_eq!(usage.percent(), 75);
+    for _ in USAGE_WINDOW / 4..USAGE_WINDOW {
+        usage.record(false);
+    }
+    assert_eq!(usage.percent(), 0);
+    assert_eq!(usage.total_ticks, 2 * USAGE_WINDOW as u64 + 2);
+    assert_eq!(usage.idle_ticks, USAGE_WINDOW as u64 + 1);
+}
+
+#[test_case]
+fn balancing_keeps_the_last_local_job_and_requires_a_load_gap() {
+    let mut source = RunQueue::new();
+    source.create_task(CpuContext::empty()).unwrap();
+    assert!(can_balance(&source, 0, 0));
+    source.start().unwrap();
+    assert!(!can_balance(&source, 0, 0));
+    source.create_task(CpuContext::empty()).unwrap();
+    assert!(can_balance(&source, 0, 0));
+    assert!(!can_balance(&source, 0, 1));
+    source.create_task(CpuContext::empty()).unwrap();
+    assert!(can_balance(&source, 0, 1));
 }
 
 #[test_case]
@@ -4429,10 +4569,10 @@ fn scheduler_assigns_distinct_ready_tasks_to_secondary_cpus() {
     let mut first_queue = RunQueue::new();
     let mut second_queue = RunQueue::new();
     let first = first_queue
-        .insert_task_with_id(TaskId(1), CpuContext::empty(), None, None, None, None, None)
+        .insert_task_with_id(TaskId(1), "test 1", CpuContext::empty(), None, None, None, None, None)
         .expect("create first task");
     let second = second_queue
-        .insert_task_with_id(TaskId(2), CpuContext::empty(), None, None, None, None, None)
+        .insert_task_with_id(TaskId(2), "test 2", CpuContext::empty(), None, None, None, None, None)
         .expect("create second task");
 
     assert_eq!(first_queue.select_next(0, 0), Ok(first));
@@ -4447,8 +4587,9 @@ fn scheduler_assigns_distinct_ready_tasks_to_secondary_cpus() {
 fn detached_tasks_have_no_parent_and_termination_is_deferred_if_running() {
     let mut scheduler = Scheduler::new();
     let first =
-        spawn_detached_into(&mut scheduler, dummy_kernel_task).expect("spawn detached shell task");
+        spawn_detached_into(&mut scheduler, "test shell", dummy_kernel_task).expect("spawn detached shell task");
     assert_eq!(scheduler.task(first).map(|task| task.parent), Ok(None));
+    assert_eq!(scheduler.task_snapshot()[0].unwrap().display_name(), "test shell");
     assert_eq!(scheduler.select_next(0, 1), Ok(first));
     assert_eq!(scheduler.request_terminate_task(first, 0), Ok(true));
     let task = scheduler.task(first).expect("find requested task");
@@ -4457,7 +4598,7 @@ fn detached_tasks_have_no_parent_and_termination_is_deferred_if_running() {
     assert_eq!(task.state, TaskState::Running);
 
     let mut queued = Scheduler::new();
-    let queued_task = spawn_detached_into(&mut queued, dummy_kernel_task)
+    let queued_task = spawn_detached_into(&mut queued, "test shell", dummy_kernel_task)
         .expect("spawn another detached shell task");
     assert_eq!(queued.request_terminate_task(queued_task, 0), Ok(false));
     let task = queued.task(queued_task).expect("find terminated task");
@@ -4629,11 +4770,11 @@ fn scheduler_sleep_ticks_switches_tasks_and_resumes_after_deadline() {
     SLEEP_TEST_START_TICK.store(0, Ordering::SeqCst);
     SLEEP_TEST_RESUME_TICK.store(0, Ordering::SeqCst);
 
-    let sleeper = spawn(sleep_ticks_test_sleeper).expect("spawn sleeping task");
+    let sleeper = spawn("sleep_ticks_test_sleeper", sleep_ticks_test_sleeper).expect("spawn sleeping task");
 
     SLEEP_TEST_TASK_ID.store(sleeper.get(), Ordering::SeqCst);
 
-    let other = spawn(sleep_ticks_test_other_task).expect("spawn second task");
+    let other = spawn("sleep_ticks_test_other_task", sleep_ticks_test_other_task).expect("spawn second task");
 
     SLEEP_TEST_OTHER_TASK_ID.store(other.get(), Ordering::SeqCst);
 
@@ -4691,7 +4832,7 @@ static FD_TEST_CLEANUP_FILE: Mutex<Option<FileDescriptor>> = Mutex::new(None);
 #[cfg(test)]
 fn fd_isolation_task_a() {
     let data: Vec<u8> = (0..10_000usize).map(|index| (index % 251) as u8).collect();
-    let fd_num = install_current_test_fd(fd::test_file_read_descriptor(data.clone()))
+    let fd_num = install_current_fd(fd::test_file_read_descriptor(data.clone()))
         .expect("install file descriptor in task A");
     assert_eq!(fd_num, 3);
 
@@ -4758,14 +4899,14 @@ fn fd_isolation_task_b() {
     // Install independent FileRead + pipe writer in Task B and leave both open on exit.
     let file_desc = fd::test_file_read_descriptor(b"task-b-data".to_vec());
     *FD_TEST_CLEANUP_FILE.lock() = Some(file_desc.clone());
-    let file_fd = install_current_test_fd(file_desc).expect("install file in task B");
+    let file_fd = install_current_fd(file_desc).expect("install file in task B");
     assert_eq!(file_fd, 3);
     assert_eq!(read_current_fd(file_fd, &mut buf[..4]), Ok(4));
     assert_eq!(&buf[..4], b"task");
 
     let (reader, writer) = fd::create_pipe().expect("create cleanup test pipe");
     *FD_TEST_CLEANUP_PIPE.lock() = Some(reader);
-    let pipe_fd = install_current_test_fd(writer).expect("install pipe writer in task B");
+    let pipe_fd = install_current_fd(writer).expect("install pipe writer in task B");
     assert_eq!(write_current_fd(pipe_fd, b"bye"), Ok(3));
 
     FD_TEST_TASK_B_OBSERVED_ISOLATION.store(true, Ordering::SeqCst);
@@ -4779,8 +4920,8 @@ fn scheduler_isolates_fds_per_task_and_cleans_up_on_exit() {
     *FD_TEST_CLEANUP_PIPE.lock() = None;
     *FD_TEST_CLEANUP_FILE.lock() = None;
 
-    let task_a = spawn(fd_isolation_task_a).expect("spawn FD isolation task A");
-    let task_b = spawn(fd_isolation_task_b).expect("spawn FD isolation task B");
+    let task_a = spawn("fd_isolation_task_a", fd_isolation_task_a).expect("spawn FD isolation task A");
+    let task_b = spawn("fd_isolation_task_b", fd_isolation_task_b).expect("spawn FD isolation task B");
     run_tasks().expect("run FD isolation and cleanup tasks");
 
     assert!(FD_TEST_TASK_A_DONE.load(Ordering::SeqCst));

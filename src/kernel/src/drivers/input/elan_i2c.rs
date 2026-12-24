@@ -219,7 +219,7 @@ impl Default for TouchpadLayout {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct MouseLayout {
+pub(crate) struct MouseLayout {
     input_bytes: usize,
     report_id: u8,
     buttons: BitField,
@@ -227,6 +227,46 @@ struct MouseLayout {
     y: BitField,
     wheel: BitField,
     valid: bool,
+    relative_x: bool,
+    relative_y: bool,
+    mixed_ids: bool,
+}
+
+impl MouseLayout {
+    pub(crate) fn axis_widths(&self) -> (usize, usize) {
+        (self.x.bit_size, self.y.bit_size)
+    }
+
+    /// USB and I2C HID share the same report descriptor and bit ordering.
+    pub(crate) fn relative(desc: &[u8], max_packet: usize) -> Option<Self> {
+        let layout = parse_report_descriptor(desc).mouse?;
+        let bytes = layout.input_bytes + usize::from(layout.report_id != 0);
+        if layout.mixed_ids || bytes > max_packet || !layout.buttons.present
+            || !layout.relative_x || !layout.relative_y
+            || !(1..=16).contains(&layout.x.bit_size)
+            || !(1..=16).contains(&layout.y.bit_size)
+            || layout.wheel.bit_size > 16
+        {
+            return None;
+        }
+        Some(layout)
+    }
+
+    pub(crate) fn decode(self, packet: &[u8]) -> Option<(u8, [i32; 2], i32)> {
+        let data = if self.report_id == 0 {
+            packet
+        } else {
+            packet.strip_prefix(&[self.report_id])?
+        };
+        if data.len() < self.input_bytes {
+            return None;
+        }
+        Some((
+            (self.buttons.read_unsigned(data) & 7) as u8,
+            [self.x.read_signed(data), self.y.read_signed(data)],
+            self.wheel.read_signed(data),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -440,6 +480,9 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                         let base_offset = usize::from(input_bits[rid]);
                         let field_bits = global.report_size;
                         let count = global.report_count;
+                        if count > 4096 || field_bits > 65535 {
+                            return ParsedReportMap::default();
+                        }
 
                         if !is_const && is_input && in_touchpad {
                             tp.report_id = global.report_id;
@@ -506,7 +549,11 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                                 }
                             }
                         } else if !is_const && is_input && in_mouse && !in_touchpad {
-                            mouse.report_id = global.report_id;
+                            if mouse.buttons.present || mouse.x.present || mouse.y.present || mouse.wheel.present {
+                                mouse.mixed_ids |= mouse.report_id != global.report_id;
+                            } else {
+                                mouse.report_id = global.report_id;
+                            }
                             if global.usage_page == PAGE_BUTTON && !mouse.buttons.present {
                                 mouse.buttons = BitField {
                                     bit_offset: base_offset,
@@ -515,6 +562,7 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                                 };
                                 mouse.valid = true;
                             } else if global.usage_page == PAGE_GENERIC_DESKTOP {
+                                let relative = read_item_unsigned(item_data) & 4 != 0;
                                 for i in 0..count {
                                     let usage = if i < local_usage_len {
                                         local_usages[i]
@@ -527,8 +575,14 @@ fn parse_report_descriptor(desc: &[u8]) -> ParsedReportMap {
                                         present: true,
                                     };
                                     match usage {
-                                        USAGE_X => mouse.x = bf,
-                                        USAGE_Y => mouse.y = bf,
+                                        USAGE_X => {
+                                            mouse.x = bf;
+                                            mouse.relative_x = relative;
+                                        }
+                                        USAGE_Y => {
+                                            mouse.y = bf;
+                                            mouse.relative_y = relative;
+                                        }
                                         USAGE_WHEEL => mouse.wheel = bf,
                                         _ => {}
                                     }
@@ -627,6 +681,15 @@ fn queue_update(
     }
 }
 
+#[derive(Default)]
+struct PendingFrame {
+    fingers: [Contact; MAX_CONTACTS],
+    active: usize,
+    received: usize,
+    total: usize,
+    buttons: u8,
+}
+
 struct ElanState {
     bus: usize,
     addr: u8,
@@ -639,6 +702,7 @@ struct ElanState {
     tracked_id: u32,
     contacts: [Contact; MAX_CONTACTS],
     contact_len: usize,
+    pending_frame: PendingFrame,
     rem_x: i32,
     rem_y: i32,
     // Two-finger vertical scroll tracking
@@ -659,6 +723,7 @@ impl ElanState {
     fn reset_touch_tracking(&mut self) {
         self.tracking = false;
         self.contact_len = 0;
+        self.pending_frame = PendingFrame::default();
         self.rem_x = 0;
         self.rem_y = 0;
         self.scroll_active = false;
@@ -715,14 +780,26 @@ impl ElanState {
         screen_w: usize,
         screen_h: usize,
     ) -> Option<PointerUpdate> {
-        // Count includes lift records. Only tip-down contacts in valid slots move.
-        let slots = if tp.contact_count.present {
-            (tp.contact_count.read_unsigned(data) as usize).min(tp.contact_slots)
+        // Hybrid reports give the total on the first packet and zero on
+        // continuations. A new total supersedes any incomplete frame.
+        let count = if tp.contact_count.present {
+            tp.contact_count.read_unsigned(data) as usize
         } else {
             tp.contact_slots
         };
-        let mut active_count = 0usize;
-        let mut active_fingers = [Contact::default(); MAX_CONTACTS];
+        let frame = &mut self.pending_frame;
+        if count > MAX_CONTACTS {
+            *frame = PendingFrame::default();
+            return None;
+        }
+        if count != 0 || frame.total == 0 {
+            *frame = PendingFrame {
+                total: count,
+                buttons: u8::from(tp.button.present && tp.button.read_unsigned(data) != 0),
+                ..PendingFrame::default()
+            };
+        }
+        let slots = (frame.total - frame.received).min(tp.contact_slots);
         for i in 0..slots {
             let c = tp.contacts[i];
             let tip = if c.tip.present {
@@ -734,25 +811,27 @@ impl ElanState {
                 let id = if c.contact_id.present {
                     c.contact_id.read_unsigned(data)
                 } else {
-                    i as u32
+                    (frame.received + i) as u32
                 };
                 let cx = c.x.read_unsigned(data) as i32;
                 let cy = c.y.read_unsigned(data) as i32;
                 let mut contact = Contact { id, x: cx, y: cy, dx: 0, dy: 0 };
                 contact.track(&self.contacts[..self.contact_len]);
-                active_fingers[active_count] = contact;
-                active_count += 1;
+                frame.fingers[frame.active] = contact;
+                frame.active += 1;
             }
         }
+        // Lift records consume slots too. Only complete frames drive gestures.
+        frame.received += slots;
+        if frame.received < frame.total {
+            return None;
+        }
+        let PendingFrame { fingers: active_fingers, active: active_count, buttons, .. } =
+            core::mem::take(frame);
         let was_empty = self.contact_len == 0;
         self.contacts = active_fingers;
         self.contact_len = active_count;
 
-        let buttons = if tp.button.present && tp.button.read_unsigned(data) != 0 {
-            0x01
-        } else {
-            0x00
-        };
         let button_changed = buttons != self.buttons;
         self.buttons = buttons;
 
@@ -940,6 +1019,15 @@ impl ElanState {
 
 static TOUCHPAD: Once<Mutex<ElanState>> = Once::new();
 
+pub(crate) fn resume_at(x: i32, y: i32) {
+    if let Some(tp) = TOUCHPAD.get() {
+        let mut state = tp.lock();
+        state.x = x;
+        state.y = y;
+        state.tap_release_ticks = 0;
+    }
+}
+
 fn spin_delay_20_50ms() {
     for _ in 0..POWER_SETTLE_SPINS {
         core::hint::spin_loop();
@@ -1100,6 +1188,7 @@ pub fn initialize() -> bool {
                     tracked_id: 0,
                     contacts: [Contact::default(); MAX_CONTACTS],
                     contact_len: 0,
+                    pending_frame: PendingFrame::default(),
                     rem_x: 0,
                     rem_y: 0,
                     scroll_active: false,
@@ -1369,6 +1458,7 @@ mod tests {
             tracked_id: 0,
             contacts: [Contact::default(); MAX_CONTACTS],
             contact_len: 0,
+            pending_frame: PendingFrame::default(),
             rem_x: 0,
             rem_y: 0,
             scroll_active: false,
@@ -1382,6 +1472,31 @@ mod tests {
             last_pkt: [0; MAX_INPUT_BYTES],
             last_pkt_len: 0,
         }
+    }
+
+    #[test_case]
+    fn hybrid_scroll_waits_for_both_contacts_and_recovers_from_a_missing_packet() {
+        let mut state = sample_state();
+        let tp = state.reports.touchpad.as_mut().unwrap();
+        tp.contact_slots = 1;
+        tp.contact_count.bit_offset = 40;
+        tp.button.bit_offset = 48;
+        tp.input_bytes = 7;
+        let packet = |id: u8, y: u8, count: u8| {
+            [10, 0, 4, id << 4 | 1, 80, 0, y, 0, count, 0]
+        };
+        for (y, direction) in [(200, 0), (100, 1), (240, -1)] {
+            assert_eq!(state.process_report(&packet(1, y, 2), 1000, 600), None);
+            let event = state.process_report(&packet(2, y, 0), 1000, 600);
+            assert_eq!(event.map_or(0, |e| e.wheel.signum()), direction);
+            assert_eq!((state.x, state.y), (640, 400));
+            assert!(!state.tap_active);
+        }
+        assert_eq!(state.process_report(&packet(1, 50, 2), 1000, 600), None);
+        state.process_report(&packet(2, 200, 1), 1000, 600);
+        assert_eq!(state.contact_len, 1);
+        assert_eq!(state.contacts[0].id, 2);
+        assert!(!state.scroll_active);
     }
 
     #[test_case]

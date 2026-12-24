@@ -77,6 +77,7 @@ pub struct InterfaceDescriptor {
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
+    pub report_descriptor_len: u16,
     pub endpoints: Vec<EndpointDescriptor>,
 }
 
@@ -117,10 +118,12 @@ pub fn get_descriptor(
     );
     let result = xhci::with_controller(|ctrl| ctrl.control_transfer(slot_id, setup, true, Some(buf)));
     match &result {
-        Err(e) => crate::gop_println!(
-            "[USB] slot {}: GET_DESCRIPTOR type={} index={} failed: {:?}",
-            slot_id, desc_type, desc_index, e
-        ),
+        Err(e) => {
+            crate::serial_println!(
+                "[USB] slot {}: GET_DESCRIPTOR type={} index={} failed: {:?}",
+                slot_id, desc_type, desc_index, e
+            );
+        }
         Ok(n) => {
             crate::serial_println!("[USB] slot {}: GET_DESCRIPTOR type={} OK bytes={}", slot_id, desc_type, n);
         }
@@ -184,8 +187,22 @@ fn parse_configuration(buf: &[u8]) -> Option<(u8, Vec<InterfaceDescriptor>)> {
                     class: desc[5],
                     subclass: desc[6],
                     protocol: desc[7],
+                    report_descriptor_len: 0,
                     endpoints: Vec::new(),
                 });
+            }
+            // HID class descriptor lists subordinate descriptor types and lengths.
+            0x21 if len >= 9 => {
+                if let Some(iface) = interfaces.last_mut()
+                    && iface.class == CLASS_HID
+                {
+                    for entry in desc[6..].chunks_exact(3).take(usize::from(desc[5])) {
+                        if entry[0] == 0x22 {
+                            iface.report_descriptor_len = u16::from_le_bytes([entry[1], entry[2]]);
+                            break;
+                        }
+                    }
+                }
             }
             DESC_ENDPOINT if len >= 7 => {
                 if let Some(iface) = interfaces.last_mut() {
@@ -209,8 +226,8 @@ fn parse_configuration(buf: &[u8]) -> Option<(u8, Vec<InterfaceDescriptor>)> {
 pub fn enumerate_all() {
     let slots = xhci::connected_slots();
     for slot in slots {
-        if let Err(err) = enumerate_slot(slot.slot_id, slot.speed) {
-            crate::gop_println!(
+        if let Err(err) = enumerate_slot(slot.slot_id, slot.speed, false) {
+            crate::serial_println!(
                 "[USB] enumeration failed: port={} slot={} speed={} error={:?}",
                 slot.port, slot.slot_id, slot.speed, err
             );
@@ -218,7 +235,7 @@ pub fn enumerate_all() {
     }
 }
 
-fn enumerate_slot(slot_id: u8, speed: u8) -> Result<(), UsbError> {
+pub(super) fn enumerate_slot(slot_id: u8, speed: u8, hid_only: bool) -> Result<(), UsbError> {
     // 1. Read first 8 bytes of Device Descriptor to learn bMaxPacketSize0 (critical for Full-Speed)
     let mut dev_prefix = [0u8; 8];
     get_descriptor(slot_id, DESC_DEVICE, 0, &mut dev_prefix)?;
@@ -248,7 +265,7 @@ fn enumerate_slot(slot_id: u8, speed: u8) -> Result<(), UsbError> {
     let (config_value, interfaces) =
         parse_configuration(&cfg_buf).ok_or(UsbError::DescriptorError)?;
 
-    crate::gop_println!(
+    crate::serial_println!(
         "[USB] slot {}: VID={:04x} PID={:04x} cfg={} ifaces={}",
         slot_id,
         dev.vendor_id,
@@ -267,7 +284,7 @@ fn enumerate_slot(slot_id: u8, speed: u8) -> Result<(), UsbError> {
     };
 
     for iface in &interfaces {
-        if iface.class == CLASS_MASS_STORAGE
+        if !hid_only && iface.class == CLASS_MASS_STORAGE
             && iface.subclass == SUBCLASS_MSC_SCSI
             && iface.protocol == PROTOCOL_MSC_BOT
         {
@@ -311,7 +328,11 @@ fn enumerate_slot(slot_id: u8, speed: u8) -> Result<(), UsbError> {
                     dci_out
                 );
             }
-        } else if iface.class == CLASS_HID && iface.subclass == SUBCLASS_HID_BOOT {
+        } else if iface.alt_setting == 0
+            && iface.class == CLASS_HID
+            && iface.subclass == SUBCLASS_HID_BOOT
+            && matches!(iface.protocol, PROTOCOL_HID_KEYBOARD | PROTOCOL_HID_MOUSE)
+        {
             let ep_in = iface
                 .endpoints
                 .iter()
@@ -338,9 +359,13 @@ fn enumerate_slot(slot_id: u8, speed: u8) -> Result<(), UsbError> {
                         );
                     }
                     PROTOCOL_HID_MOUSE => {
-                        hid::attach_mouse(slot_id, iface.number, dci_in, ep_in.max_packet_size);
+                        hid::attach_mouse(
+                            slot_id, iface.number, dci_in, ep_in.max_packet_size,
+                            iface.report_descriptor_len,
+                            (dev.vendor_id, dev.product_id),
+                        )?;
                         crate::serial_println!(
-                            "[OK] USB HID Boot Mouse attached: slot={} iface={} dci={}",
+                            "[OK] USB HID Mouse attached: slot={} iface={} dci={}",
                             slot_id,
                             iface.number,
                             dci_in
@@ -361,16 +386,18 @@ mod tests {
 
     #[test_case]
     fn parses_configuration_with_msc_and_hid_endpoints() {
-        // Minimal Config (9) + Interface HID Kbd (9) + Endpoint IN (7)
-        let buf: [u8; 25] = [
-            9, DESC_CONFIGURATION, 25, 0, 1, 1, 0, 0x80, 50,
+        // Config, HID keyboard interface, HID descriptor and interrupt endpoint.
+        let buf: [u8; 34] = [
+            9, DESC_CONFIGURATION, 34, 0, 1, 1, 0, 0x80, 50,
             9, DESC_INTERFACE, 0, 0, 1, CLASS_HID, SUBCLASS_HID_BOOT, PROTOCOL_HID_KEYBOARD, 0,
+            9, 0x21, 0x11, 1, 0, 1, 0x22, 0x23, 1,
             7, DESC_ENDPOINT, 0x81, EP_ATTR_INTERRUPT, 8, 0, 10,
         ];
         let (cfg, ifaces) = parse_configuration(&buf).unwrap();
         assert_eq!(cfg, 1);
         assert_eq!(ifaces.len(), 1);
         assert_eq!(ifaces[0].class, CLASS_HID);
+        assert_eq!(ifaces[0].report_descriptor_len, 0x123);
         assert_eq!(ifaces[0].endpoints.len(), 1);
         assert!(ifaces[0].endpoints[0].is_in());
         assert_eq!(ifaces[0].endpoints[0].max_packet_size, 8);

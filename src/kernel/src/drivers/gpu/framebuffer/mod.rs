@@ -714,18 +714,22 @@ impl FramebufferWriter {
         self.flush_rects(&[(x, y, width, height)]);
     }
 
-    fn flush_rects(&mut self, rects: &[(usize, usize, usize, usize)]) {
+    fn fallback_to_direct(&mut self) {
+        self.back_buffer.direct = self.back_buffer.scanout.take().map(intel::Scanout::into_direct);
+        let full = (0, 0, self.info.width, self.info.height);
         let mut dest = self.info.buffer;
+        dest.copy_rect_from(&self.info, &self.back_buffer, full);
+        intel::finish_direct();
+    }
+
+    fn flush_rects(&mut self, rects: &[(usize, usize, usize, usize)]) {
         if let Some(scanout) = &mut self.back_buffer.scanout {
-            if scanout.present(&self.back_buffer.ram, rects) {
-                return;
+            if !scanout.present(&self.back_buffer.ram, rects) {
+                self.fallback_to_direct();
             }
-            self.back_buffer.direct = self.back_buffer.scanout.take().map(intel::Scanout::into_direct);
-            let full = (0, 0, self.info.width, self.info.height);
-            dest.copy_rect_from(&self.info, &self.back_buffer, full);
-            intel::finish_direct();
             return;
         }
+        let mut dest = self.info.buffer;
         let start = intel::stats::tsc();
         let mut copied = 0;
         for &rect in rects {
@@ -1065,6 +1069,22 @@ pub fn enable_intel(boot: &BootInfo) {
                 crate::serial_println!("[GPU] Intel probe: {}", reason);
                 crate::gop_println!("Intel: {}", reason);
             }
+        }
+    }
+}
+
+/// Finish the last submitted frame while the shutdown renderer owns the canvas.
+pub(crate) fn finish_shutdown_frame() {
+    if !intel::needs_service() {
+        return;
+    }
+    if let Some(writer) = WRITER.get() {
+        let mut writer = writer.lock();
+        let back = &mut writer.back_buffer;
+        if let Some(scanout) = &mut back.scanout
+            && !scanout.drain_for_shutdown(&back.ram)
+        {
+            writer.fallback_to_direct();
         }
     }
 }

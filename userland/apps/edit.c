@@ -1,11 +1,9 @@
 #include "leafos.h"
+#include "brackets.h"
 
-#define EDIT_WIDTH 920
-#define EDIT_HEIGHT 620
+static unsigned long edit_width = 920, edit_height = 620;
+static unsigned long columns = 64, visible_lines = 29;
 #define EDIT_CAPACITY LEAFOS_MAX_SYSCALL_BUFFER
-#define EDIT_COLUMNS 64
-// The GUI retains 32 text entries, including the title, status and Save label.
-#define VISIBLE_LINES 29
 #define EDIT_LINE_HEIGHT 18
 #define COLOR_BACKGROUND 0x101923
 #define COLOR_TEXT 0xd9e4ef
@@ -22,8 +20,8 @@ static int modified;
 static int saved;
 static const char *save_error;
 static const char *read_only_reason;
-#define SAVE_X (EDIT_WIDTH - 116)
-#define SAVE_Y (EDIT_HEIGHT - 47)
+#define SAVE_X (edit_width - 116)
+#define SAVE_Y (edit_height - 47)
 
 static unsigned long text_length(const char *text) {
     unsigned long length = 0;
@@ -74,8 +72,8 @@ static void ensure_cursor_visible(void) {
     unsigned long line = cursor_line();
     if (line < first_visible_line) {
         first_visible_line = line;
-    } else if (line >= first_visible_line + VISIBLE_LINES) {
-        first_visible_line = line - VISIBLE_LINES + 1;
+    } else if (line >= first_visible_line + visible_lines) {
+        first_visible_line = line - visible_lines + 1;
     }
 }
 
@@ -85,36 +83,36 @@ static void draw_text_line(
     unsigned long length,
     leafos_u64 color
 ) {
-    char visible[EDIT_COLUMNS + 1];
-    for (unsigned long index = 0; index < EDIT_COLUMNS; ++index) {
+    char visible[65];
+    for (unsigned long index = 0; index < columns; ++index) {
         visible[index] = ' ';
     }
-    if (length > EDIT_COLUMNS) {
-        length = EDIT_COLUMNS;
+    if (length > columns) {
+        length = columns;
     }
     for (unsigned long index = 0; index < length; ++index) {
         unsigned char byte = (unsigned char)text[index];
         visible[index] = byte >= 0x20 && byte <= 0x7e ? (char)byte : '?';
     }
-    visible[EDIT_COLUMNS] = '\0';
+    visible[columns] = '\0';
     (void)leafos_gui_draw_text(
         window_id,
         16,
-        42 + row * EDIT_LINE_HEIGHT,
+        68 + row * EDIT_LINE_HEIGHT,
         visible,
-        EDIT_COLUMNS,
+        columns,
         color
     );
 }
 
-static void redraw(void) {
-    char title[EDIT_COLUMNS + 1];
+static void draw_content(void) {
+    char title[65];
     unsigned long path_length = text_length(file_path);
     const char *state = modified ? " *" : "  ";
     const char *suffix = read_only_reason ? "  Read only" : "  Ctrl+S saves";
     unsigned long state_length = text_length(state);
     unsigned long suffix_length = text_length(suffix);
-    unsigned long max_path_length = EDIT_COLUMNS - state_length - suffix_length;
+    unsigned long max_path_length = columns - state_length - suffix_length;
     if (path_length > max_path_length) {
         path_length = max_path_length;
     }
@@ -130,10 +128,10 @@ static void redraw(void) {
     title[path_length + state_length + suffix_length] = '\0';
 
     (void)leafos_gui_draw_rect(
-        window_id, 8, 8, EDIT_WIDTH - 24, EDIT_HEIGHT - 24, COLOR_BACKGROUND
+        window_id, 0, 40, edit_width, edit_height - 40, COLOR_BACKGROUND
     );
     (void)leafos_gui_draw_text(
-        window_id, 16, 12, title, text_length(title), COLOR_ACCENT
+        window_id, 16, 48, title, text_length(title), COLOR_ACCENT
     );
 
     unsigned long current_document_line = 0;
@@ -143,22 +141,25 @@ static void redraw(void) {
             ++current_document_line;
         }
     }
+    unsigned long cursor_col = cursor_position - line_start(cursor_position);
+    unsigned long left = cursor_col >= columns ? cursor_col - columns + 1 : 0;
     int past_end = 0;
-    for (unsigned long row = 0; row < VISIBLE_LINES; ++row) {
+    for (unsigned long row = 0; row < visible_lines; ++row) {
         if (past_end) {
             draw_text_line(row, "", 0, COLOR_TEXT);
             continue;
         }
         unsigned long end = line_end(start);
+        start += left < end - start ? left : end - start;
         unsigned long length = end - start;
-        char line[EDIT_COLUMNS + 1];
-        unsigned long shown = length > EDIT_COLUMNS ? EDIT_COLUMNS : length;
+        char line[65];
+        unsigned long shown = length > columns ? columns : length;
         for (unsigned long index = 0; index < shown; ++index) {
             line[index] = document[start + index];
         }
         line[shown] = '\0';
         if (cursor_position >= start && cursor_position <= end
-            && cursor_position - start < EDIT_COLUMNS) {
+            && cursor_position - start < columns) {
             line[cursor_position - start] = '_';
             if (shown <= cursor_position - start) {
                 shown = cursor_position - start + 1;
@@ -173,14 +174,14 @@ static void redraw(void) {
         }
     }
     (void)leafos_gui_draw_rect(
-        window_id, 8, EDIT_HEIGHT - 47, EDIT_WIDTH - 24, 22, 0x1b2a38
+        window_id, 8, edit_height - 47, edit_width - 24, 22, 0x1b2a38
     );
     const char *help = saved ? "Saved to disk" :
         "Left/Right move  Home/End line  Del erase  Esc quit";
-    char failure[EDIT_COLUMNS + 1] = "Save failed - ";
+    char failure[65] = "Save failed - ";
     if (save_error) {
         unsigned long offset = text_length(failure);
-        for (unsigned long i = 0; save_error[i] && offset < EDIT_COLUMNS; ++i) {
+        for (unsigned long i = 0; save_error[i] && offset < columns; ++i) {
             failure[offset++] = save_error[i];
         }
         failure[offset] = 0;
@@ -189,12 +190,13 @@ static void redraw(void) {
     if (read_only_reason) {
         help = read_only_reason;
     }
+    unsigned long help_cols = ((read_only_reason ? edit_width - 16 : SAVE_X) - 16) / 9;
     (void)leafos_gui_draw_text(
         window_id,
         16,
-        EDIT_HEIGHT - 44,
+        edit_height - 44,
         help,
-        text_length(help),
+        text_length(help) < help_cols ? text_length(help) : help_cols,
         save_error ? 0xff9285 : saved ? COLOR_ACCENT : COLOR_MUTED
     );
     if (read_only_reason) {
@@ -204,18 +206,32 @@ static void redraw(void) {
     (void)leafos_gui_draw_text(window_id, SAVE_X + 8, SAVE_Y + 3, "Save", 4, COLOR_TEXT);
 }
 
+static void redraw(void) {
+    leafos_gui_frame(window_id, 1);
+    draw_content();
+    leafos_gui_frame(window_id, 0);
+}
+
 static void insert_byte(unsigned char byte) {
     if (read_only_reason) return;
-    if (document_length == EDIT_CAPACITY) {
+    if (skip_closer(byte, document, cursor_position, document_length)) {
+        ++cursor_position;
+        ensure_cursor_visible();
+        return;
+    }
+    char close = closing_bracket(byte);
+    unsigned long width = close ? 2 : 1;
+    if (document_length + width > EDIT_CAPACITY) {
         return;
     }
     move_bytes(
-        document + cursor_position + 1,
+        document + cursor_position + width,
         document + cursor_position,
         document_length - cursor_position
     );
     document[cursor_position++] = (char)byte;
-    ++document_length;
+    if (close) document[cursor_position] = close;
+    document_length += width;
     modified = 1;
     saved = 0;
     ensure_cursor_visible();
@@ -226,13 +242,11 @@ static void backspace(void) {
     if (cursor_position == 0) {
         return;
     }
-    move_bytes(
-        document + cursor_position - 1,
-        document + cursor_position,
-        document_length - cursor_position
-    );
+    unsigned long extra = empty_pair(document, cursor_position, document_length);
+    move_bytes(document + cursor_position - 1, document + cursor_position + extra,
+               document_length - cursor_position - extra);
     --cursor_position;
-    --document_length;
+    document_length -= 1 + extra;
     modified = 1;
     saved = 0;
     ensure_cursor_visible();
@@ -295,6 +309,17 @@ static void save_file(void) {
     }
 }
 
+static void resize_window(unsigned long width, unsigned long height) {
+    edit_width = width;
+    edit_height = height;
+    columns = (edit_width - 32) / 9;
+    if (columns > 64) columns = 64;
+    visible_lines = (SAVE_Y - 68) / EDIT_LINE_HEIGHT;
+    if (visible_lines > 29) visible_lines = 29;
+    ensure_cursor_visible();
+    redraw();
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || text_length(argv[1]) == 0
         || text_length(argv[1]) > LEAFOS_MAX_SYSCALL_PATH) {
@@ -325,8 +350,8 @@ int main(int argc, char **argv) {
     leafos_result_t created = leafos_gui_create_window(
         LEAFOS_GUI_CENTER,
         LEAFOS_GUI_CENTER,
-        EDIT_WIDTH,
-        EDIT_HEIGHT,
+        edit_width,
+        edit_height,
         "LeafOS Editor",
         12
     );
@@ -348,6 +373,10 @@ int main(int argc, char **argv) {
         }
         if (event.kind == LEAFOS_GUI_EVENT_CLOSED) {
             leafos_exit(0);
+        }
+        if (event.kind == LEAFOS_GUI_EVENT_RESIZED) {
+            resize_window(event.x_or_key, event.y);
+            continue;
         }
         if (event.kind == LEAFOS_GUI_EVENT_CLICK &&
             (event.buttons & LEAFOS_MOUSE_BUTTON_LEFT) &&

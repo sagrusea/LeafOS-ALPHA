@@ -269,6 +269,7 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         unsafe { kernel::mm::initialize(boot_info) }.expect("initialize memory manager");
         unsafe { kernel::fs::initialize(boot_info) }.expect("validate initrd");
         unsafe { kernel::mm::heap::initialize() }.expect("initialize kernel heap");
+        kernel::drivers::storage::ata::register();
         kernel::fs::ext2::initialize().expect("mount ext2 test disk");
     }
     kernel::init();
@@ -284,8 +285,8 @@ fn test_cooperative_tasks_yield_terminate_and_return_to_bootstrap() {
         event.store(0, Ordering::SeqCst);
     }
 
-    let first: TaskId = scheduler::spawn(first_kernel_task).expect("spawn first task");
-    let second: TaskId = scheduler::spawn(second_kernel_task).expect("spawn second task");
+    let first: TaskId = scheduler::spawn("first_kernel_task", first_kernel_task).expect("spawn first task");
+    let second: TaskId = scheduler::spawn("second_kernel_task", second_kernel_task).expect("spawn second task");
     scheduler::run_tasks().expect("run cooperative tasks");
 
     assert_eq!(SCHEDULER_EVENT_INDEX.load(Ordering::SeqCst), 4);
@@ -307,9 +308,9 @@ fn test_cooperative_tasks_yield_terminate_and_return_to_bootstrap() {
     SCHEDULER_TASK_ENTERED_BLOCK.store(false, Ordering::SeqCst);
     SCHEDULER_TASK_RESUMED.store(false, Ordering::SeqCst);
     SCHEDULER_WAKER_RESUMED.store(false, Ordering::SeqCst);
-    let blocked = scheduler::spawn(blocking_kernel_task).expect("spawn blocking task");
+    let blocked = scheduler::spawn("blocking_kernel_task", blocking_kernel_task).expect("spawn blocking task");
     *BLOCKED_TASK_ID.lock() = Some(blocked);
-    let waker = scheduler::spawn(waking_kernel_task).expect("spawn waking task");
+    let waker = scheduler::spawn("waking_kernel_task", waking_kernel_task).expect("spawn waking task");
 
     scheduler::run_tasks().expect("blocked task wakes and returns to bootstrap");
     assert!(SCHEDULER_TASK_ENTERED_BLOCK.load(Ordering::SeqCst));
@@ -334,8 +335,8 @@ fn test_timer_preempts_cpu_bound_tasks_and_restores_their_context() {
     PREEMPT_FIRST_LOCAL.store(0, Ordering::SeqCst);
     let tick_before = kernel::timer::ticks();
 
-    let first = scheduler::spawn(preempted_cpu_bound_task).expect("spawn CPU-bound task");
-    let second = scheduler::spawn(preempting_peer_task).expect("spawn peer task");
+    let first = scheduler::spawn("preempted_cpu_bound_task", preempted_cpu_bound_task).expect("spawn CPU-bound task");
+    let second = scheduler::spawn("preempting_peer_task", preempting_peer_task).expect("spawn peer task");
     scheduler::run_tasks().expect("timer-preempted tasks should finish");
 
     assert!(PREEMPT_FIRST_STARTED.load(Ordering::SeqCst));
@@ -401,10 +402,8 @@ fn test_active_page_table_access() {
         (kernel_physical_address, page_table_physical_address)
     })
     .expect("memory manager initialized");
-    assert_eq!(
-        physical_address.0,
-        x86_64::PhysAddr::new(kernel_address.as_u64())
-    );
+    // The UEFI loader maps _start to the dynamically allocated kernel frame.
+    assert_eq!(physical_address.0, PhysAddr::new(boot_info.kernel_base));
     assert_eq!(physical_address.1, active_root.start_address());
 }
 
@@ -497,12 +496,12 @@ fn test_kernel_heap_allocates_and_reuses_memory() {
 fn test_initrd_lists_and_reads_files() {
     let mut found_readme = false;
     kernel::fs::for_each_file(|name, _| {
-        found_readme |= name == "README.TXT";
+        found_readme |= name == "home/user/Docs/README.TXT";
     })
     .expect("list initrd files");
     assert!(found_readme);
 
-    let contents = kernel::fs::read_file("README.TXT")
+    let contents = kernel::fs::read_file("home/user/Docs/README.TXT")
         .expect("read initrd file")
         .expect("README.TXT exists");
     assert!(
@@ -516,21 +515,21 @@ fn test_initrd_lists_and_reads_files() {
             .is_none()
     );
 
-    assert!(kernel::fs::directory_exists("docs").expect("check nested directory"));
+    assert!(kernel::fs::directory_exists("home/user/Docs").expect("check nested directory"));
     let mut found_docs = false;
     kernel::fs::for_each_entry("", |name, is_dir, _| {
-        found_docs |= name == "docs" && is_dir;
+        found_docs |= name == "home" && is_dir;
     })
     .expect("list root directory");
     assert!(found_docs);
 
     let mut found_about = false;
-    kernel::fs::for_each_entry("docs", |name, is_dir, _| {
+    kernel::fs::for_each_entry("home/user/Docs", |name, is_dir, _| {
         found_about |= name == "ABOUT.TXT" && !is_dir;
     })
     .expect("list nested directory");
     assert!(found_about);
-    let nested_contents = kernel::fs::read_file("docs/ABOUT.TXT")
+    let nested_contents = kernel::fs::read_file("home/user/Docs/ABOUT.TXT")
         .expect("read nested initrd file")
         .expect("nested file exists");
     assert!(
@@ -542,23 +541,64 @@ fn test_initrd_lists_and_reads_files() {
 }
 
 #[test_case]
+fn test_wallpaper_selection_persists() {
+    use kernel::{fs::ext2, gui};
+    gui::enable();
+    gui::restore_wallpaper();
+    for expected in ["Horizon Dusk", "Minimal Grid", "Blue Hour", "Aurora Slate"] {
+        // Open the launcher and choose its fifth row.
+        for y in [12, 32 + 4 * 28 + 10] {
+            gui::push_mouse(20, y, 1, 0);
+            gui::push_mouse(20, y, 0, 0);
+        }
+        let saved = ext2::read_file_vec("etc/wallpaper.conf", 32).unwrap().unwrap();
+        assert_eq!(saved, expected.as_bytes());
+        gui::restore_wallpaper();
+    }
+}
+
+#[test_case]
+fn test_system_layout_and_config_boundary() {
+    use kernel::fs::ext2::{self, Ext2Error::PermissionDenied};
+    for path in ["boot", "etc", "home/user/Downloads", "home/user/Docs", "home/user/src",
+                 "home/user/Media", "var/tmp", "var/log", "usr/share/fonts", "mnt"] {
+        assert!(kernel::fs::directory_exists(path).unwrap());
+        assert!(ext2::directory_exists(path).unwrap());
+    }
+    assert_eq!(ext2::write_file("/etc/dns.conf", b"x"), Err(PermissionDenied));
+    assert_eq!(ext2::check_write_permission("etc/net.conf"), Err(PermissionDenied));
+    assert_eq!(ext2::chmod("etc", 0o777), Err(PermissionDenied));
+    assert_eq!(ext2::create_directory("etc/new"), Err(PermissionDenied));
+    assert_eq!(ext2::remove_file("boot/manifest.txt"), Err(PermissionDenied));
+    assert_eq!(ext2::rename("etc", "old"), Err(PermissionDenied));
+    let temp = "var/tmp/.fetch-test";
+    let dest = "home/user/Downloads/test.bin";
+    ext2::write_file(temp, b"new").unwrap();
+    assert_eq!(ext2::rename(temp, "etc/dns.conf"), Err(PermissionDenied));
+    ext2::write_file(dest, b"old").unwrap();
+    ext2::rename(temp, dest).unwrap();
+    assert_eq!(ext2::read_file_vec(dest, 3).unwrap().unwrap(), b"new");
+    ext2::remove_file(dest).unwrap();
+}
+
+#[test_case]
 fn test_ext2_lists_and_reads_files() {
     let mut found_docs = false;
     kernel::fs::ext2::for_each_entry("", |name, is_dir, _| {
-        found_docs |= name == "docs" && is_dir;
+        found_docs |= name == "home" && is_dir;
     })
     .expect("list ext2 root");
     assert!(found_docs);
 
     let mut found_about = false;
-    kernel::fs::ext2::for_each_entry("docs", |name, is_dir, _| {
+    kernel::fs::ext2::for_each_entry("home/user/Docs", |name, is_dir, _| {
         found_about |= name == "ABOUT.TXT" && !is_dir;
     })
     .expect("list ext2 nested directory");
     assert!(found_about);
 
     let mut contents = [0; 512];
-    let (copied, total) = kernel::fs::ext2::read_file("docs/ABOUT.TXT", &mut contents)
+    let (copied, total) = kernel::fs::ext2::read_file("home/user/Docs/ABOUT.TXT", &mut contents)
         .expect("read ext2 file")
         .expect("ext2 file exists");
     assert_eq!(usize::try_from(total).unwrap(), copied);
@@ -741,7 +781,7 @@ fn test_ext2_creates_and_replaces_small_root_files() {
         ext2::write_file("../OUTSIDE.TXT", b"x"),
         Err(Ext2Error::InvalidPath)
     );
-    assert_eq!(ext2::write_file("docs", b"x"), Err(Ext2Error::InvalidPath));
+    assert_eq!(ext2::write_file("home/user/Docs", b"x"), Err(Ext2Error::InvalidPath));
 }
 
 #[test_case]
@@ -755,7 +795,7 @@ fn test_ext2_creates_and_removes_root_entries_safely() {
         Err(Ext2Error::AlreadyExists)
     );
     assert_eq!(
-        ext2::remove_empty_directory("docs"),
+        ext2::remove_empty_directory("home/user/Docs"),
         Err(Ext2Error::NotEmpty)
     );
     ext2::remove_empty_directory("EMPTYDIR").expect("remove empty directory");
@@ -771,7 +811,7 @@ fn test_ext2_creates_and_removes_root_entries_safely() {
 
     ext2::create_directory("PARENT").expect("create parent directory");
     ext2::create_directory("PARENT/CHILD").expect("create nested directory");
-    assert!(ext2::directory_exists("docs").expect("root directory remains accessible"));
+    assert!(ext2::directory_exists("home/user/Docs").expect("root directory remains accessible"));
     let mut found_parent = false;
     ext2::for_each_entry("", |name, is_dir, _| {
         if name == "PARENT" && is_dir {
@@ -831,7 +871,7 @@ fn test_ext2_creates_and_removes_root_entries_safely() {
         None
     );
     assert_eq!(ext2::remove_file("DELETE.TXT"), Err(Ext2Error::NotFound));
-    assert_eq!(ext2::remove_file("docs"), Err(Ext2Error::InvalidPath));
+    assert_eq!(ext2::remove_file("home/user/Docs"), Err(Ext2Error::InvalidPath));
     assert_eq!(
         ext2::remove_file("../DELETE.TXT"),
         Err(Ext2Error::InvalidPath)
@@ -842,7 +882,7 @@ fn test_ext2_creates_and_removes_root_entries_safely() {
 fn test_scheduled_task_can_create_and_remove_ext2_directory() {
     TASKED_EXT2_DIRECTORY_CREATED.store(false, Ordering::SeqCst);
     let task =
-        scheduler::spawn(create_and_remove_ext2_directory_task).expect("spawn ext2 directory task");
+        scheduler::spawn("create_and_remove_ext2_directory_task", create_and_remove_ext2_directory_task).expect("spawn ext2 directory task");
 
     scheduler::run_tasks().expect("run ext2 directory task");
 
@@ -1012,7 +1052,7 @@ fn test_scheduled_user_tasks_enter_syscall_exit_and_isolate_faults() {
     let invalid_return_task = scheduler::spawn_user(invalid_return_space, entry, stack)
         .expect("schedule invalid-return ring-three task");
     let diagnostics_task =
-        scheduler::spawn(user_task_diagnostics_survivor).expect("schedule kernel diagnostics task");
+        scheduler::spawn("user_task_diagnostics_survivor", user_task_diagnostics_survivor).expect("schedule kernel diagnostics task");
 
     scheduler::run_tasks().expect("user tasks should return control to the kernel");
 
@@ -1437,7 +1477,7 @@ fn test_raw_user_program_can_be_relaunched_after_reaping() {
 fn test_running_kernel_task_can_launch_user_app_dynamically() {
     DYNAMIC_APP_TASK_ID.store(0, Ordering::SeqCst);
     let launcher =
-        scheduler::spawn(launch_app_from_kernel_task).expect("spawn dynamic app launcher");
+        scheduler::spawn("launch_app_from_kernel_task", launch_app_from_kernel_task).expect("spawn dynamic app launcher");
     scheduler::run_tasks().expect("run dynamic app launcher and user app");
 
     assert_eq!(scheduler::task_state(launcher), Ok(TaskState::Terminated));
@@ -1466,7 +1506,7 @@ fn test_running_kernel_task_can_launch_user_app_dynamically() {
 fn test_parent_task_can_wait_for_and_reap_owned_user_app() {
     WAITED_APP_TASK_ID.store(0, Ordering::SeqCst);
     WAITED_APP_EXIT_CODE.store(u64::MAX, Ordering::SeqCst);
-    let parent = scheduler::spawn(launch_and_wait_for_app).expect("spawn waiting parent task");
+    let parent = scheduler::spawn("launch_and_wait_for_app", launch_and_wait_for_app).expect("spawn waiting parent task");
 
     scheduler::run_tasks().expect("run parent and child tasks");
 
@@ -1724,7 +1764,7 @@ fn test_ext2_replacement_data_write_failure_preserves_previous_file() {
         ext2::fail_next_write_after(successful_writes);
         assert_eq!(
             ext2::write_file("FAULT-SAFE.TXT", &replacement),
-            Err(Ext2Error::Disk(kernel::drivers::ata::AtaError::Device)),
+            Err(Ext2Error::Disk(kernel::devices::block::BlockError::Device)),
             "failure after {} successful block writes",
             successful_writes
         );
@@ -1771,7 +1811,7 @@ fn test_ext2_new_file_commit_failure_leaves_no_directory_entry_or_allocations() 
         ext2::fail_next_write_after(successful_writes);
         assert_eq!(
             ext2::write_file("apps/CREATE-FAIL.TXT", contents),
-            Err(Ext2Error::Disk(kernel::drivers::ata::AtaError::Device)),
+            Err(Ext2Error::Disk(kernel::devices::block::BlockError::Device)),
             "failure after {} successful block writes",
             successful_writes
         );

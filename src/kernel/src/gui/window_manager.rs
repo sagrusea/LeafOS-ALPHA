@@ -8,9 +8,36 @@ use super::{
     bottom_dock_bounds, dock_button_bounds,
 };
 use crate::sync::Mutex;
+use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Drawing {
+    pub(super) surface: Option<super::Surface>,
+    pub(super) background: Option<(u8, u8, u8)>,
+    pub(super) rects: [WindowRect; MAX_WINDOW_RECTS],
+    pub(super) rect_count: usize,
+    pub(super) texts: Vec<WindowText>,
+}
+
+impl Drawing {
+    const EMPTY: Self = Self {
+        surface: None,
+        background: None,
+        rects: [WindowRect::EMPTY; MAX_WINDOW_RECTS],
+        rect_count: 0,
+        texts: Vec::new(),
+    };
+
+    fn clear(&mut self) {
+        self.surface = None;
+        self.background = None;
+        self.rect_count = 0;
+        self.texts.clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub id: u32,
     pub owner: u64,
@@ -23,11 +50,12 @@ pub struct Window {
     pub visible: bool,
     pub(super) minimized: bool,
     pub(super) maximized: bool,
+    resize_pending: bool,
     restore_bounds: Option<(usize, usize, usize, usize)>,
-    pub(super) rects: [WindowRect; MAX_WINDOW_RECTS],
-    pub(super) rect_count: usize,
-    pub(super) texts: [WindowText; MAX_WINDOW_TEXT],
-    pub(super) text_count: usize,
+    pub(super) drawing: Drawing,
+    previous: Drawing,
+    pub(super) building: bool,
+    pub(super) frame_revision: u64,
     pub(super) terminal: bool,
     pub(super) terminal_buffer: TerminalBuffer,
     pub(super) key_buffer: TerminalKeyBuffer,
@@ -35,6 +63,16 @@ pub struct Window {
 }
 
 impl Window {
+    pub(super) fn release_surfaces(&mut self) {
+        self.drawing.surface = None;
+        self.previous.surface = None;
+    }
+
+    // Retain the latest dimensions even when the input queue is full.
+    pub(super) fn notify_resize(&mut self) {
+        self.resize_pending = !self.terminal && self.owner != 0;
+    }
+
     pub(super) fn mark_dirty(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
@@ -51,13 +89,14 @@ impl Window {
         self.visible = false;
         self.minimized = false;
         self.maximized = false;
+        self.resize_pending = false;
         self.restore_bounds = None;
-        self.rects.fill(WindowRect::EMPTY);
-        self.rect_count = 0;
-        self.texts.fill(WindowText::EMPTY);
-        self.text_count = 0;
+        self.drawing = Drawing::EMPTY;
+        self.previous = Drawing::EMPTY;
+        self.building = false;
+        self.frame_revision = 0;
         self.terminal = false;
-        self.terminal_buffer.reset();
+        self.terminal_buffer = TerminalBuffer::empty();
         self.key_buffer.bytes.fill(0);
         self.key_buffer.head = 0;
         self.key_buffer.length = 0;
@@ -77,16 +116,52 @@ impl Window {
             visible: false,
             minimized: false,
             maximized: false,
+            resize_pending: false,
             restore_bounds: None,
-            rects: [WindowRect::EMPTY; MAX_WINDOW_RECTS],
-            rect_count: 0,
-            texts: [WindowText::EMPTY; MAX_WINDOW_TEXT],
-            text_count: 0,
+            drawing: Drawing::EMPTY,
+            previous: Drawing::EMPTY,
+            building: false,
+            frame_revision: 0,
             terminal: false,
-            terminal_buffer: TerminalBuffer::new(),
+            terminal_buffer: TerminalBuffer::empty(),
             key_buffer: TerminalKeyBuffer::new(),
             revision: 1,
         }
+    }
+
+    pub(super) fn enable_terminal(&mut self) -> Option<()> {
+        self.terminal_buffer = TerminalBuffer::try_new()?;
+        self.terminal = true;
+        Some(())
+    }
+
+    pub(super) fn displayed(&self) -> &Drawing {
+        if self.building { &self.previous } else { &self.drawing }
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        if !self.building {
+            core::mem::swap(&mut self.previous, &mut self.drawing);
+        }
+        self.drawing.clear();
+        self.building = true;
+    }
+
+    pub(super) fn finish_frame(&mut self) -> bool {
+        if !self.building {
+            return false;
+        }
+        self.building = false;
+        // A newer drag sample invalidated the layout while the app was painting.
+        if self.resize_pending {
+            core::mem::swap(&mut self.previous, &mut self.drawing);
+            self.previous.surface = None;
+            return false;
+        }
+        self.previous.surface = None;
+        self.mark_dirty();
+        self.frame_revision = self.revision;
+        true
     }
 
     pub(super) fn add_rect(
@@ -104,6 +179,15 @@ impl Window {
         {
             return false;
         }
+        // A full client-area background starts a fresh retained layout.
+        if x == 0 && y == super::renderer::WINDOW_TITLE_BAR_HEIGHT && width == self.width
+            && y + height == self.height
+        {
+            self.drawing.clear();
+            self.drawing.background = Some(color);
+            if !self.building { self.mark_dirty(); }
+            return true;
+        }
         let rect = WindowRect {
             x,
             y,
@@ -111,25 +195,25 @@ impl Window {
             height,
             color,
         };
-        if let Some(index) = self.rects[..self.rect_count].iter().position(|existing| {
+        if let Some(index) = self.drawing.rects[..self.drawing.rect_count].iter().position(|existing| {
             existing.x == x
                 && existing.y == y
                 && existing.width == width
                 && existing.height == height
         }) {
-            for next in index + 1..self.rect_count {
-                self.rects[next - 1] = self.rects[next];
+            for next in index + 1..self.drawing.rect_count {
+                self.drawing.rects[next - 1] = self.drawing.rects[next];
             }
-            self.rects[self.rect_count - 1] = rect;
-            self.mark_dirty();
+            self.drawing.rects[self.drawing.rect_count - 1] = rect;
+            if !self.building { self.mark_dirty(); }
             return true;
         }
-        if self.rect_count == MAX_WINDOW_RECTS {
+        if self.drawing.rect_count == MAX_WINDOW_RECTS {
             return false;
         }
-        self.rects[self.rect_count] = rect;
-        self.rect_count += 1;
-        self.mark_dirty();
+        self.drawing.rects[self.drawing.rect_count] = rect;
+        self.drawing.rect_count += 1;
+        if !self.building { self.mark_dirty(); }
         true
     }
 
@@ -148,27 +232,27 @@ impl Window {
         {
             return false;
         }
-        if let Some(command) = self.texts[..self.text_count]
+        if let Some(command) = self.drawing.texts
             .iter_mut()
             .find(|command| command.x == x && command.y == y)
         {
             command.bytes[..text.len()].copy_from_slice(text);
             command.length = text.len();
             command.color = color;
-            self.mark_dirty();
+            if !self.building { self.mark_dirty(); }
             return true;
         }
-        if self.text_count == MAX_WINDOW_TEXT {
+        if self.drawing.texts.len() == MAX_WINDOW_TEXT || self.drawing.texts.try_reserve(1).is_err() {
             return false;
         }
-        let command = &mut self.texts[self.text_count];
+        let mut command = WindowText::EMPTY;
         command.x = x;
         command.y = y;
         command.bytes[..text.len()].copy_from_slice(text);
         command.length = text.len();
         command.color = color;
-        self.text_count += 1;
-        self.mark_dirty();
+        self.drawing.texts.push(command);
+        if !self.building { self.mark_dirty(); }
         true
     }
 }
@@ -176,6 +260,28 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn frames_hide_partial_updates_and_discard_superseded_sizes() {
+        let mut window = Window::empty();
+        window.owner = 1;
+        window.width = 1200;
+        window.height = 800;
+        window.begin_frame();
+        for row in 0..45 {
+            assert!(window.add_text(16, 50 + row * 15, b"left", (1, 2, 3)));
+            assert!(window.add_text(592, 50 + row * 15, b"right", (1, 2, 3)));
+        }
+        assert_eq!(window.revision, 1);
+        assert!(window.displayed().texts.is_empty());
+        assert!(window.finish_frame());
+        assert_eq!(window.displayed().texts.len(), 90);
+        window.begin_frame();
+        assert!(window.add_text(16, 50, b"partial", (1, 2, 3)));
+        window.notify_resize();
+        assert!(!window.finish_frame());
+        assert_eq!(window.displayed().texts.len(), 90);
+    }
 
     #[test_case]
     fn redrawing_a_rectangle_reuses_its_slot_and_preserves_draw_order() {
@@ -187,9 +293,9 @@ mod tests {
         assert!(window.add_rect(15, 15, 10, 10, (4, 5, 6)));
         assert!(window.add_rect(10, 10, 20, 20, (7, 8, 9)));
 
-        assert_eq!(window.rect_count, 2);
-        assert_eq!(window.rects[0].color, (4, 5, 6));
-        assert_eq!(window.rects[1].color, (7, 8, 9));
+        assert_eq!(window.drawing.rect_count, 2);
+        assert_eq!(window.drawing.rects[0].color, (4, 5, 6));
+        assert_eq!(window.drawing.rects[1].color, (7, 8, 9));
     }
 
     #[test_case]
@@ -202,6 +308,7 @@ mod tests {
         window.visible = true;
         assert!(window.add_rect(10, 10, 20, 20, (1, 2, 3)));
         assert!(window.add_text(4, 4, b"stale", (4, 5, 6)));
+        window.terminal_buffer = TerminalBuffer::try_new().unwrap();
         window.terminal_buffer.append(b"old terminal output");
         window.key_buffer.push(b'x');
 
@@ -299,7 +406,8 @@ pub(super) struct GuiState {
     pub(super) switcher: Option<WindowSwitcher>,
     pub(super) dragging: Option<(u32, i32, i32)>,
     pub(super) resizing: Option<(u32, i32, i32, usize, usize)>,
-    pub(super) pending_cursor_old: Option<(i32, i32)>,
+    // Only the renderer advances this position, while holding the canvas lock.
+    pub(super) displayed_cursor: (i32, i32),
     pub(super) pending_full_redraw: bool,
     pub(super) needs_frame: AtomicBool,
     pub(super) terminal_batch_owner: Option<u64>,
@@ -312,7 +420,7 @@ impl GuiState {
         Self {
             active: false,
             next_window_id: 1,
-            windows: [Window::empty(); MAX_WINDOWS],
+            windows: [const { Window::empty() }; MAX_WINDOWS],
             z_order: [0, 1, 2, 3, 4, 5, 6, 7],
             focused: None,
             cursor: (640, 400),
@@ -324,7 +432,7 @@ impl GuiState {
             switcher: None,
             dragging: None,
             resizing: None,
-            pending_cursor_old: None,
+            displayed_cursor: (-1, -1),
             pending_full_redraw: false,
             needs_frame: AtomicBool::new(false),
             terminal_batch_owner: None,
@@ -393,10 +501,11 @@ impl GuiState {
             window.maximized = true;
         }
         window.mark_dirty();
-        Some((
-            old_bounds,
-            (window.x, window.y, window.width, window.height),
-        ))
+        let new_bounds = (window.x, window.y, window.width, window.height);
+        if (old_bounds.2, old_bounds.3) != (window.width, window.height) {
+            window.notify_resize();
+        }
+        Some((old_bounds, new_bounds))
     }
 
     pub(super) fn cycle_focus(&mut self, reverse: bool) -> bool {
@@ -434,11 +543,7 @@ impl GuiState {
     }
 
     pub(super) fn cycle_wallpaper_preset(&mut self) -> WallpaperPreset {
-        let index = WallpaperPreset::ALL
-            .iter()
-            .position(|&preset| preset == self.wallpaper_preset)
-            .unwrap_or(0);
-        let next = WallpaperPreset::ALL[(index + 1) % WallpaperPreset::ALL.len()];
+        let next = self.wallpaper_preset.next();
         self.wallpaper_preset = next;
         next
     }
@@ -498,6 +603,15 @@ impl GuiState {
     }
 
     pub(super) fn pop_event(&mut self, owner: u64) -> Option<GuiEvent> {
+        if let Some(window) = self.windows.iter_mut().find(|window| {
+            window.visible && window.owner == owner && window.resize_pending
+        }) {
+            window.resize_pending = false;
+            return Some(GuiEvent::Resized {
+                width: window.width,
+                height: window.height,
+            });
+        }
         self.event_queue.pop(owner)
     }
 

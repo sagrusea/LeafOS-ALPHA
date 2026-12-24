@@ -1,25 +1,19 @@
-use crate::drivers::bus::pci::{
-    self, PciAddress, bar_base as pci_bar_base, enable_memory_and_bus_master, read_config,
-    read_config_byte, read_config_word,
+#[cfg(test)]
+use crate::drivers::bus::pci::{self, PciAddress};
+use crate::drivers::bus::virtio::{
+    self, DEVICE_STATUS_ACKNOWLEDGE, DEVICE_STATUS_DRIVER, DEVICE_STATUS_DRIVER_OK,
+    DEVICE_STATUS_FEATURES_OK, QUEUE_DESCRIPTOR_WRITE, QueueDescriptor, UsedElement,
+    VIRTIO_FEATURE_VERSION_1, map_capability, physical_address, read_u8, read_u16, read_u32,
+    write_u8, write_u16, write_u32, write_u64,
+};
+pub use crate::drivers::bus::virtio::{
+    CapabilityRegion, ProbeError, VirtioCapabilities, VirtioPci as VirtioGpuPci,
 };
 use alloc::vec::Vec;
-use x86_64::VirtAddr;
 
-const PCI_STATUS_CAPABILITIES: u16 = 1 << 4;
-const PCI_CAPABILITY_LIST: u8 = 0x34;
-const PCI_CAPABILITY_MIN: u8 = 0x40;
-const PCI_CAPABILITY_MAX: u8 = 0xfc;
-const PCI_CAPABILITY_VENDOR_SPECIFIC: u8 = 0x09;
-const VIRTIO_VENDOR_ID: u16 = 0x1af4;
 const VIRTIO_GPU_DEVICE_ID: u16 = 0x1050;
 const VIRTIO_GPU_LEGACY_DEVICE_ID: u16 = 0x1010;
-const MAX_CAPABILITIES: usize = 48;
 const QUEUE_SIZE: usize = 64;
-const VIRTIO_FEATURE_VERSION_1: u32 = 1;
-const DEVICE_STATUS_ACKNOWLEDGE: u8 = 1;
-const DEVICE_STATUS_DRIVER: u8 = 2;
-const DEVICE_STATUS_DRIVER_OK: u8 = 4;
-const DEVICE_STATUS_FEATURES_OK: u8 = 8;
 const GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 const GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
 const GPU_CMD_SET_SCANOUT: u32 = 0x0103;
@@ -36,54 +30,6 @@ const GPU_MAX_HEIGHT: usize = 1440;
 const GPU_COMMAND_BUFFER_SIZE: usize = 64 * 1024;
 const GPU_COMMAND_SLOT_SIZE: usize = 64;
 const QUEUE_DESCRIPTOR_NEXT: u16 = 1;
-const QUEUE_DESCRIPTOR_WRITE: u16 = 2;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapabilityRegion {
-    pub bar: u8,
-    pub offset: u32,
-    pub length: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct VirtioCapabilities {
-    pub common: Option<CapabilityRegion>,
-    pub notify: Option<CapabilityRegion>,
-    pub isr: Option<CapabilityRegion>,
-    pub device: Option<CapabilityRegion>,
-    pub notify_multiplier: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtioGpuPci {
-    pub address: PciAddress,
-    pub capabilities: VirtioCapabilities,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeError {
-    MalformedCapabilityList,
-    MissingRequiredCapability,
-    CouldNotEnableDevice,
-    InvalidBar,
-    MmioMappingFailed,
-    MemoryUnavailable,
-    VersionOneUnsupported,
-    FeatureNegotiationFailed,
-    QueueUnavailable,
-    InvalidNotifyOffset,
-    RequestTimeout,
-    InvalidResponse,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct QueueDescriptor {
-    address: u64,
-    length: u32,
-    flags: u16,
-    next: u16,
-}
 
 #[derive(Clone, Copy)]
 struct GpuCommand {
@@ -100,13 +46,6 @@ impl GpuCommand {
             expected_response: GPU_RESP_OK_NODATA,
         }
     }
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct UsedElement {
-    id: u32,
-    length: u32,
 }
 
 #[repr(C, align(4096))]
@@ -175,123 +114,6 @@ struct GpuDisplay {
 
 unsafe impl Sync for GpuDisplay {}
 unsafe impl Send for GpuDisplay {}
-
-fn region_for_capability(
-    address: PciAddress,
-    pointer: u8,
-    minimum_length: u8,
-) -> Result<(u8, CapabilityRegion), ProbeError> {
-    let cap_length = read_config_byte(address, pointer + 2);
-    if cap_length < minimum_length || u16::from(pointer) + u16::from(cap_length) > 0x100 {
-        return Err(ProbeError::MalformedCapabilityList);
-    }
-    let region = CapabilityRegion {
-        bar: read_config_byte(address, pointer + 4),
-        offset: read_config(address, pointer + 8),
-        length: read_config(address, pointer + 12),
-    };
-    if region.bar >= 6 || region.length == 0 {
-        return Err(ProbeError::MalformedCapabilityList);
-    }
-    Ok((read_config_byte(address, pointer + 3), region))
-}
-
-fn parse_capabilities(address: PciAddress) -> Result<VirtioCapabilities, ProbeError> {
-    let status = read_config_word(address, 0x06);
-    if status & PCI_STATUS_CAPABILITIES == 0 {
-        return Err(ProbeError::MissingRequiredCapability);
-    }
-
-    let mut capabilities = VirtioCapabilities::default();
-    let mut visited = [false; 256];
-    let mut pointer = read_config_byte(address, PCI_CAPABILITY_LIST) & !0x03;
-    for _ in 0..MAX_CAPABILITIES {
-        if pointer == 0 {
-            break;
-        }
-        if !(PCI_CAPABILITY_MIN..=PCI_CAPABILITY_MAX).contains(&pointer)
-            || visited[usize::from(pointer)]
-        {
-            return Err(ProbeError::MalformedCapabilityList);
-        }
-        visited[usize::from(pointer)] = true;
-
-        if read_config_byte(address, pointer) == PCI_CAPABILITY_VENDOR_SPECIFIC {
-            let cap_type = read_config_byte(address, pointer + 3);
-            if (1..=4).contains(&cap_type) {
-                let minimum_length = if cap_type == 2 { 20 } else { 16 };
-                let (_, region) = region_for_capability(address, pointer, minimum_length)?;
-                let target = match cap_type {
-                    1 => &mut capabilities.common,
-                    2 => &mut capabilities.notify,
-                    3 => &mut capabilities.isr,
-                    4 => &mut capabilities.device,
-                    _ => unreachable!(),
-                };
-                if target.replace(region).is_some() {
-                    return Err(ProbeError::MalformedCapabilityList);
-                }
-                if cap_type == 2 {
-                    capabilities.notify_multiplier = read_config(address, pointer + 16);
-                }
-            }
-        }
-        pointer = read_config_byte(address, pointer + 1) & !0x03;
-    }
-
-    if pointer != 0 {
-        return Err(ProbeError::MalformedCapabilityList);
-    }
-    Ok(capabilities)
-}
-
-fn is_gpu(address: PciAddress) -> bool {
-    let identity = read_config(address, 0);
-    let vendor = identity as u16;
-    let device = (identity >> 16) as u16;
-    vendor == VIRTIO_VENDOR_ID
-        && matches!(device, VIRTIO_GPU_DEVICE_ID | VIRTIO_GPU_LEGACY_DEVICE_ID)
-}
-
-fn bar_base(address: PciAddress, bar: u8) -> Result<u64, ProbeError> {
-    pci_bar_base(address, bar).ok_or(ProbeError::InvalidBar)
-}
-
-fn map_capability(device: VirtioGpuPci, region: CapabilityRegion) -> Result<*mut u8, ProbeError> {
-    let physical = bar_base(device.address, region.bar)?
-        .checked_add(u64::from(region.offset))
-        .ok_or(ProbeError::InvalidBar)?;
-    crate::mm::map_mmio_page(physical)
-        .map(|address| address.as_mut_ptr::<u8>())
-        .map_err(|_| ProbeError::MmioMappingFailed)
-}
-
-fn physical_address(pointer: *const u8) -> Result<u64, ProbeError> {
-    crate::mm::with_manager(|manager| manager.translate_addr(VirtAddr::new(pointer as u64)))
-        .map_err(|_| ProbeError::MemoryUnavailable)?
-        .map(|address| address.as_u64())
-        .ok_or(ProbeError::MemoryUnavailable)
-}
-
-unsafe fn read_u16(pointer: *const u8, offset: usize) -> u16 {
-    unsafe { core::ptr::read_volatile(pointer.add(offset).cast::<u16>()) }
-}
-
-unsafe fn read_u32(pointer: *const u8, offset: usize) -> u32 {
-    unsafe { core::ptr::read_volatile(pointer.add(offset).cast::<u32>()) }
-}
-
-unsafe fn write_u16(pointer: *mut u8, offset: usize, value: u16) {
-    unsafe { core::ptr::write_volatile(pointer.add(offset).cast::<u16>(), value) };
-}
-
-unsafe fn write_u32(pointer: *mut u8, offset: usize, value: u32) {
-    unsafe { core::ptr::write_volatile(pointer.add(offset).cast::<u32>(), value) };
-}
-
-unsafe fn write_u64(pointer: *mut u8, offset: usize, value: u64) {
-    unsafe { core::ptr::write_volatile(pointer.add(offset).cast::<u64>(), value) };
-}
 
 fn submit_command(
     display: GpuDisplay,
@@ -889,25 +711,7 @@ fn initialize_transport(device: VirtioGpuPci) -> Result<GpuDisplay, ProbeError> 
 }
 
 pub fn probe() -> Result<Option<VirtioGpuPci>, ProbeError> {
-    let address = pci::find_device(|addr| is_gpu(addr).then_some(addr));
-    let Some(address) = address else {
-        return Ok(None);
-    };
-    let capabilities = parse_capabilities(address)?;
-    if capabilities.common.is_none()
-        || capabilities.notify.is_none()
-        || capabilities.isr.is_none()
-        || capabilities.device.is_none()
-    {
-        return Err(ProbeError::MissingRequiredCapability);
-    }
-    if !enable_memory_and_bus_master(address) {
-        return Err(ProbeError::CouldNotEnableDevice);
-    }
-    Ok(Some(VirtioGpuPci {
-        address,
-        capabilities,
-    }))
+    virtio::probe(&[VIRTIO_GPU_DEVICE_ID, VIRTIO_GPU_LEGACY_DEVICE_ID])
 }
 
 pub fn initialize() -> Result<bool, ProbeError> {
@@ -938,14 +742,6 @@ pub fn initialize() -> Result<bool, ProbeError> {
         device.address.function
     );
     Ok(true)
-}
-
-unsafe fn read_u8(pointer: *const u8, offset: usize) -> u8 {
-    unsafe { core::ptr::read_volatile(pointer.add(offset)) }
-}
-
-unsafe fn write_u8(pointer: *mut u8, offset: usize, value: u8) {
-    unsafe { core::ptr::write_volatile(pointer.add(offset), value) };
 }
 
 #[cfg(test)]

@@ -3,9 +3,97 @@ set - settings
 usage:
     set col <name|#RRGGBB>
     set res <width>:<height>
+    set dns [IPv4|dhcp]
+    settings dns [IPv4|dhcp]
 
 Color names: default, green, white, red, yellow, cyan.
 Resolution is reported but cannot be changed after UEFI boot yet.
+Use `set dns` to show the active resolver. Root can save an address on
+ext2 or use `set dns dhcp` to follow the lease. The default and
+fallback resolver is `1.1.1.1`.
+
+### Image viewer
+
+    view
+    view /home/user/Downloads/photo.jpg
+    view /home/user/Media/sample.bmp
+
+`view` opens the included 640×360 color chart. Press Q or Escape to close.
+The image keeps its aspect ratio when resized. The decoder accepts uncompressed
+24/32-bit Windows BMP and 8-bit Huffman JPEG, either single-scan baseline
+(SOF0) or progressive (SOF2). JPEG supports grayscale and YCbCr with 1×1,
+2×1, 1×2 or 2×2 luma sampling. Progressive images appear after the final scan.
+RGBX pixels use red, green, blue and an opaque fourth byte.
+
+| Decoder limit | Viewer | Boot wallpaper |
+|---|---:|---:|
+| Encoded bytes | 64 MiB | 16 MiB |
+| Width or height | 16,384 | 8,192 |
+| Total pixels | 25,165,824 | 8,847,360 |
+| Progressive coefficient storage | 96 MiB | 32 MiB |
+
+Available RAM and disk space can impose lower limits. RGBX uses four bytes per
+pixel. Progressive decoding also needs about three bytes per pixel for 4:2:0
+or six for 4:4:4, including padding to whole blocks.
+
+To load an image at boot, put an absolute ext2 path in `/etc/wallpaper.conf`.
+A path alone falls back to Aurora Slate. To select a different fallback,
+place the preset name first, as in this two-line file.
+
+    Blue Hour
+    /home/user/Media/colors.jpg
+
+Preset-only files still work. Cycling the wallpaper in the launcher saves
+the newly selected preset in place of the path.
+
+The viewer reads and decodes files in user space, fits the pixels to the client
+area and submits them with `surface_present`. Resizing reuses the decoded image.
+The interactive app builder links the shared Rust decoder into `view.app`.
+
+    view --bench
+    view --bench /home/user/Downloads/frame.jpg
+
+The shell reports mean microseconds per frame for two 32-frame batches.
+The first includes decoding and copying into a 640×360 RGBX buffer. The
+second also submits each frame to the compositor. Inputs of other sizes
+include scaling. Both exclude file reads and do not wait for scanout.
+The tick resolution is 10 ms, or about 0.31 ms per frame over a batch.
+Use representative footage before choosing a frame rate. For host checks,
+run these commands from the repository root.
+
+    rustc --edition 2024 --test tests/image.rs -o build/view-tests.exe
+    .\build\view-tests.exe
+    rustc --edition 2024 -C opt-level=3 tools/bench-image.rs -o build/view-bench.exe
+    .\build\view-bench.exe
+
+Pass another JPEG path to `view-bench.exe` to measure a different frame.
+
+### Network
+
+    ip
+    ping <host> [count]
+    nc <host> <port> [text]
+    fetch http://<host>[:port][/path] [-o file]
+
+Use an IPv4 address or hostname. `fetch` prints the HTTP headers and body
+by default. `fetch http://example.com/ -o example.html` saves just the body
+in `/home/user/Downloads` and replaces the file on success. Use `-o ./example.html`
+for the current directory. Both modes
+follow up to five 301 or 302 redirects within plain HTTP. HTTPS is unsupported.
+
+With `-o`, `fetch` requests identity encoding and writes the binary body to
+`/var/tmp`. It checks HTTP framing, closes and rereads the staged file, then
+compares its size and CRC32 with the received body before renaming it over
+the destination. A short Content-Length response, incomplete chunked response,
+unexpected content encoding or failed readback leaves the previous file intact.
+For close-delimited bodies, a clean EOF is the only end signal. The readback
+check detects local corruption and cannot authenticate a remote file.
+
+The host staging test simulates short reads and writes, a truncated response,
+and data loss or a changed byte on disk between close and rename.
+
+    clang -O2 -Iuserland tests/fetch.c -o build/fetch-test.exe
+    .\build\fetch-test.exe
 
 cls - clear screen (`clear`, `clr`, and `dir` aliases are also accepted)
 

@@ -17,7 +17,10 @@ pub mod devices;
 pub mod drivers;
 pub mod fs;
 pub mod gui;
+#[path = "../../image/mod.rs"]
+mod image;
 pub mod mm;
+pub mod net;
 pub mod shell;
 pub mod sync;
 pub mod tasking;
@@ -100,11 +103,11 @@ pub fn shutdown() -> ! {
     x86_64::instructions::interrupts::disable();
     gui::shutdown::render(gui::shutdown::ShutdownPhase::SyncingDisks, true);
 
-    serial_println!("[INFO] Flushing dirty ext2/ATA disk buffers before shutdown");
+    serial_println!("[INFO] Flushing disk buffers before shutdown");
     if fs::ext2::is_initialized() {
         match fs::ext2::sync() {
             Ok(()) => {
-                serial_println!("[OK] Flushed ext2 and ATA write caches");
+                serial_println!("[OK] Synced ext2 and flushed the block device write cache");
             }
             Err(error) => {
                 serial_println!("[WARN] ext2 sync failed during shutdown: {:?}", error);
@@ -137,6 +140,7 @@ pub fn shutdown() -> ! {
     }
 
     gui::shutdown::render(gui::shutdown::ShutdownPhase::Halted, false);
+    serial_println!("[INFO] Shutdown complete, waiting for manual power-off");
     hlt_loop()
 }
 

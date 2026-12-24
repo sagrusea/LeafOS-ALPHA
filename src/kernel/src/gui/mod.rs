@@ -2,13 +2,16 @@
 //! window management, events, widgets, and compositing live in their own modules.
 
 use backend as framebuffer;
+use crate::drivers::battery;
 
 mod backend;
 mod compositor;
+mod dock;
 mod events;
 pub mod fonts;
 pub mod lockscreen;
 mod renderer;
+mod vector;
 pub mod shutdown;
 mod wallpaper_manager;
 mod widgets;
@@ -28,7 +31,8 @@ use window_manager::state;
 const MAX_WINDOWS: usize = 8;
 const EVENT_CAPACITY: usize = 64;
 const MAX_WINDOW_RECTS: usize = 32;
-pub(crate) const MAX_WINDOW_TEXT: usize = 32;
+pub(crate) const MAX_TEXT_BATCH: usize = 32;
+const MAX_WINDOW_TEXT: usize = 1024;
 const MAX_TEXT_BYTES: usize = 64;
 const TEXT_BLOCK_LINE_HEIGHT: usize = 15;
 const TERMINAL_ROWS: usize = 256;
@@ -40,7 +44,7 @@ const MIN_WINDOW_WIDTH: usize = 200;
 const MIN_WINDOW_HEIGHT: usize = 150;
 const RESIZE_GRIP_SIZE: usize = 12;
 const TERMINAL_LINE_STRIDE: usize = 20;
-const DOCK_WIDTH: usize = 606;
+const DOCK_WIDTH: usize = 340;
 const DOCK_HEIGHT: usize = 56;
 const DOCK_BOTTOM_OFFSET: usize = 72;
 const DOCK_BUTTON_MARGIN: usize = 14;
@@ -54,10 +58,12 @@ const SWITCHER_ROW_HEIGHT: usize = 28;
 const SWITCHER_PADDING_TOP: usize = 4;
 const SWITCHER_PADDING_BOTTOM: usize = 2;
 const SWITCHER_DOCK_GAP: usize = 8;
-const TOP_BAR_CPU_CORES: usize = 3;
+const TOP_BAR_CPU_CORES: usize = crate::arch::syscall::MAX_CPUS;
 const TOP_BAR_CPU_SLOT_WIDTH: usize = 24;
-const TOP_BAR_CPU_WIDTH: usize = TOP_BAR_CPU_CORES * TOP_BAR_CPU_SLOT_WIDTH + 6;
 const TOP_BAR_CLOCK_WIDTH: usize = 80;
+const TOP_BAR_NETWORK_WIDTH: usize = 30;
+const TOP_BAR_BATTERY_WIDTH: usize = 68;
+const LOCK_NETWORK_WIDTH: usize = 44;
 const TOP_BAR_RIGHT_MARGIN: usize = 6;
 const TOP_BAR_STATUS_GAP: usize = 8;
 
@@ -88,22 +94,18 @@ const WINDOW_CONTROL_TOP: usize = 9;
 const PANEL: (u8, u8, u8) = (20, 31, 46);
 const CARD: (u8, u8, u8) = (28, 43, 61);
 const DOCK: (u8, u8, u8) = (19, 30, 44);
-const DOCK_BUTTON: (u8, u8, u8) = (30, 45, 63);
-const DOCK_BUTTON_OPEN: (u8, u8, u8) = (36, 54, 73);
 const WINDOW_BODY: (u8, u8, u8) = (16, 25, 38);
 const WINDOW_HEADER: (u8, u8, u8) = (25, 37, 53);
 const WINDOW_HEADER_FOCUSED: (u8, u8, u8) = (30, 52, 63);
 const WINDOW_BORDER: (u8, u8, u8) = (45, 63, 82);
 const WINDOW_BORDER_FOCUSED: (u8, u8, u8) = (64, 124, 128);
 const WINDOW_HEADER_HIGHLIGHT: (u8, u8, u8) = (44, 74, 86);
-const CONTROL: (u8, u8, u8) = (58, 79, 100);
 const CONTROL_BG_FOCUSED: (u8, u8, u8) = (41, 61, 76);
 const CONTROL_BG_UNFOCUSED: (u8, u8, u8) = (34, 48, 65);
 const CLOSE_BG_FOCUSED: (u8, u8, u8) = (128, 52, 64);
 const CLOSE_BG_UNFOCUSED: (u8, u8, u8) = (70, 48, 58);
 const ACCENT: (u8, u8, u8) = (80, 198, 166);
 const ACCENT_DIM: (u8, u8, u8) = (62, 134, 126);
-const ACCENT_GLOW: (u8, u8, u8) = (46, 108, 102);
 const BADGE_TEXT: (u8, u8, u8) = (12, 22, 32);
 const TEXT: (u8, u8, u8) = (234, 243, 252);
 const MUTED: (u8, u8, u8) = (148, 168, 188);
@@ -112,6 +114,18 @@ const STATUS_BAR_HEIGHT: usize = 32;
 pub fn initialize() {
     let _ = state();
     renderer::initialize();
+}
+
+pub fn restore_wallpaper() {
+    let Some((fallback, image)) = wallpaper_manager::load() else { return };
+    let Some(compositor) = renderer::compositor() else { return };
+    let mut compositor = compositor.lock();
+    if let Some(image) = image {
+        compositor.set_wallpaper_image(image);
+    } else {
+        compositor.set_wallpaper_preset(fallback);
+    }
+    state().lock().wallpaper_preset = compositor.wallpaper_preset();
 }
 
 pub fn enable() {
@@ -138,7 +152,7 @@ pub fn centered_window_origin(width: usize, height: usize) -> (usize, usize) {
 }
 
 pub fn leave() {
-    let cursor = {
+    {
         let mut gui = state().lock();
         if !gui.active {
             return;
@@ -148,9 +162,8 @@ pub fn leave() {
         gui.mouse_buttons = 0;
         gui.dragging = None;
         gui.resizing = None;
-        gui.cursor
-    };
-    remove_cursor(cursor);
+    }
+    remove_cursor();
 }
 
 fn bottom_dock_bounds(screen_width: usize, screen_height: usize) -> (usize, usize, usize, usize) {
@@ -185,19 +198,36 @@ pub(super) fn window_control_bounds(
     ))
 }
 
+fn cpu_slot_width(screen_width: usize, cores: usize) -> usize {
+    let available = (screen_width / 3).saturating_sub(6) / cores.max(1);
+    if cores <= 10 && available >= TOP_BAR_CPU_SLOT_WIDTH {
+        TOP_BAR_CPU_SLOT_WIDTH
+    } else {
+        available.clamp(3, 10)
+    }
+}
+
 pub(super) fn top_bar_cpu_rect(screen_width: usize) -> (usize, usize, usize, usize) {
-    let width = TOP_BAR_CPU_WIDTH.min(screen_width);
+    let cores = (0..TOP_BAR_CPU_CORES)
+        .filter(|&cpu| crate::smp::cpu_is_online(cpu))
+        .count();
+    let width = (cpu_slot_width(screen_width, cores) * cores + 6).min(screen_width);
     let x = screen_width
         .saturating_sub(TOP_BAR_RIGHT_MARGIN)
         .saturating_sub(width);
     (x, 0, width, STATUS_BAR_HEIGHT)
 }
 
+fn indicator_width(locked: bool, status: u64) -> usize {
+    let network = if locked { LOCK_NETWORK_WIDTH } else { TOP_BAR_NETWORK_WIDTH };
+    network + if status & battery::PRESENT != 0 { TOP_BAR_BATTERY_WIDTH } else { 0 }
+}
+
 pub(super) fn top_bar_clock_rect(
     screen_width: usize,
     show_cpu_usage: bool,
 ) -> (usize, usize, usize, usize) {
-    let width = TOP_BAR_CLOCK_WIDTH.min(screen_width);
+    let width = (TOP_BAR_CLOCK_WIDTH + indicator_width(false, battery::status())).min(screen_width);
     let right_anchor = if show_cpu_usage {
         top_bar_cpu_rect(screen_width)
             .0
@@ -236,7 +266,7 @@ fn dock_button_bounds(
         .2
         .saturating_sub(DOCK_BUTTON_MARGIN * 2 + DOCK_BUTTON_GAP * 4)
         / 5;
-    let button_height = 36.min(dock.3);
+    let button_height = 48.min(dock.3);
     let x = dock.0 + DOCK_BUTTON_MARGIN + index * (button_width + DOCK_BUTTON_GAP);
     let y = dock.1 + dock.3.saturating_sub(button_height) / 2;
     (x, y, button_width, button_height)
@@ -253,7 +283,25 @@ pub fn cycle_focus(reverse: bool) {
     }
 }
 
+pub(crate) fn cursor_position() -> (i32, i32) {
+    state().lock().cursor
+}
+
 pub fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
+    if !crate::drivers::usb::hid::mouse_active() {
+        events::push_mouse(x, y, buttons, wheel_delta);
+    } else if wheel_delta != 0 {
+        // The USB mouse owns the pointer. Scroll at its position without
+        // restoring the touchpad's stale coordinates or releasing a drag.
+        let ((x, y), buttons) = {
+            let gui = state().lock();
+            (gui.cursor, gui.mouse_buttons)
+        };
+        events::push_mouse(x, y, buttons, wheel_delta);
+    }
+}
+
+pub(crate) fn push_usb_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
     events::push_mouse(x, y, buttons, wheel_delta);
 }
 
@@ -350,11 +398,11 @@ pub fn open_terminal_window(owner: u64) -> Option<u32> {
             window.y = y;
             window.width = width;
             window.height = height;
+            window.enable_terminal()?;
             window.title[..8].copy_from_slice(b"Terminal");
             window.title_length = 8;
             window.visible = true;
             window.minimized = false;
-            window.terminal = true;
             window.mark_dirty();
             gui.raise_window(slot);
             id
@@ -499,7 +547,7 @@ pub fn clear_terminal(owner: u64) -> bool {
             return false;
         };
         let foreground = window.terminal_buffer.foreground;
-        window.terminal_buffer = TerminalBuffer::new();
+        window.terminal_buffer.reset();
         window.terminal_buffer.set_foreground(foreground);
         window.mark_dirty();
         active && window.visible
@@ -587,7 +635,7 @@ pub fn render_terminal_editor(
             return false;
         };
         let buffer = &mut window.terminal_buffer;
-        *buffer = TerminalBuffer::new();
+        buffer.reset();
         buffer.append(name);
         if dirty {
             buffer.append(b" *");
@@ -651,6 +699,7 @@ pub fn close_window_owned(id: u32, owner: u64) -> bool {
         else {
             return false;
         };
+        window.release_surfaces();
         window.visible = false;
         window.minimized = false;
         let closed_id = window.id;
@@ -672,6 +721,9 @@ pub fn close_windows_owned(owner: u64) {
         let mut changed = false;
         let focused = gui.focused;
         for window in gui.windows.iter_mut() {
+            if window.owner == owner {
+                window.release_surfaces();
+            }
             if window.visible && window.owner == owner {
                 window.visible = false;
                 changed = true;
@@ -698,6 +750,24 @@ pub fn close_windows_owned(owner: u64) {
     }
 }
 
+/// Build a replacement display list without exposing individual drawing calls.
+pub fn window_frame(owner: u64, id: u32, begin: bool) -> bool {
+    let mut gui = state().lock();
+    let Some(window) = gui.windows.iter_mut().find(|w| {
+        w.id == id && w.owner == owner && !w.terminal && w.visible
+    }) else {
+        return false;
+    };
+    if begin {
+        window.begin_frame();
+    } else if window.finish_frame() {
+        renderer::queue_pending_gui_frame(&mut gui, false);
+    } else {
+        return false;
+    }
+    true
+}
+
 pub fn draw_window_rect(
     owner: u64,
     id: u32,
@@ -720,7 +790,7 @@ pub fn draw_window_rect(
         if !window.add_rect(x, y, width, height, color) {
             return false;
         }
-        active
+        active && !window.building
     };
     if redraw {
         render_window_area(owner, id, Rect::new(x, y, width, height));
@@ -746,7 +816,7 @@ pub fn draw_window_text(
         else {
             return false;
         };
-        let previous_length = window.texts[..window.text_count]
+        let previous_length = window.drawing.texts
             .iter()
             .find(|command| command.x == x && command.y == y)
             .map_or(0, |command| command.length);
@@ -754,7 +824,7 @@ pub fn draw_window_text(
             return false;
         }
         (
-            active,
+            active && !window.building,
             previous_length
                 .max(text.len())
                 .saturating_mul(TERMINAL_CELL_WIDTH),
@@ -774,12 +844,12 @@ pub fn draw_window_text_block(
     text: &[u8],
     color: (u8, u8, u8),
 ) -> bool {
-    let mut lines = [(0usize, 0usize); MAX_WINDOW_TEXT];
+    let mut lines = [(0usize, 0usize); MAX_TEXT_BATCH];
     let mut line_count = 0;
     let mut line_start = 0;
     for (index, byte) in text.iter().enumerate() {
         if *byte == b'\n' {
-            if line_count == MAX_WINDOW_TEXT || index - line_start > MAX_TEXT_BYTES {
+            if line_count == MAX_TEXT_BATCH || index - line_start > MAX_TEXT_BYTES {
                 return false;
             }
             lines[line_count] = (line_start, index);
@@ -788,7 +858,7 @@ pub fn draw_window_text_block(
         }
     }
     if line_start < text.len() {
-        if line_count == MAX_WINDOW_TEXT || text.len() - line_start > MAX_TEXT_BYTES {
+        if line_count == MAX_TEXT_BATCH || text.len() - line_start > MAX_TEXT_BYTES {
             return false;
         }
         lines[line_count] = (line_start, text.len());
@@ -819,7 +889,7 @@ pub fn draw_window_text_block(
             {
                 return false;
             }
-            let previous_length = window.texts[..window.text_count]
+            let previous_length = window.drawing.texts
                 .iter()
                 .find(|command| command.x == x && command.y == line_y)
                 .map_or_else(
@@ -835,7 +905,7 @@ pub fn draw_window_text_block(
                     .saturating_mul(TERMINAL_CELL_WIDTH),
             );
         }
-        if window.text_count + missing_lines > MAX_WINDOW_TEXT {
+        if window.drawing.texts.len() + missing_lines > MAX_WINDOW_TEXT {
             return false;
         }
 
@@ -850,7 +920,7 @@ pub fn draw_window_text_block(
                 return false;
             }
         }
-        (active, damage_width)
+        (active && !window.building, damage_width)
     };
     if redraw {
         let damage_height = (line_count - 1)
@@ -862,7 +932,7 @@ pub fn draw_window_text_block(
 }
 
 pub fn draw_window_text_rows(owner: u64, id: u32, rows: &[GuiTextRow]) -> bool {
-    if rows.is_empty() || rows.len() > MAX_WINDOW_TEXT {
+    if rows.is_empty() || rows.len() > MAX_TEXT_BATCH {
         return false;
     }
 
@@ -899,7 +969,7 @@ pub fn draw_window_text_rows(owner: u64, id: u32, rows: &[GuiTextRow]) -> bool {
                 return false;
             }
 
-            let position_exists = window.texts[..window.text_count]
+            let position_exists = window.drawing.texts
                 .iter()
                 .any(|text| text.x == x && text.y == y)
                 || rows[..index]
@@ -908,7 +978,7 @@ pub fn draw_window_text_rows(owner: u64, id: u32, rows: &[GuiTextRow]) -> bool {
             if !position_exists {
                 missing_rows += 1;
             }
-            let previous_length = window.texts[..window.text_count]
+            let previous_length = window.drawing.texts
                 .iter()
                 .find(|text| text.x == x && text.y == y)
                 .map_or(0, |text| text.length);
@@ -920,7 +990,7 @@ pub fn draw_window_text_rows(owner: u64, id: u32, rows: &[GuiTextRow]) -> bool {
             damage_right = damage_right.max(x.saturating_add(width));
             damage_bottom = damage_bottom.max(y.saturating_add(8));
         }
-        if window.text_count + missing_rows > MAX_WINDOW_TEXT {
+        if window.drawing.texts.len() + missing_rows > MAX_WINDOW_TEXT {
             return false;
         }
 
@@ -938,7 +1008,7 @@ pub fn draw_window_text_rows(owner: u64, id: u32, rows: &[GuiTextRow]) -> bool {
             }
         }
         (
-            active,
+            active && !window.building,
             Rect::new(
                 damage_left,
                 damage_top,
@@ -961,8 +1031,7 @@ pub fn window_is_owned_by(owner: u64, window_id: u32) -> bool {
         .any(|window| window.visible && window.id == window_id && window.owner == owner)
 }
 
-/// Blit a clipped dirty sub-rectangle from a user pixel surface into the
-/// compositor's RAM output surface and record the screen rect in DamageTracker.
+/// Retain a clipped pixel update for the next compositor frame.
 pub fn present_user_surface(
     owner: u64,
     window_id: u32,
@@ -1009,7 +1078,7 @@ mod tests {
         let (slot, previous_window, previous_active) = {
             let mut gui = state().lock();
             let slot = 0;
-            let previous_window = gui.windows[slot];
+            let previous_window = gui.windows[slot].clone();
             let previous_active = gui.active;
             let mut window = Window::empty();
             window.id = id;
@@ -1042,10 +1111,10 @@ mod tests {
         {
             let gui = state().lock();
             let window = &gui.windows[slot];
-            assert_eq!(window.text_count, 3);
-            assert_eq!(&window.texts[0].bytes[..window.texts[0].length], b"new");
-            assert_eq!(&window.texts[1].bytes[..window.texts[1].length], b" ");
-            assert_eq!(&window.texts[2].bytes[..window.texts[2].length], b"last");
+            assert_eq!(window.drawing.texts.len(), 3);
+            assert_eq!(&window.drawing.texts[0].bytes[..window.drawing.texts[0].length], b"new");
+            assert_eq!(&window.drawing.texts[1].bytes[..window.drawing.texts[1].length], b" ");
+            assert_eq!(&window.drawing.texts[2].bytes[..window.drawing.texts[2].length], b"last");
         }
 
         let mut gui = state().lock();
@@ -1133,6 +1202,29 @@ mod tests {
     }
 
     #[test_case]
+    fn resize_keeps_latest_geometry_and_replaces_retained_layout() {
+        let mut state = GuiState::new();
+        state.windows[0].visible = true;
+        state.windows[0].owner = 42;
+        state.windows[0].id = 10;
+        state.windows[0].height = 200;
+        for width in 200..400 {
+            state.windows[0].width = width;
+            state.windows[0].notify_resize();
+        }
+        assert_eq!(state.pop_event(42), Some(GuiEvent::Resized {
+            width: 399, height: 200,
+        }));
+        assert_eq!(state.pop_event(42), None);
+        let window = &mut state.windows[0];
+        assert!(window.add_text(10, 48, b"old", (1, 2, 3)));
+        assert!(window.add_rect(4, 44, 8, 8, (1, 2, 3)));
+        assert!(window.add_rect(0, 40, 399, 160, (0, 0, 0)));
+        assert_eq!((window.drawing.texts.len(), window.drawing.rect_count), (0, 0));
+        assert_eq!(window.displayed().background, Some((0, 0, 0)));
+    }
+
+    #[test_case]
     fn event_queue_does_not_cross_owner_boundaries() {
         let mut state = GuiState::new();
         state.push_event(7, GuiEvent::Key(b'a'));
@@ -1150,7 +1242,7 @@ mod tests {
             window.id = id;
             window.owner = owner;
             window.visible = true;
-            window.terminal = true;
+            window.enable_terminal().unwrap();
             state.windows[slot] = window;
         }
 
@@ -1253,6 +1345,7 @@ mod tests {
         let mut state = GuiState::new();
         let mut window = Window::empty();
         window.id = 10;
+        window.owner = 7;
         window.visible = true;
         window.x = 40;
         window.y = 50;
@@ -1273,11 +1366,18 @@ mod tests {
             Some(((40, 50, 300, 200), (8, 40, 1264, 688)))
         );
         assert!(state.windows[0].maximized);
+        assert_eq!(state.pop_event(8), None);
+        assert_eq!(state.pop_event(7), Some(GuiEvent::Resized {
+            width: 1264, height: 688,
+        }));
         assert_eq!(
             state.toggle_maximized(10, 1280, 736),
             Some(((8, 40, 1264, 688), (40, 50, 300, 200)))
         );
         assert!(!state.windows[0].maximized);
+        assert_eq!(state.pop_event(7), Some(GuiEvent::Resized {
+            width: 300, height: 200,
+        }));
     }
 
     #[test_case]
@@ -1388,9 +1488,9 @@ mod tests {
         for index in 0..MAX_WINDOW_RECTS - 1 {
             assert!(window.add_rect(index % 20, index / 20, 1, 1, (1, 2, 3)));
         }
-        assert_eq!(window.rect_count, MAX_WINDOW_RECTS);
+        assert_eq!(window.drawing.rect_count, MAX_WINDOW_RECTS);
         assert!(window.add_rect(2, 3, 5, 4, (4, 5, 6)));
-        assert_eq!(window.rect_count, MAX_WINDOW_RECTS);
+        assert_eq!(window.drawing.rect_count, MAX_WINDOW_RECTS);
         assert!(!window.add_rect(19, 9, 1, 1, (1, 2, 3)));
     }
 
@@ -1403,6 +1503,7 @@ mod tests {
         assert!(!window.add_text(25, 0, b"hello", (1, 2, 3)));
         assert!(!window.add_text(0, 9, b"hello", (1, 2, 3)));
         assert!(!window.add_text(0, 0, b"", (1, 2, 3)));
+        window.width = MAX_WINDOW_TEXT + 16;
         for x in 1..MAX_WINDOW_TEXT {
             assert!(window.add_text(x, 0, b"x", (1, 2, 3)));
         }
@@ -1413,7 +1514,7 @@ mod tests {
     fn batched_window_text_updates_multiple_rows_together() {
         let saved = {
             let mut gui = state().lock();
-            let saved = (gui.windows[0], gui.active);
+            let saved = (gui.windows[0].clone(), gui.active);
             let mut window = Window::empty();
             window.id = 91;
             window.owner = 17;
@@ -1441,9 +1542,9 @@ mod tests {
         {
             let gui = state().lock();
             let window = &gui.windows[0];
-            assert_eq!(window.text_count, 2);
-            assert_eq!(&window.texts[0].bytes[..3], b"one");
-            assert_eq!(&window.texts[1].bytes[..3], b"two");
+            assert_eq!(window.drawing.texts.len(), 2);
+            assert_eq!(&window.drawing.texts[0].bytes[..3], b"one");
+            assert_eq!(&window.drawing.texts[1].bytes[..3], b"two");
         }
 
         let invalid = GuiTextRow {
@@ -1458,7 +1559,7 @@ mod tests {
 
     #[test_case]
     fn terminal_buffer_wraps_at_eighty_columns() {
-        let mut buffer = TerminalBuffer::new();
+        let mut buffer = TerminalBuffer::try_new().unwrap();
         let full_line = [b'x'; TERMINAL_COLUMNS];
         buffer.append(&full_line);
         buffer.append(b"y");
@@ -1469,7 +1570,7 @@ mod tests {
 
     #[test_case]
     fn terminal_buffer_preserves_foreground_color_per_line() {
-        let mut buffer = TerminalBuffer::new();
+        let mut buffer = TerminalBuffer::try_new().unwrap();
         buffer.append(b"old\n");
         buffer.set_foreground((255, 0, 0));
         buffer.append(b"new");
@@ -1487,7 +1588,7 @@ mod tests {
 
     #[test_case]
     fn terminal_buffer_scrolls_off_the_oldest_line() {
-        let mut buffer = TerminalBuffer::new();
+        let mut buffer = TerminalBuffer::try_new().unwrap();
         for line in 0..=TERMINAL_ROWS {
             buffer.append(&[b'0' + (line % 10) as u8]);
             buffer.append(b"\n");
@@ -1498,7 +1599,7 @@ mod tests {
 
     #[test_case]
     fn terminal_scrollback_is_bounded_by_visible_history() {
-        let mut buffer = TerminalBuffer::new();
+        let mut buffer = TerminalBuffer::try_new().unwrap();
         for _ in 0..10 {
             buffer.append(b"line\n");
         }
@@ -1513,7 +1614,7 @@ mod tests {
 
     #[test_case]
     fn terminal_input_redraw_preserves_its_prompt_and_cursor() {
-        let mut buffer = TerminalBuffer::new();
+        let mut buffer = TerminalBuffer::try_new().unwrap();
         buffer.append(b"leafos:/> ");
         buffer.begin_input();
         buffer.redraw_input(b"echo", 2);
@@ -1525,7 +1626,7 @@ mod tests {
 
     #[test_case]
     fn terminal_batch_coalesces_dirty_rows_and_full_scroll_damage() {
-        let mut buffer = TerminalBuffer::new();
+        let mut buffer = TerminalBuffer::try_new().unwrap();
         buffer.record_pending_damage((2, 3), false);
         buffer.record_pending_damage((7, 9), false);
         assert_eq!(buffer.take_pending_damage(), Some(Some((2, 9))));
@@ -1555,9 +1656,9 @@ mod tests {
 
         assert!(window.add_text(4, 4, b"12345", (255, 255, 255)));
         assert!(window.add_text(4, 4, b"9", (80, 190, 160)));
-        assert_eq!(window.text_count, 1);
-        assert_eq!(window.texts[0].length, 1);
-        assert_eq!(window.texts[0].bytes[0], b'9');
-        assert_eq!(window.texts[0].color, (80, 190, 160));
+        assert_eq!(window.drawing.texts.len(), 1);
+        assert_eq!(window.drawing.texts[0].length, 1);
+        assert_eq!(window.drawing.texts[0].bytes[0], b'9');
+        assert_eq!(window.drawing.texts[0].color, (80, 190, 160));
     }
 }

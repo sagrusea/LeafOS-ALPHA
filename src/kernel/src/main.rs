@@ -145,7 +145,9 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         }
     }
 
+    kernel::drivers::battery::initialize(boot_info.acpi_rsdp, boot_info.physical_memory_offset);
     let usb_initialized = kernel::drivers::usb::initialize();
+    kernel::devices::audio::initialize();
 
     let i2c_count = kernel::drivers::bus::i2c_dw::initialize();
     let elan_touchpad_ready = if i2c_count > 0 {
@@ -227,10 +229,13 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
 
     kernel::init();
+    if ext2_status.is_ok() && framebuffer::is_initialized() {
+        kernel::gui::restore_wallpaper();
+    }
     serial_println!("[OK] Essential kernel startup complete");
     serial_println!("[INFO] Starting Ring 3 shell supervisor with rescue fallback");
 
-    let shell_task = match kernel::scheduler::spawn(kernel::shell::run_primary_shell_task) {
+    let shell_task = match kernel::scheduler::spawn("shell-launcher", kernel::shell::run_primary_shell_task) {
         Ok(task) => task,
         Err(error) => {
             serial_println!("[FATAL] Failed to schedule shell task: {:?}", error);
@@ -239,7 +244,7 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     };
 
     if framebuffer::is_initialized() {
-        match kernel::scheduler::spawn_detached(kernel::drivers::mouse::run_service_task) {
+        match kernel::scheduler::spawn_detached("ps2-mouse", kernel::drivers::mouse::run_service_task) {
             Ok(task) => {
                 serial_println!(
                     "[INFO] Started persistent mouse service task {}",
@@ -253,8 +258,9 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         }
     }
 
-    if kernel::drivers::usb::hid::has_devices() {
-        match kernel::scheduler::spawn_detached(kernel::drivers::usb::hid::run_service_task) {
+    // Keep watching root ports even when there were no HID devices at boot.
+    if usb_initialized {
+        match kernel::scheduler::spawn_detached("usb-hid", kernel::drivers::usb::hid::run_service_task) {
             Ok(task) => {
                 serial_println!(
                     "[INFO] Started persistent USB HID service task {}",
@@ -271,7 +277,7 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
 
     if elan_touchpad_ready {
-        match kernel::scheduler::spawn_detached(kernel::drivers::input::elan_i2c::run_service_task) {
+        match kernel::scheduler::spawn_detached("elan-i2c", kernel::drivers::input::elan_i2c::run_service_task) {
             Ok(task) => {
                 serial_println!(
                     "[INFO] Started persistent ELAN0618 I2C touchpad service task {}",
@@ -286,6 +292,9 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
             }
         }
     }
+
+    kernel::net::restore_dns();
+    kernel::drivers::net::start();
 
     let secondary_cpus = kernel::smp::start_secondaries();
     serial_println!(

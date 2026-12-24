@@ -18,6 +18,8 @@ pub enum KeyCode {
     RightCtrl,
     LeftAlt,
     RightAlt,
+    LeftSuper,
+    RightSuper,
     CapsLock,
     NumLock,
     ScrollLock,
@@ -52,6 +54,8 @@ pub struct Keyboard {
     right_ctrl: bool,
     left_alt: bool,
     right_alt: bool,
+    left_super: bool,
+    right_super: bool,
     caps_lock: bool,
     num_lock: bool,
     scroll_lock: bool,
@@ -68,6 +72,8 @@ impl Keyboard {
             right_ctrl: false,
             left_alt: false,
             right_alt: false,
+            left_super: false,
+            right_super: false,
             caps_lock: false,
             num_lock: false,
             scroll_lock: false,
@@ -76,6 +82,12 @@ impl Keyboard {
 
     pub fn alt_pressed(&self) -> bool {
         self.left_alt || self.right_alt
+    }
+
+    pub fn lock_shortcut(&self, event: KeyEvent) -> bool {
+        (self.left_super || self.right_super)
+            && event.state == KeyState::Pressed
+            && event.code == KeyCode::Char('l')
     }
 
     pub fn shift_pressed(&self) -> bool {
@@ -122,6 +134,8 @@ impl Keyboard {
             KeyCode::RightCtrl => self.right_ctrl = !released,
             KeyCode::LeftAlt => self.left_alt = !released,
             KeyCode::RightAlt => self.right_alt = !released,
+            KeyCode::LeftSuper => self.left_super = !released,
+            KeyCode::RightSuper => self.right_super = !released,
             KeyCode::CapsLock if !released => self.caps_lock = !self.caps_lock,
             KeyCode::NumLock if !released => self.num_lock = !self.num_lock,
             KeyCode::ScrollLock if !released => self.scroll_lock = !self.scroll_lock,
@@ -229,6 +243,8 @@ impl Keyboard {
             0x1D => RightCtrl,
             0x35 => Char('/'),
             0x38 => RightAlt,
+            0x5B => LeftSuper,
+            0x5C => RightSuper,
             0x47 => Home,
             0x48 => ArrowUp,
             0x49 => PageUp,
@@ -315,6 +331,24 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn lock_shortcut_accepts_either_super_key_and_respects_release() {
+        for code in [0x5b, 0x5c] {
+            let mut keyboard = Keyboard::new();
+            keyboard.process_scancode(0xe0);
+            keyboard.process_scancode(code);
+            let press = keyboard.process_scancode(0x26).unwrap();
+            assert!(keyboard.lock_shortcut(press));
+            let release = keyboard.process_scancode(0xa6).unwrap();
+            assert!(!keyboard.lock_shortcut(release));
+            keyboard.process_scancode(0xe0);
+            keyboard.process_scancode(code | 0x80);
+            let plain = keyboard.process_scancode(0x26).unwrap();
+            assert!(!keyboard.lock_shortcut(plain));
+            assert_eq!(plain.ascii, Some(b'l'));
+        }
+    }
 
     #[test_case]
     fn decodes_editor_navigation_and_control_shortcuts() {

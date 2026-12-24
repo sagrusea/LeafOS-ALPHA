@@ -40,12 +40,31 @@ Phase 5: Hardware Compatibility, Polish & Build Cleanup
 [x] Add USB/xHCI + GPT partition driver so ext2 can be mounted from the LEAFOS-EXT2 partition on a single USB drive (currently only raw ATA primary slave at LBA 0 is supported in src/kernel/src/drivers/ata.rs and src/kernel/src/fs/ext2.rs).
 [ ] Move build-ls-app.ps1 from the repo root into tools\ (it expects $PSScriptRoot to be tools\ via Split-Path -Parent $PSScriptRoot) and include it in build-release.ps1.
 [] ability to add app shortcuts to the desktop and eventually even to the dock
-[] first time setup, settings and with that 
+[] first time setup, settings and with that saving settings
+[] first boot show hey there in diffrent languages
+[] images and videos
+[x] port a compiler
 [] start up screen
 [] make tasks mainly kernel tasks have a name
 [] add EFI_ALLOCATE_MAX_ADDRESS (MaxAddr = 0xFFFFFFFFULL) or verify KernelPhysBase stays below the 512 GiB physical map
 [] Remember to also enable EferFlags::NO_EXECUTE_ENABLE on secondary CPUs (APs) in src/kernel/src/arch/smp.rs if your AP trampoline doesn't already copy IA32_EFER from the BSP—otherwise when CPU 1 and CPU 2 come online and touch 0xFFFF8000xxxxxxxx or W^X user pages, they will hit the same NXE == 0 reserved-bit #PF!
 [] make the touchpad and mouse feel better and less buggy
 [] • Tap-to-click / scroll: Map two-finger vertical movement (or right-edge drag) to scroll wheel events if your driver reads multi-contact or wheel bytes.
-[] battery and other misc drivers
-[] lock shortcut
+[x] battery
+[] and other misc drivers
+[x] lock shortcut
+[] can you fix the elan touchpad it still feels really bad, try to look how linux does it and copy it so its better
+[] boot to a lockscree!
+[] make apps be able to have their own icons
+[] make the dock show unpinned apps too
+[] when plugging in a charger it takes quite a while for it to show in the icon
+[x] terminal supports ANSI escape sequences (colors, cursor movement, and erase commands)
+[] make edit app use the new land when resizing, increase limit(preferably infinite), make the design better and ideally make it use the antialised font
+[] make apps be able to choose font
+[] volume control
+[] shut down sometimes hangs on saving changes to disk, dont know how to reproduce
+
+Phase 7
+[] notifications
+[] Test and improve RTL8168 (rev 15, XID 541) DHCP startup. Compare Ethernet directly to the router with Ethernet through a PC sharing Wi-Fi on cold boot and cable reconnect. Measure link, first RX, Offer and lease times against "ip dhcp" on a stable link. Observed ~11.5 s after link vs 330 ms on an established link. Check when the PC starts forwarding before tuning retries.
+[] Replace smoltcp with LeafOS's own TCP/IP stack behind the NetworkStack interface. Keep NetDevice and the detached network service independent of the stack implementation.

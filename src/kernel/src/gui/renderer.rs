@@ -8,12 +8,14 @@ use super::backend as framebuffer;
 use super::fonts::{FontId, draw_text_ttf, measure_text_ttf};
 use super::window_manager::{GuiState, SwitcherItem, focused_title};
 use super::*;
+use crate::devices::net::LinkKind;
 use crate::sync::{Mutex, Once};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-static LAST_TOP_BAR_SECOND: AtomicU64 = AtomicU64::new(u64::MAX);
+const CPU_REFRESH_HZ: u64 = 4;
+static LAST_TOP_BAR_SLOT: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_GUI_FRAME_SLOT: AtomicU64 = AtomicU64::new(u64::MAX);
-static CPU_USAGE: Mutex<CpuUsageTracker> = Mutex::new(CpuUsageTracker::new());
+static LAST_CPU_USAGE: Mutex<Option<CpuUsageSnapshot>> = Mutex::new(None);
 pub(super) static CANVAS_LOCK: Mutex<()> = Mutex::new(());
 static COMPOSITOR: Once<Option<Mutex<Compositor>>> = Once::new();
 
@@ -23,8 +25,6 @@ const TOP_BAR_CLOCK_FONT_SIZE: u16 = 13;
 const TOP_BAR_CPU_FONT_SIZE: u16 = 13;
 const MENU_ITEM_FONT_SIZE: u16 = 13;
 const WINDOW_TITLE_FONT_SIZE: u16 = 14;
-const DOCK_LABEL_FONT_SIZE: u16 = 13;
-const DOCK_BADGE_FONT_SIZE: u16 = 12;
 
 fn bytes_to_str(bytes: &[u8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("")
@@ -88,102 +88,17 @@ fn draw_framebuffer_text(
     );
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CpuUsageSnapshot {
-    usage_pct: [u8; TOP_BAR_CPU_CORES],
-    online_mask: u8,
+    usage_pct: [Option<u8>; TOP_BAR_CPU_CORES],
 }
 
 impl CpuUsageSnapshot {
-    const fn empty() -> Self {
+    fn read() -> Self {
         Self {
-            usage_pct: [0; TOP_BAR_CPU_CORES],
-            online_mask: 0,
+            usage_pct: core::array::from_fn(crate::scheduler::cpu_usage_pct),
         }
     }
-}
-
-struct CpuUsageTracker {
-    initialized: bool,
-    last_total_ticks: u64,
-    last_idle_ticks: [u64; TOP_BAR_CPU_CORES],
-    snapshot: CpuUsageSnapshot,
-}
-
-impl CpuUsageTracker {
-    const fn new() -> Self {
-        Self {
-            initialized: false,
-            last_total_ticks: 0,
-            last_idle_ticks: [0; TOP_BAR_CPU_CORES],
-            snapshot: CpuUsageSnapshot::empty(),
-        }
-    }
-
-    fn sample(
-        &mut self,
-        total_ticks: u64,
-        stats: &crate::scheduler::SchedulerStats,
-    ) -> (CpuUsageSnapshot, bool) {
-        // Full redraws can happen several times per tick. Reuse the reading
-        // until the next clock update so redraws cannot reset the idle baseline.
-        let hz = crate::timer::TICKS_PER_SECOND;
-        if self.initialized && total_ticks / hz == self.last_total_ticks / hz {
-            return (self.snapshot, false);
-        }
-        let prev_snapshot = self.snapshot;
-        let delta_total = total_ticks.saturating_sub(self.last_total_ticks);
-        let mut online_mask = 0u8;
-        let mut usage_pct = [0u8; TOP_BAR_CPU_CORES];
-        let mut bar_changed = false;
-
-        for core in 0..TOP_BAR_CPU_CORES {
-            if let Some(Some(cpu_stats)) = stats.cpus.get(core) {
-                online_mask |= 1 << core;
-                let pct = if self.initialized && delta_total > 0 {
-                    let delta_idle = cpu_stats
-                        .idle_ticks
-                        .saturating_sub(self.last_idle_ticks[core]);
-                    compute_core_usage_pct(delta_total, delta_idle)
-                } else if crate::scheduler::cpu_is_idle(core).unwrap_or(true) {
-                    0
-                } else {
-                    100
-                };
-                usage_pct[core] = pct;
-                self.last_idle_ticks[core] = cpu_stats.idle_ticks;
-            } else {
-                usage_pct[core] = 0;
-            }
-            let prev_online = (prev_snapshot.online_mask & (1 << core)) != 0;
-            let now_online = (online_mask & (1 << core)) != 0;
-            if prev_online != now_online
-                || cpu_bar_height(prev_snapshot.usage_pct[core]) != cpu_bar_height(usage_pct[core])
-            {
-                bar_changed = true;
-            }
-        }
-
-        self.initialized = true;
-        self.last_total_ticks = total_ticks;
-        self.snapshot = CpuUsageSnapshot {
-            usage_pct,
-            online_mask,
-        };
-        (self.snapshot, bar_changed)
-    }
-
-    fn snapshot(&self) -> CpuUsageSnapshot {
-        self.snapshot
-    }
-}
-
-pub(super) fn compute_core_usage_pct(delta_total: u64, delta_idle: u64) -> u8 {
-    if delta_total == 0 {
-        return 0;
-    }
-    let busy = delta_total.saturating_sub(delta_idle);
-    ((busy.saturating_mul(100)) / delta_total).min(100) as u8
 }
 
 fn cpu_bar_height(usage_pct: u8) -> usize {
@@ -285,12 +200,6 @@ const APP_ICONS: [AppIcon; 5] = [
     },
 ];
 
-const CHEVRON_DOWN_GLYPH: [u8; 8] = [0x00, 0x00, 0x42, 0x24, 0x18, 0x00, 0x00, 0x00];
-const MINIMIZE_GLYPH: [u8; 8] = [0, 0, 0, 0, 0x3c, 0, 0, 0];
-const MAXIMIZE_GLYPH: [u8; 8] = [0x7e, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7e, 0];
-const RESTORE_GLYPH: [u8; 8] = [0x1e, 0x12, 0x12, 0x7e, 0x60, 0x60, 0x7e, 0];
-const CLOSE_GLYPH: [u8; 8] = [0x42, 0x24, 0x18, 0x18, 0x18, 0x24, 0x42, 0];
-
 fn argb_rgb(color: u32) -> (u8, u8, u8) {
     (
         ((color >> 16) & 0xff) as u8,
@@ -329,20 +238,9 @@ fn draw_surface_app_icon(surface: &mut Surface, x: usize, y: usize, icon: &AppIc
     draw_surface_bitmap_16(surface, x, y, &icon.detail, argb_rgb(icon.detail_argb));
 }
 
-fn draw_surface_bitmap(
-    surface: &mut Surface,
-    x: usize,
-    y: usize,
-    rows: &[u8; 8],
-    color: (u8, u8, u8),
-) {
-    for (row_index, row) in rows.iter().copied().enumerate() {
-        for column in 0..8 {
-            if row & (1 << (7 - column)) != 0 {
-                surface.fill_rect(Rect::new(x + column, y + row_index, 1, 1), color);
-            }
-        }
-    }
+// Shutdown can run before the desktop starts. Avoid allocating a compositor then.
+pub(super) fn existing_compositor() -> Option<&'static Mutex<Compositor>> {
+    COMPOSITOR.get()?.as_ref()
 }
 
 pub(super) fn compositor() -> Option<&'static Mutex<Compositor>> {
@@ -370,16 +268,7 @@ pub(super) fn render_desktop() {
     render_desktop_locked();
 }
 
-pub(super) fn render_desktop_locked() {
-    render_desktop_contents(true);
-}
-
-pub(super) fn queue_pending_gui_frame(
-    gui: &mut GuiState,
-    old_cursor: (i32, i32),
-    full_redraw: bool,
-) {
-    gui.pending_cursor_old.get_or_insert(old_cursor);
+pub(super) fn queue_pending_gui_frame(gui: &mut GuiState, full_redraw: bool) {
     gui.pending_full_redraw |= full_redraw;
     gui.needs_frame.store(true, Ordering::Release);
 }
@@ -410,19 +299,15 @@ pub fn flush_pending_gui_frame() {
         return;
     }
 
-    if !gui.lock().needs_frame.swap(false, Ordering::AcqRel) {
-        return;
-    }
     let _canvas = CANVAS_LOCK.lock();
-    let (active, old_cursor, full_redraw, cursor) = {
+    let (old_cursor, full_redraw, cursor) = {
         let mut gui = gui.lock();
-        let old_cursor = gui.pending_cursor_old.take().unwrap_or(gui.cursor);
+        if !gui.needs_frame.swap(false, Ordering::AcqRel) || !gui.active {
+            return;
+        }
         let full_redraw = core::mem::replace(&mut gui.pending_full_redraw, false);
-        (gui.active, old_cursor, full_redraw, gui.cursor)
+        (gui.displayed_cursor, full_redraw, gui.cursor)
     };
-    if !active {
-        return;
-    }
     if full_redraw {
         render_desktop_locked();
     } else {
@@ -450,9 +335,10 @@ fn refresh_compositor_layers_with_damage(
         let can_redraw_partially = partial_damage.is_some_and(|(damage_id, damage)| {
             damage_id == window.id
                 && !window.terminal
+                && window.displayed().surface.is_none()
                 && damage.y >= 40
                 && damage.bottom() <= window.height
-                && compositor.can_partial_update(window.id, bounds, is_focused)
+                && compositor.can_partial_update(window.id, bounds, is_focused, window.frame_revision)
         });
         let Some((surface, needs_redraw)) =
             compositor.upsert_window(window.id, bounds, window.revision, is_focused, z_rank)
@@ -466,9 +352,23 @@ fn refresh_compositor_layers_with_damage(
             } else {
                 render_window_surface(window, surface, is_focused);
             }
+            draw_resize_grip(window, surface, is_focused);
+            surface.round_frame(
+                8,
+                if is_focused {
+                    WINDOW_BORDER_FOCUSED
+                } else {
+                    WINDOW_BORDER
+                },
+            );
+            surface.mark_opaque_interior(8);
+            if !can_redraw_partially && window.frame_revision != 0 {
+                compositor.mark_damage(bounds);
+            }
         }
     }
     compositor.finish_scene_update();
+    dock::update(compositor, gui);
 }
 
 fn present_damage(compositor: &mut Compositor, batch: DamageBatch) {
@@ -518,8 +418,6 @@ fn present_damage(compositor: &mut Compositor, batch: DamageBatch) {
 fn restore_system_overlays(compositor_damage: DamageBatch) {
     let (screen_width, screen_height) = framebuffer::dimensions().unwrap_or((1280, 800));
     let top_bar = Rect::new(0, 0, screen_width, STATUS_BAR_HEIGHT);
-    let dock_bounds = bottom_dock_bounds(screen_width, screen_height);
-    let dock = Rect::new(dock_bounds.0, dock_bounds.1, dock_bounds.2, dock_bounds.3);
     let launcher_bounds = launcher_menu_bounds();
     let launcher_menu = Rect::new(
         launcher_bounds.0,
@@ -539,16 +437,14 @@ fn restore_system_overlays(compositor_damage: DamageBatch) {
         )
     };
     let mut redraw_top_bar = false;
-    let mut redraw_dock = false;
     let mut redraw_launcher = false;
     let mut redraw_switcher = false;
     for rect in compositor_damage.iter() {
         redraw_top_bar |= rect.intersection(top_bar).is_some();
-        redraw_dock |= rect.intersection(dock).is_some();
         redraw_launcher |= launcher_open && rect.intersection(launcher_menu).is_some();
         redraw_switcher |= switcher_menu.is_some_and(|bounds| rect.intersection(bounds).is_some());
     }
-    if !redraw_top_bar && !redraw_dock && !redraw_launcher && !redraw_switcher {
+    if !redraw_top_bar && !redraw_launcher && !redraw_switcher {
         return;
     }
     if redraw_top_bar {
@@ -559,9 +455,6 @@ fn restore_system_overlays(compositor_damage: DamageBatch) {
             open_count,
         );
     }
-    if redraw_dock {
-        draw_bottom_dock(screen_width, screen_height);
-    }
     if redraw_launcher {
         draw_launcher_menu();
     }
@@ -570,7 +463,7 @@ fn restore_system_overlays(compositor_damage: DamageBatch) {
     }
 }
 
-fn render_desktop_contents(draw_cursor: bool) {
+fn render_desktop_locked() {
     if !framebuffer::is_initialized() {
         return;
     }
@@ -597,13 +490,6 @@ fn render_desktop_contents(draw_cursor: bool) {
     compositor.mark_full_damage();
     let batch = compositor.take_damage();
 
-    let tick = crate::timer::ticks();
-    LAST_TOP_BAR_SECOND.store(tick / crate::timer::TICKS_PER_SECOND, Ordering::Release);
-    if show_cpu_usage {
-        let stats = crate::scheduler::scheduler_stats();
-        let _ = CPU_USAGE.lock().sample(tick, &stats);
-    }
-
     framebuffer::begin_frame();
     present_damage(&mut compositor, batch);
     draw_top_bar(
@@ -612,12 +498,9 @@ fn render_desktop_contents(draw_cursor: bool) {
         show_cpu_usage,
         open_count,
     );
-    draw_bottom_dock(screen_width, screen_height);
     draw_launcher_menu();
     draw_window_switcher_menu(screen_width, screen_height);
-    if draw_cursor && !framebuffer::move_pointer(cursor) {
-        draw_cursor_locked(cursor);
-    }
+    present_cursor(cursor);
     framebuffer::end_frame();
 }
 
@@ -899,8 +782,10 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
         WINDOW_HEADER
     };
     let title_color = if focused { TEXT } else { MUTED };
-    surface.clear_transparent();
-    surface.fill_rect(Rect::new(0, 0, window.width, window.height), WINDOW_BODY);
+    // Stretch the last background while waiting for the app's next complete layout.
+    let drawing = window.displayed();
+    surface.fill_rect(Rect::new(0, 0, window.width, window.height),
+                      drawing.background.unwrap_or(WINDOW_BODY));
     surface.fill_rect(
         Rect::new(
             0,
@@ -910,20 +795,7 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
         ),
         header_color,
     );
-    if focused {
-        surface.fill_rect(Rect::new(0, 0, window.width, 2.min(window.height)), ACCENT);
-        if window.height > 2 {
-            surface.fill_rect(
-                Rect::new(1, 2, window.width.saturating_sub(2), 1),
-                WINDOW_HEADER_HIGHLIGHT,
-            );
-        }
-    } else {
-        surface.fill_rect(
-            Rect::new(0, 0, window.width, 1.min(window.height)),
-            WINDOW_BORDER,
-        );
-    }
+    surface.fill_rect(Rect::new(0, 0, window.width, 1), border_color);
     if window.height >= WINDOW_TITLE_BAR_HEIGHT {
         surface.fill_rect(
             Rect::new(0, WINDOW_TITLE_BAR_HEIGHT - 1, window.width, 1),
@@ -982,29 +854,52 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
         let Some((x, y, width, height)) = window_control_bounds(window.width, index) else {
             continue;
         };
-        let is_close = index == 2;
-        let (background, highlight, glyph_color) = if is_close {
-            if focused {
-                (CLOSE_BG_FOCUSED, (166, 78, 92), TEXT)
-            } else {
-                (CLOSE_BG_UNFOCUSED, (92, 62, 74), MUTED)
+        let bg = match (index, focused) {
+            (2, true) => CLOSE_BG_FOCUSED,
+            (2, false) => CLOSE_BG_UNFOCUSED,
+            (_, true) => CONTROL_BG_FOCUSED,
+            _ => CONTROL_BG_UNFOCUSED,
+        };
+        surface.rounded(Rect::new(x, y, width, height), 6, bg);
+        let p = |a, b| (x + a, y + b);
+        let outline = |s: &mut Surface, a, b, size| {
+            s.rounded(Rect::new(x + a, y + b, size, size), 2, title_color);
+            s.rounded(Rect::new(x + a + 1, y + b + 1, size - 2, size - 2), 1, bg);
+        };
+        match index {
+            0 => surface.stroke(p(5, 10), p(13, 10), 6, title_color),
+            1 if window.maximized => {
+                outline(surface, 7, 4, 7);
+                outline(surface, 4, 7, 7);
             }
-        } else if focused {
-            (CONTROL_BG_FOCUSED, CONTROL, TEXT)
-        } else {
-            (CONTROL_BG_UNFOCUSED, WINDOW_BORDER, MUTED)
-        };
-        surface.fill_rect(Rect::new(x, y, width, height), border_color);
-        surface.fill_rect(Rect::new(x + 1, y + 1, width - 2, height - 2), background);
-        surface.fill_rect(Rect::new(x + 1, y + 1, width - 2, 1), highlight);
-        let glyph = match index {
-            0 => &MINIMIZE_GLYPH,
-            1 if window.maximized => &RESTORE_GLYPH,
-            1 => &MAXIMIZE_GLYPH,
-            _ => &CLOSE_GLYPH,
-        };
-        draw_surface_bitmap(surface, x + 5, y + 5, glyph, glyph_color);
+            1 => outline(surface, 5, 5, 8),
+            _ => {
+                surface.stroke(p(5, 5), p(13, 13), 6, title_color);
+                surface.stroke(p(5, 13), p(13, 5), 6, title_color);
+            }
+        }
     }
+    if window.terminal {
+        draw_terminal_surface(window, surface, None);
+    } else {
+        if let Some(pixels) = &drawing.surface {
+            let client = window_content_rect(window);
+            let clip = Rect::new(1, WINDOW_TITLE_BAR_HEIGHT, client.width, client.height);
+            pixels.composite_into(surface.pixels_mut(), window.width * 4, clip.x, clip.y, clip);
+        }
+        for rect in drawing.rects[..drawing.rect_count].iter() {
+            surface.fill_rect(
+                Rect::new(rect.x, rect.y, rect.width, rect.height),
+                rect.color,
+            );
+        }
+        for text in drawing.texts.iter() {
+            surface.draw_text(text.x, text.y, &text.bytes[..text.length], text.color);
+        }
+    }
+}
+
+fn draw_resize_grip(window: &Window, surface: &mut Surface, focused: bool) {
     if window.width >= RESIZE_GRIP_SIZE && window.height >= RESIZE_GRIP_SIZE {
         let grip_color = if focused { ACCENT_DIM } else { MUTED };
         let grip_x = window.width - RESIZE_GRIP_SIZE;
@@ -1012,21 +907,6 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
         surface.fill_rect(Rect::new(grip_x + 4, grip_y + 8, 4, 1), grip_color);
         surface.fill_rect(Rect::new(grip_x + 7, grip_y + 5, 1, 4), grip_color);
         surface.fill_rect(Rect::new(grip_x + 10, grip_y + 2, 1, 7), grip_color);
-    }
-
-    if window.terminal {
-        draw_terminal_surface(window, surface, None);
-    } else {
-        surface.draw_text(24, 58, b"Window surface ready", MUTED);
-        for rect in window.rects[..window.rect_count].iter() {
-            surface.fill_rect(
-                Rect::new(rect.x, rect.y, rect.width, rect.height),
-                rect.color,
-            );
-        }
-        for text in window.texts[..window.text_count].iter() {
-            surface.draw_text(text.x, text.y, &text.bytes[..text.length], text.color);
-        }
     }
 }
 
@@ -1049,7 +929,8 @@ fn render_window_surface_region(
     } else {
         WINDOW_BORDER
     };
-    surface.fill_rect(region, WINDOW_BODY);
+    let drawing = window.displayed();
+    surface.fill_rect(region, drawing.background.unwrap_or(WINDOW_BODY));
 
     for border in [
         Rect::new(
@@ -1071,38 +952,13 @@ fn render_window_surface_region(
         }
     }
 
-    let label_damage = Rect::new(
-        24,
-        58,
-        b"Window surface ready".len() * TERMINAL_CELL_WIDTH,
-        8,
-    );
-    if label_damage.intersection(region).is_some() && !window.terminal {
-        surface.draw_text(24, 58, b"Window surface ready", MUTED);
-    }
-
-    if window.width >= RESIZE_GRIP_SIZE && window.height >= RESIZE_GRIP_SIZE {
-        let grip_color = if focused { ACCENT_DIM } else { MUTED };
-        let grip_x = window.width - RESIZE_GRIP_SIZE;
-        let grip_y = window.height - RESIZE_GRIP_SIZE;
-        for mark in [
-            Rect::new(grip_x + 4, grip_y + 8, 4, 1),
-            Rect::new(grip_x + 7, grip_y + 5, 1, 4),
-            Rect::new(grip_x + 10, grip_y + 2, 1, 7),
-        ] {
-            if let Some(mark) = mark.intersection(region) {
-                surface.fill_rect(mark, grip_color);
-            }
-        }
-    }
-
-    for rect in window.rects[..window.rect_count].iter() {
+    for rect in drawing.rects[..drawing.rect_count].iter() {
         let rect_bounds = Rect::new(rect.x, rect.y, rect.width, rect.height);
         if let Some(clipped) = rect_bounds.intersection(region) {
             surface.fill_rect(clipped, rect.color);
         }
     }
-    for text in window.texts[..window.text_count].iter() {
+    for text in drawing.texts.iter() {
         let text_bounds = Rect::new(
             text.x,
             text.y,
@@ -1234,25 +1090,6 @@ pub(super) fn render_terminal_rows(owner: u64, rows: Option<(usize, usize)>) {
         return;
     }
     let _canvas = CANVAS_LOCK.lock();
-    let (active, cursor) = {
-        let gui = state().lock();
-        (gui.active, gui.cursor)
-    };
-    render_terminal_rows_locked(owner, rows);
-    if active && !framebuffer::move_pointer(cursor) {
-        framebuffer::begin_frame();
-        draw_cursor_locked(cursor);
-        let mut rects = [(0usize, 0usize, 0usize, 0usize); 2];
-        let mut count = 0;
-        append_cursor_damage(&mut rects, &mut count, cursor);
-        framebuffer::end_frame_with_rects(&rects[..count]);
-    }
-}
-
-pub(super) fn render_terminal_rows_locked(owner: u64, rows: Option<(usize, usize)>) {
-    if !framebuffer::is_initialized() {
-        return;
-    }
     let Some(compositor) = compositor() else {
         return;
     };
@@ -1278,23 +1115,16 @@ pub(super) fn render_terminal_rows_locked(owner: u64, rows: Option<(usize, usize
     };
     refresh_compositor_layers(&mut compositor, &gui);
     compositor.mark_damage(damage);
+    let cursor = gui.active.then_some(gui.displayed_cursor);
     drop(gui);
-    let batch = compositor.take_damage();
-    framebuffer::begin_frame();
-    present_damage(&mut compositor, batch);
-    restore_system_overlays(batch);
-    let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS];
-    let count = batch.copy_rects(&mut rects);
-    framebuffer::end_frame_with_rects(&rects[..count]);
+    present_window_damage(&mut compositor, cursor);
 }
 
 /// Redraw one window-local region through the same surface/composition path.
 /// This is used for widget drawing so an unrelated part of the desktop is not
 /// recomposed or copied to the physical framebuffer.
 pub(super) fn render_window_area(owner: u64, id: u32, local_damage: Rect) {
-    if !framebuffer::is_initialized()
-        || local_damage.is_empty()
-        || super::lockscreen::is_visible()
+    if !framebuffer::is_initialized() || local_damage.is_empty() || super::lockscreen::is_visible()
     {
         return;
     }
@@ -1317,22 +1147,22 @@ pub(super) fn render_window_area(owner: u64, id: u32, local_damage: Rect) {
         local_damage.width,
         local_damage.height,
     );
-    let (active, cursor) = (gui.active, gui.cursor);
+    let cursor = gui.active.then_some(gui.displayed_cursor);
     refresh_compositor_layers_with_damage(&mut compositor, &gui, Some((id, local_damage)));
     compositor.mark_damage(damage);
     drop(gui);
+    present_window_damage(&mut compositor, cursor);
+}
+
+fn present_window_damage(compositor: &mut Compositor, cursor: Option<(i32, i32)>) {
     let batch = compositor.take_damage();
     framebuffer::begin_frame();
-    present_damage(&mut compositor, batch);
+    present_damage(compositor, batch);
     restore_system_overlays(batch);
-    let software_cursor = active && !framebuffer::move_pointer(cursor);
-    if software_cursor {
+    let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS + 1];
+    let mut count = batch.copy_rects(&mut rects);
+    if let Some(cursor) = cursor && !framebuffer::move_pointer(cursor) {
         draw_cursor_locked(cursor);
-    }
-    let mut rects = [(0usize, 0usize, 0usize, 0usize); MAX_DAMAGE_RECTS + 2];
-    let count = batch.copy_rects(&mut rects);
-    let mut count = count;
-    if software_cursor {
         append_cursor_damage(&mut rects, &mut count, cursor);
     }
     framebuffer::end_frame_with_rects(&rects[..count]);
@@ -1356,6 +1186,7 @@ pub(super) fn render_mouse_update_locked(old: (i32, i32), new: (i32, i32)) {
     // Dragging a window can also queue a mouse update. Keep its scene
     // damage, but let cursor-only motion skip all desktop pixel copies.
     let software_cursor = !framebuffer::move_pointer(new);
+    state().lock().displayed_cursor = new;
     if software_cursor {
         mark_cursor_damage(&mut compositor, old);
         mark_cursor_damage(&mut compositor, new);
@@ -1387,13 +1218,131 @@ fn mark_cursor_damage(compositor: &mut Compositor, (x, y): (i32, i32)) {
     }
 }
 
+fn panel_icon(x: usize, y: usize, w: usize, h: usize, draw: impl FnOnce(&mut Surface)) {
+    if let Some(mut s) = Surface::new(w, h) {
+        s.fill_rect(Rect::new(0, 0, w, h), PANEL);
+        draw(&mut s);
+        framebuffer::flush_opaque_rect(x, y, 0, 0, w, h, w, h, s.pixels());
+    }
+}
+
 fn draw_top_bar_chrome_slice(x: usize, width: usize) {
     if width == 0 {
         return;
     }
     framebuffer::draw_rect(x, 0, width, STATUS_BAR_HEIGHT, PANEL);
-    framebuffer::draw_rect(x, 0, width, 2, ACCENT);
     framebuffer::draw_rect(x, STATUS_BAR_HEIGHT - 1, width, 1, WINDOW_BORDER);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Indicators {
+    battery: u64,
+    network: Option<LinkKind>,
+}
+
+static LAST_LOCK_INDICATORS: Mutex<Option<Indicators>> = Mutex::new(None);
+
+impl Indicators {
+    fn read() -> Self {
+        Self { battery: battery::status(), network: crate::net::routed_link() }
+    }
+
+    fn lock_rect(self, width: usize) -> Rect {
+        let w = indicator_width(true, self.battery);
+        Rect::new(width.saturating_sub(w + 16), 16, w, STATUS_BAR_HEIGHT)
+    }
+}
+
+fn draw_network(s: &mut Surface, x: usize, network: Option<LinkKind>) {
+    let y = (STATUS_BAR_HEIGHT - 20) / 2;
+    match network {
+        None => {
+            // Slashed globe. Cut a gap around the slash so it also reads in grayscale.
+            s.rounded(Rect::new(x + 1, y + 1, 18, 18), 9, MUTED);
+            s.rounded(Rect::new(x + 3, y + 3, 14, 14), 7, PANEL);
+            s.rounded(Rect::new(x + 6, y + 2, 8, 16), 4, MUTED);
+            s.rounded(Rect::new(x + 7, y + 3, 6, 14), 3, PANEL);
+            s.fill_rect(Rect::new(x + 2, y + 9, 16, 2), MUTED);
+            for (weight, ink) in [(16, PANEL), (8, (255, 124, 122))] {
+                s.stroke((x + 2, y + 2), (x + 18, y + 18), weight, ink);
+            }
+        }
+        Some(LinkKind::Ethernet) => {
+            // Display connected to a network bus.
+            s.rounded(Rect::new(x + 1, y + 1, 18, 12), 3, TEXT);
+            s.rounded(Rect::new(x + 3, y + 3, 14, 8), 1, PANEL);
+            s.fill_rect(Rect::new(x + 9, y + 13, 2, 4), TEXT);
+            s.rounded(Rect::new(x + 2, y + 16, 16, 2), 1, TEXT);
+            s.rounded(Rect::new(x + 7, y + 14, 6, 6), 2, PANEL);
+            s.rounded(Rect::new(x + 8, y + 15, 4, 4), 1, ACCENT);
+        }
+        Some(LinkKind::Wifi) => {
+            for arc in [
+                &[(1, 7), (4, 5), (7, 4), (13, 4), (16, 5), (19, 7)][..],
+                &[(4, 10), (7, 8), (13, 8), (16, 10)],
+                &[(7, 13), (9, 12), (11, 12), (13, 13)],
+            ] {
+                for pair in arc.windows(2) {
+                    let [(a, b), (c, d)] = [pair[0], pair[1]];
+                    s.stroke((x + a, y + b), (x + c, y + d), 8, TEXT);
+                }
+            }
+            s.rounded(Rect::new(x + 8, y + 15, 4, 4), 2, ACCENT);
+        }
+    }
+}
+
+fn draw_indicators(x: usize, y: usize, status: Indicators, wallpaper: Option<&Surface>) {
+    let area_width = indicator_width(wallpaper.is_some(), status.battery);
+    let Some(mut s) = Surface::new(area_width, STATUS_BAR_HEIGHT) else {
+        return;
+    };
+    let bounds = Rect::new(0, 0, area_width, STATUS_BAR_HEIGHT);
+    if let Some(wallpaper) = wallpaper {
+        super::lockscreen::copy_wallpaper_rect_into(wallpaper, x, y, &mut s);
+        s.rounded(bounds, STATUS_BAR_HEIGHT / 2, PANEL);
+    } else {
+        s.fill_rect(bounds, PANEL);
+    }
+    let inset = if wallpaper.is_some() { 12 } else { 2 };
+    draw_network(&mut s, inset, status.network);
+    if status.battery & battery::PRESENT != 0 {
+        draw_battery(&mut s, inset + 28, status.battery);
+    }
+    // Leave the desktop panel's bottom border intact.
+    let rows = s.height() - usize::from(wallpaper.is_none());
+    framebuffer::flush_opaque_rect(x, y, 0, 0, s.width(), rows, s.width(), s.height(), s.pixels());
+}
+
+fn draw_battery(s: &mut Surface, left: usize, status: u64) {
+    let percent = (status >> 8) as u8;
+    let charging = status & battery::CHARGING != 0;
+    let low = percent <= 15 || status & battery::CRITICAL != 0;
+    let color = if charging { ACCENT } else if low { (255, 124, 122) } else { TEXT };
+    let label = if percent == battery::UNKNOWN {
+        alloc::string::String::from("?")
+    } else {
+        alloc::format!("{percent}%")
+    };
+    let (_, height) = measure_text_ttf(FontId::Mono, TOP_BAR_CLOCK_FONT_SIZE, &label);
+    let top = (STATUS_BAR_HEIGHT - 12) / 2;
+    s.rounded(Rect::new(left, top, 21, 12), 4, MUTED);
+    s.rounded(Rect::new(left + 1, top + 1, 19, 10), 3, PANEL);
+    s.rounded(Rect::new(left + 22, top + 4, 2, 4), 1, MUTED);
+    if percent != battery::UNKNOWN {
+        let fill = (usize::from(percent) * 17 + 50) / 100;
+        s.rounded(Rect::new(left + 2, top + 2, fill, 8), 2, color);
+    }
+    if charging {
+        let points = [(12, 1), (8, 6), (13, 6), (9, 11)].map(|(x, y)| (left + x, top + y));
+        for (weight, ink) in [(3, PANEL), (1, TEXT)] {
+            for pair in points.windows(2) {
+                s.stroke(pair[0], pair[1], weight, ink);
+            }
+        }
+    }
+    draw_text_ttf(s, left + 30, STATUS_BAR_HEIGHT.saturating_sub(height) / 2,
+        FontId::Mono, TOP_BAR_CLOCK_FONT_SIZE, color, &label);
 }
 
 fn draw_top_bar_clock_section(
@@ -1403,6 +1352,7 @@ fn draw_top_bar_clock_section(
 ) -> (usize, usize, usize, usize) {
     let rect = top_bar_clock_rect(screen_width, show_cpu_usage);
     draw_top_bar_chrome_slice(rect.0, rect.2);
+    draw_indicators(rect.0 + TOP_BAR_CLOCK_WIDTH, 0, Indicators::read(), None);
     let mut clock = [0; 8];
     format_clock(&mut clock, ticks);
     let clock_text = bytes_to_str(&clock);
@@ -1426,29 +1376,44 @@ fn draw_top_bar_cpu_section(
 ) -> (usize, usize, usize, usize) {
     let rect = top_bar_cpu_rect(screen_width);
     draw_top_bar_chrome_slice(rect.0, rect.2);
-    for core in 0..TOP_BAR_CPU_CORES {
-        // The label blits an opaque background, so keep it beside the meter.
-        let x = rect.0 + 4 + core * TOP_BAR_CPU_SLOT_WIDTH;
-        let bar_x = x + 12;
+    *LAST_CPU_USAGE.lock() = Some(snapshot);
+    let cores = snapshot.usage_pct.iter().flatten().count();
+    let slot = cpu_slot_width(screen_width, cores);
+    let labeled = slot == TOP_BAR_CPU_SLOT_WIDTH;
+    let bar_width = (slot - 1).min(8);
+    let mut x = rect.0 + 4;
+    for (core, reading) in snapshot.usage_pct.into_iter().enumerate() {
+        let Some(pct) = reading else { continue };
+        let bar_x = x + if labeled { 12 } else { 0 };
         let bar_y = (STATUS_BAR_HEIGHT - 14) / 2;
-        framebuffer::draw_rect(bar_x, bar_y, 8, 14, CARD);
-        let online = (snapshot.online_mask & (1 << core)) != 0;
-        let pct = if online { snapshot.usage_pct[core] } else { 0 };
+        framebuffer::draw_rect(bar_x, bar_y, bar_width, 14, CARD);
         let load_height = cpu_bar_height(pct);
-        let bar_color = if !online || pct <= 5 {
+        let bar_color = if pct <= 5 {
             MUTED
         } else if pct >= 50 {
             ACCENT
         } else {
             ACCENT_DIM
         };
-        framebuffer::draw_rect(bar_x + 1, bar_y + 13 - load_height, 6, load_height, bar_color);
+        let inset = usize::from(bar_width >= 4);
+        framebuffer::draw_rect(
+            bar_x + inset,
+            bar_y + 13 - load_height,
+            bar_width - 2 * inset,
+            load_height,
+            bar_color,
+        );
+        let label_x = x;
+        x += slot;
+        if !labeled || core >= 10 {
+            continue;
+        }
         let digit = [b'0' + core as u8];
         let digit_text = bytes_to_str(&digit);
         let (_, digit_height) = measure_text_ttf(FontId::Mono, TOP_BAR_CPU_FONT_SIZE, digit_text);
         let digit_y = STATUS_BAR_HEIGHT.saturating_sub(digit_height) / 2;
         draw_framebuffer_text(
-            x,
+            label_x,
             digit_y,
             FontId::Mono,
             TOP_BAR_CPU_FONT_SIZE,
@@ -1462,9 +1427,13 @@ fn draw_top_bar_cpu_section(
 
 fn draw_top_bar(screen_width: usize, active_title: &[u8], show_cpu_usage: bool, open_count: usize) {
     draw_top_bar_chrome_slice(0, screen_width);
-    framebuffer::draw_rect(12, 7, 18, 18, ACCENT);
-    framebuffer::draw_rect(16, 11, 10, 3, BADGE_TEXT);
-    framebuffer::draw_rect(16, 17, 7, 3, BADGE_TEXT);
+    panel_icon(11, 6, 20, 20, |s| {
+        // Leaf silhouette and stem.
+        s.rounded(Rect::new(3, 2, 15, 15), 7, ACCENT);
+        s.rounded(Rect::new(11, 2, 7, 7), 1, ACCENT);
+        s.stroke((2, 18), (12, 8), 7, PANEL);
+        s.stroke((2, 18), (7, 13), 5, ACCENT);
+    });
     let (_, brand_height) = measure_text_ttf(FontId::SemiBold, TOP_BAR_BRAND_FONT_SIZE, "LeafOS");
     let brand_y = STATUS_BAR_HEIGHT.saturating_sub(brand_height) / 2;
     draw_framebuffer_text(
@@ -1512,17 +1481,15 @@ fn draw_top_bar(screen_width: usize, active_title: &[u8], show_cpu_usage: bool, 
 
     draw_top_bar_clock_section(screen_width, show_cpu_usage, crate::timer::ticks());
     if show_cpu_usage {
-        let snapshot = CPU_USAGE.lock().snapshot();
-        draw_top_bar_cpu_section(screen_width, snapshot);
+        draw_top_bar_cpu_section(screen_width, CpuUsageSnapshot::read());
     }
 }
 
 fn draw_top_bar_chevron(x: usize, y: usize, color: (u8, u8, u8)) {
-    let mut rows = [0u16; 8];
-    for (index, byte) in CHEVRON_DOWN_GLYPH.iter().copied().enumerate() {
-        rows[index] = u16::from(byte);
-    }
-    framebuffer::draw_bitmap(x, y, 8, &rows, color);
+    panel_icon(x, y, 9, 8, |s| {
+        s.stroke((1, 2), (4, 5), 6, color);
+        s.stroke((4, 5), (7, 2), 6, color);
+    });
 }
 
 pub(super) fn format_clock_seconds(output: &mut [u8; 8], total_seconds: u64) {
@@ -1545,182 +1512,60 @@ pub(super) fn format_clock(output: &mut [u8; 8], _ticks: u64) {
     format_clock_seconds(output, secs_today);
 }
 
-fn draw_bottom_dock(screen_width: usize, screen_height: usize) {
-    let dock = bottom_dock_bounds(screen_width, screen_height);
-    let summaries: [window_manager::DockAppSummary; 5] = {
-        let gui = state().lock();
-        core::array::from_fn(|index| window_manager::dock_app_summary(&gui, index))
-    };
-
-    framebuffer::draw_rect(dock.0, dock.1, dock.2, dock.3, WINDOW_BORDER);
-    framebuffer::draw_rect(
-        dock.0 + 1,
-        dock.1 + 1,
-        dock.2.saturating_sub(2),
-        dock.3.saturating_sub(2),
-        DOCK,
-    );
-    framebuffer::draw_rect(
-        dock.0 + 1,
-        dock.1 + 1,
-        dock.2.saturating_sub(2),
-        1,
-        WINDOW_HEADER_HIGHLIGHT,
-    );
-
-    for (index, label) in [
-        b"Terminal".as_slice(),
-        b"Edit".as_slice(),
-        b"Info".as_slice(),
-        b"Calc".as_slice(),
-        b"Files".as_slice(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let summary = summaries[index];
-        let button = dock_button_bounds(index, dock);
-        let (border_color, bg_color, label_color) = if summary.has_focused {
-            (ACCENT, WINDOW_HEADER_FOCUSED, TEXT)
-        } else if summary.open_count > 0 {
-            (CONTROL, DOCK_BUTTON_OPEN, TEXT)
-        } else {
-            (WINDOW_BORDER, DOCK_BUTTON, MUTED)
-        };
-        framebuffer::draw_rect(button.0, button.1, button.2, button.3, border_color);
-        framebuffer::draw_rect(
-            button.0 + 1,
-            button.1 + 1,
-            button.2.saturating_sub(2),
-            button.3.saturating_sub(2),
-            bg_color,
-        );
-
-        let icon_y = button.1 + button.3.saturating_sub(16) / 2;
-        draw_app_icon(button.0 + 10, icon_y, &APP_ICONS[index]);
-        let text_x = button.0 + 34;
-        let label_text = bytes_to_str(label);
-        let (_, label_height) = measure_text_ttf(FontId::SemiBold, DOCK_LABEL_FONT_SIZE, label_text);
-        let text_y = button.1 + button.3.saturating_sub(label_height) / 2;
-        draw_framebuffer_text(
-            text_x,
-            text_y,
-            FontId::SemiBold,
-            DOCK_LABEL_FONT_SIZE,
-            label_text,
-            label_color,
-            bg_color,
-        );
-
-        if summary.has_focused {
-            let bar_width = button.2.saturating_sub(24);
-            let bar_x = button.0 + (button.2.saturating_sub(bar_width)) / 2;
-            let bar_y = button.1 + button.3.saturating_sub(3);
-            framebuffer::draw_rect(
-                bar_x.saturating_sub(2),
-                bar_y.saturating_sub(1),
-                bar_width + 4,
-                1,
-                ACCENT_GLOW,
-            );
-            framebuffer::draw_rect(bar_x, bar_y, bar_width, 2, ACCENT);
-        } else if summary.has_visible {
-            let bar_width = 20.min(button.2.saturating_sub(20));
-            let bar_x = button.0 + (button.2.saturating_sub(bar_width)) / 2;
-            let bar_y = button.1 + button.3.saturating_sub(3);
-            framebuffer::draw_rect(bar_x, bar_y, bar_width, 2, ACCENT_DIM);
-        } else if summary.open_count > 0 {
-            let dot_width = 8.min(button.2.saturating_sub(20));
-            let dot_x = button.0 + (button.2.saturating_sub(dot_width)) / 2;
-            let dot_y = button.1 + button.3.saturating_sub(3);
-            framebuffer::draw_rect(dot_x, dot_y, dot_width, 2, MUTED);
-        }
-
-        if summary.open_count > 1 {
-            let badge_w = 14;
-            let badge_h = 13;
-            let badge_x = button.0 + button.2.saturating_sub(badge_w + 3);
-            let badge_y = button.1 + 3;
-            framebuffer::draw_rect(badge_x, badge_y, badge_w, badge_h, ACCENT);
-            let digit = [b'0' + summary.open_count.min(9) as u8];
-            let digit_text = bytes_to_str(&digit);
-            let (digit_width, digit_height) =
-                measure_text_ttf(FontId::Mono, DOCK_BADGE_FONT_SIZE, digit_text);
-            draw_framebuffer_text(
-                badge_x + badge_w.saturating_sub(digit_width) / 2,
-                badge_y + badge_h.saturating_sub(digit_height) / 2,
-                FontId::Mono,
-                DOCK_BADGE_FONT_SIZE,
-                digit_text,
-                BADGE_TEXT,
-                ACCENT,
-            );
-        }
-    }
-}
-
 pub fn refresh_top_bar_if_due() {
     if !framebuffer::is_initialized() {
         return;
     }
     let ticks = crate::timer::ticks();
-    let second = ticks / crate::timer::TICKS_PER_SECOND;
-    let mut previous = LAST_TOP_BAR_SECOND.load(Ordering::Acquire);
-    loop {
-        if previous == second {
-            return;
-        }
-        match LAST_TOP_BAR_SECOND.compare_exchange_weak(
-            previous,
-            second,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(actual) => previous = actual,
-        }
+    let slot = ticks * CPU_REFRESH_HZ / crate::timer::TICKS_PER_SECOND;
+    let battery_changes = battery::poll();
+    let previous = LAST_TOP_BAR_SLOT.swap(slot, Ordering::AcqRel);
+    if previous == slot && battery_changes == 0 {
+        return;
     }
+    let clock_due = previous / CPU_REFRESH_HZ != slot / CPU_REFRESH_HZ || battery_changes != 0;
 
     if !is_active() {
         return;
     }
 
+    if battery_changes & battery::PRESENT != 0 {
+        render_desktop();
+        return;
+    }
     let _canvas = CANVAS_LOCK.lock();
-    let (active, cursor, show_cpu_usage, pending_old) = {
+    let (active, cursor, show_cpu_usage) = {
         let gui = state().lock();
-        (
-            gui.active,
-            gui.cursor,
-            gui.show_cpu_usage,
-            gui.pending_cursor_old,
-        )
+        (gui.active, gui.displayed_cursor, gui.show_cpu_usage)
     };
     if !active {
         return;
     }
     if super::lockscreen::is_visible() {
-        // Restore from the position the cursor was last drawn at, not from the
-        // coalesced motion target, so no trail is left behind.
-        render_lock_screen_update(pending_old.unwrap_or(cursor), cursor);
+        if clock_due {
+            render_lock_screen_update(cursor, cursor);
+        }
         return;
     }
     let (screen_width, _) = framebuffer::dimensions().unwrap_or((1280, 800));
-    let cpu_update = if show_cpu_usage {
-        let stats = crate::scheduler::scheduler_stats();
-        let (snapshot, changed) = CPU_USAGE.lock().sample(ticks, &stats);
-        changed.then_some(snapshot)
-    } else {
-        None
-    };
+    let cpu_update = show_cpu_usage
+        .then(CpuUsageSnapshot::read)
+        .filter(|snapshot| LAST_CPU_USAGE.lock().as_ref() != Some(snapshot));
+    if !clock_due && cpu_update.is_none() {
+        return;
+    }
 
     framebuffer::begin_frame();
     let mut rects = [(0usize, 0usize, 0usize, 0usize); 3];
     let mut count = 0;
 
-    let clock_rect = draw_top_bar_clock_section(screen_width, show_cpu_usage, ticks);
-    rects[count] = clock_rect;
-    count += 1;
-    let mut cursor_dirty = cursor_intersects_rect(cursor, clock_rect);
+    let mut cursor_dirty = false;
+    if clock_due {
+        let clock_rect = draw_top_bar_clock_section(screen_width, show_cpu_usage, ticks);
+        rects[count] = clock_rect;
+        count += 1;
+        cursor_dirty = cursor_intersects_rect(cursor, clock_rect);
+    }
 
     if let Some(snapshot) = cpu_update {
         let cpu_rect = draw_top_bar_cpu_section(screen_width, snapshot);
@@ -1736,9 +1581,19 @@ pub fn refresh_top_bar_if_due() {
     framebuffer::end_frame_with_rects(&rects[..count]);
 }
 
-pub(super) fn remove_cursor((x, y): (i32, i32)) {
+pub(super) fn remove_cursor() {
     let _canvas = CANVAS_LOCK.lock();
-    render_mouse_update_locked((x, y), (-1, -1));
+    let old = state().lock().displayed_cursor;
+    render_mouse_update_locked(old, (-1, -1));
+}
+
+// Only a full repaint or a frame restoring the previous cursor rectangle
+// may move the pointer. Partial repaints reuse the displayed position.
+fn present_cursor(cursor: (i32, i32)) {
+    if !framebuffer::move_pointer(cursor) {
+        draw_cursor_locked(cursor);
+    }
+    state().lock().displayed_cursor = cursor;
 }
 
 pub(super) fn draw_cursor_locked((x, y): (i32, i32)) {
@@ -1775,9 +1630,11 @@ pub(super) fn render_lock_screen_full(cursor: (i32, i32)) {
         wallpaper.pixels(),
     );
     super::lockscreen::draw_overlay(wallpaper);
-    if !framebuffer::move_pointer(cursor) {
-        draw_cursor_locked(cursor);
-    }
+    let status = Indicators::read();
+    let rect = status.lock_rect(width);
+    draw_indicators(rect.x, rect.y, status, Some(wallpaper));
+    *LAST_LOCK_INDICATORS.lock() = Some(status);
+    present_cursor(cursor);
     framebuffer::end_frame_with_rects(&[(0, 0, width, height)]);
 }
 
@@ -1798,20 +1655,23 @@ pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
     let screen = Rect::new(0, 0, width, height);
 
     let software_cursor = !framebuffer::move_pointer(new);
+    state().lock().displayed_cursor = new;
     for (x, y) in [old, new] {
         if software_cursor
             && x >= 0
             && y >= 0
-            && let Some(rect) = Rect::new(
-                x as usize,
-                y as usize,
-                POINTER_WIDTH,
-                POINTER_ROWS.len(),
-            )
-            .intersection(screen)
+            && let Some(rect) = Rect::new(x as usize, y as usize, POINTER_WIDTH, POINTER_ROWS.len())
+                .intersection(screen)
         {
             compositor.mark_damage(rect);
         }
+    }
+    let status = Indicators::read();
+    let indicator = status.lock_rect(width);
+    let previous = LAST_LOCK_INDICATORS.lock().replace(status);
+    if previous != Some(status) {
+        let old = previous.map_or(indicator, |s| s.lock_rect(width));
+        compositor.mark_damage(old.union(indicator));
     }
     let batch = compositor.take_damage();
 
@@ -1851,7 +1711,10 @@ pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
         }
     }
     if redraw_card {
-        super::lockscreen::draw_card(width, height);
+        super::lockscreen::draw_card(compositor.wallpaper());
+    }
+    if batch.iter().any(|rect| rect.intersection(indicator).is_some()) {
+        draw_indicators(indicator.x, indicator.y, status, Some(compositor.wallpaper()));
     }
     if software_cursor {
         draw_cursor_locked(new);
@@ -1896,73 +1759,174 @@ pub(super) fn window_content_rect(window: &Window) -> Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentSurfaceError {
     InvalidWindow,
+    NoMemory,
     CopyFailed,
 }
 
-/// Blit a clipped dirty rectangle from a user-supplied pixel surface directly
-/// into the compositor's RAM output surface and record the clipped screen rect
-/// in its `DamageTracker`.
+/// Stage only the dirty pixels. A failed copy must leave the previous frame intact.
+/// Keep a window-local snapshot so repainting the desktop respects z order and
+/// never needs to access another process's address space.
 pub(super) fn present_user_surface(
     owner: u64,
     window_id: u32,
     surface_width: usize,
     surface_height: usize,
     dirty: Rect,
-    copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
+    mut copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
 ) -> Result<Option<(usize, usize, usize, usize)>, PresentSurfaceError> {
-    if !framebuffer::is_initialized() {
+    use PresentSurfaceError::*;
+    let owned = |w: &Window| w.visible && w.id == window_id && w.owner == owner;
+    let client = {
         let gui = state().lock();
-        let exists = gui
-            .windows
-            .iter()
-            .any(|window| window.visible && window.id == window_id && window.owner == owner);
-        return if exists {
-            Ok(None)
-        } else {
-            Err(PresentSurfaceError::InvalidWindow)
-        };
+        window_content_rect(gui.windows.iter().find(|w| owned(w)).ok_or(InvalidWindow)?)
+    };
+    let (screen_w, screen_h) = screen_dimensions();
+    let bounds = Rect::new(0, 0, client.width.min(screen_w), client.height.min(screen_h));
+    let Some(local) = dirty.intersection(Rect::new(0, 0, surface_width, surface_height))
+        .and_then(|rect| rect.intersection(bounds)) else {
+        return Ok(None);
+    };
+    let mut patch = Surface::new(local.width, local.height).ok_or(NoMemory)?;
+    for (row, dst) in patch.pixels_mut().chunks_exact_mut(local.width * 4).enumerate() {
+        copy_scanline(local.x, local.y + row, local.width, dst).map_err(|_| CopyFailed)?;
     }
 
-    let _canvas = CANVAS_LOCK.lock();
-    let Some(compositor) = compositor() else {
-        let gui = state().lock();
-        let exists = gui
-            .windows
-            .iter()
-            .any(|window| window.visible && window.id == window_id && window.owner == owner);
-        return if exists {
-            Ok(None)
-        } else {
-            Err(PresentSurfaceError::InvalidWindow)
-        };
-    };
-    let mut compositor = compositor.lock();
-    let window_content = {
-        let gui = state().lock();
-        let Some(window) = gui
-            .windows
-            .iter()
-            .find(|window| window.visible && window.id == window_id && window.owner == owner)
-        else {
-            return Err(PresentSurfaceError::InvalidWindow);
-        };
-        window_content_rect(window)
-    };
-    compositor
-        .blit_to_output(
-            window_content,
-            surface_width,
-            surface_height,
-            dirty,
-            copy_scanline,
-        )
-        .map(|clipped| clipped.map(|rect| (rect.x, rect.y, rect.width, rect.height)))
-        .map_err(|()| PresentSurfaceError::CopyFailed)
+    let mut gui = state().lock();
+    let window = gui.windows.iter_mut().find(|w| owned(w)).ok_or(InvalidWindow)?;
+    let retained = &mut window.drawing.surface;
+    if local == bounds {
+        *retained = Some(patch);
+    } else {
+        if retained.as_ref().is_none_or(|s| s.width() != bounds.width || s.height() != bounds.height) {
+            let mut next = Surface::new(bounds.width, bounds.height).ok_or(NoMemory)?;
+            if let Some(old) = retained.as_ref() {
+                next.copy_patch(0, 0, old);
+            }
+            *retained = Some(next);
+        }
+        if let Some(target) = retained {
+            target.copy_patch(local.x, local.y, &patch);
+        }
+    }
+    let current = window_content_rect(window);
+    if !window.building {
+        window.mark_dirty();
+        window.frame_revision = window.revision;
+        queue_pending_gui_frame(&mut gui, false);
+    }
+    let damage = Rect::new(current.x.saturating_add(local.x), current.y.saturating_add(local.y),
+                           local.width, local.height);
+    Ok(damage.intersection(current)
+        .and_then(|r| r.intersection(Rect::new(0, 0, screen_w, screen_h)))
+        .map(|r| (r.x, r.y, r.width, r.height)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn surface_updates_are_clipped_atomic_and_retained_across_repaints() {
+        let owner = u64::MAX - 19;
+        let id = create_window(owner, 10, 20, 120, 100, b"Pixels").unwrap();
+        let full = Rect::new(0, 0, 118, 59);
+        let paint = |_: usize, _: usize, _: usize, dst: &mut [u8]| {
+            dst.as_chunks_mut::<4>().0.fill([12, 34, 56, 255]);
+            Ok(())
+        };
+        assert_eq!(present_user_surface(owner + 1, id, 118, 59, full, paint),
+                   Err(PresentSurfaceError::InvalidWindow));
+        assert_eq!(present_user_surface(owner, id, 118, 59, full, paint),
+                   Ok(Some((11, 60, 118, 59))));
+        let result = present_user_surface(owner, id, 118, 59, full, |_, y, _, dst| {
+            dst.fill(0);
+            if y == 23 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(PresentSurfaceError::CopyFailed));
+        let dirty = Rect::new(40, 20, usize::MAX, usize::MAX);
+        assert_eq!(present_user_surface(owner, id, 60, 80, dirty, |x, y, w, dst| {
+            assert_eq!((x, w), (40, 20));
+            assert!((20..59).contains(&y));
+            dst.as_chunks_mut::<4>().0.fill([80, 90, 100, 255]);
+            Ok(())
+        }), Ok(Some((51, 80, 20, 39))));
+        {
+            let gui = state().lock();
+            let window = gui.windows.iter().find(|w| w.id == id).unwrap();
+            let mut layer = Surface::new(120, 100).unwrap();
+            for focused in [true, false] {
+                render_window_surface(window, &mut layer, focused);
+                let at = |x, y| layer.pixels().as_chunks::<4>().0[y * 120usize + x];
+                assert_eq!(at(41usize, 60usize), [80, 90, 100, 255]);
+                assert_eq!(at(40usize, 60usize), [12, 34, 56, 255]);
+                assert_eq!(at(61usize, 60usize), [12, 34, 56, 255]);
+            }
+        }
+        close_windows_owned(owner);
+    }
+
+    #[test_case]
+    fn network_indicators_share_the_battery_pill_and_fit_without_a_battery() {
+        let empty = Indicators { battery: 0, network: None };
+        let charged = Indicators { battery: battery::PRESENT | (100 << 8), ..empty };
+        assert_eq!(charged.lock_rect(800).right(), 784);
+        assert_eq!(empty.lock_rect(800).right(), 784);
+        assert_eq!(charged.lock_rect(800).width - empty.lock_rect(800).width, TOP_BAR_BATTERY_WIDTH);
+        assert_eq!(indicator_width(false, 0), TOP_BAR_NETWORK_WIDTH);
+
+        let wallpaper = Surface::new(240, 64).unwrap();
+        let render = |network| {
+            let status = Indicators { network, ..charged };
+            let rect = status.lock_rect(wallpaper.width());
+            draw_indicators(rect.x, rect.y, status, Some(&wallpaper));
+            let capture = |x, w| crate::framebuffer::snapshot_rect(rect.x + x, rect.y, w, rect.height)
+                .expect("test framebuffer").2;
+            (capture(12, 20), capture(40, 62))
+        };
+        let offline = render(None);
+        let wired = render(Some(LinkKind::Ethernet));
+        let wireless = render(Some(LinkKind::Wifi));
+        assert!(offline.0 != wired.0 && offline.0 != wireless.0 && wired.0 != wireless.0);
+        assert!(offline.1 == wired.1 && wired.1 == wireless.1);
+    }
+
+    #[test_case]
+    fn terminal_repaint_during_motion_leaves_no_intermediate_cursor() {
+        let saved = {
+            let mut gui = state().lock();
+            let saved = (gui.active, gui.cursor, gui.displayed_cursor, gui.windows[0].clone());
+            gui.active = true;
+            gui.cursor = (40, 80);
+            let mut window = Window::empty();
+            window.visible = true;
+            window.enable_terminal().unwrap();
+            window.id = 42;
+            window.owner = 43;
+            window.x = 150;
+            window.y = 140;
+            window.width = 240;
+            window.height = 180;
+            gui.windows[0] = window;
+            saved
+        };
+        render_desktop();
+        let pixels = || crate::framebuffer::snapshot_rect(75, 80, POINTER_WIDTH, POINTER_ROWS.len())
+            .expect("test framebuffer").2;
+        let background = pixels();
+        state().lock().cursor = (75, 80);
+        render_terminal_rows(43, None);
+        assert_eq!(pixels(), background);
+        state().lock().cursor = (110, 80);
+        {
+            let _canvas = CANVAS_LOCK.lock();
+            let old = state().lock().displayed_cursor;
+            render_mouse_update_locked(old, (110, 80));
+        }
+        assert_eq!(pixels(), background);
+        let mut gui = state().lock();
+        assert_eq!(gui.displayed_cursor, (110, 80));
+        (gui.active, gui.cursor, gui.displayed_cursor, gui.windows[0]) = saved;
+    }
 
     #[test_case]
     fn shell_window_uses_the_terminal_icon() {
@@ -1973,11 +1937,14 @@ mod tests {
     }
 
     #[test_case]
-    fn cpu_core_usage_pct_clamps_and_handles_zero_delta() {
-        assert_eq!(compute_core_usage_pct(0, 0), 0);
-        assert_eq!(compute_core_usage_pct(100, 100), 0);
-        assert_eq!(compute_core_usage_pct(100, 25), 75);
-        assert_eq!(compute_core_usage_pct(100, 150), 0);
-        assert_eq!(compute_core_usage_pct(100, 0), 100);
+    fn cpu_meters_fit_small_and_large_cpu_counts() {
+        assert_eq!(cpu_slot_width(1280, 3), TOP_BAR_CPU_SLOT_WIDTH);
+        for cores in [1, 4, 8, 16, 32, 64] {
+            let slot = cpu_slot_width(800, cores);
+            assert!(slot >= 3);
+            assert!(slot * cores + 6 <= 800 / 3);
+        }
+        assert_eq!(cpu_bar_height(0), 1);
+        assert_eq!(cpu_bar_height(100), 10);
     }
 }

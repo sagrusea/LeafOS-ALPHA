@@ -59,6 +59,23 @@ typedef long long leafos_result_t;
 #define LEAFOS_SYS_CHMOD 47
 #define LEAFOS_SYS_UMASK 48
 #define LEAFOS_SYS_HWINFO 49
+#define LEAFOS_SYS_GUI_FRAME 50
+#define LEAFOS_SYS_AUDIO_WRITE 51
+#define LEAFOS_SYS_FD_TRY_READ 52
+#define LEAFOS_SYS_FD_TRY_WRITE 53
+#define LEAFOS_SYS_SOCKET 54
+#define LEAFOS_SYS_CONNECT 55
+#define LEAFOS_SYS_BIND 56
+#define LEAFOS_SYS_LISTEN 57
+#define LEAFOS_SYS_ACCEPT 58
+#define LEAFOS_SYS_NET_INFO 59
+#define LEAFOS_SYS_PING 60
+#define LEAFOS_SYS_NET_CONFIG 61
+#define LEAFOS_SYS_RESOLVE 62
+#define LEAFOS_SYS_DNS_SERVER 63
+#define LEAFOS_AF_INET 2
+#define LEAFOS_SOCK_STREAM 1
+#define LEAFOS_IPPROTO_TCP 6
 
 #define LEAFOS_GRND_NONBLOCK 1
 #define LEAFOS_GRND_RANDOM 2
@@ -75,6 +92,7 @@ typedef long long leafos_result_t;
 #define LEAFOS_MAX_SYSCALL_SLEEP_TICKS 360000
 #define LEAFOS_MAX_TASKS 64
 #define LEAFOS_GUI_TEXT_ROW_CAPACITY 32
+#define LEAFOS_GUI_RETAINED_TEXT_CAPACITY 1024
 #define LEAFOS_GUI_CENTER ((leafos_size_t)-1)
 #define LEAFOS_MAX_SLEEP_SECONDS \
     (LEAFOS_MAX_SYSCALL_SLEEP_TICKS / LEAFOS_TICKS_PER_SECOND)
@@ -84,6 +102,7 @@ typedef long long leafos_result_t;
 #define LEAFOS_GUI_EVENT_MOUSE 2
 #define LEAFOS_GUI_EVENT_CLOSED 3
 #define LEAFOS_GUI_EVENT_CLICK 4
+#define LEAFOS_GUI_EVENT_RESIZED 5
 #define LEAFOS_MOUSE_BUTTON_LEFT 1
 #define LEAFOS_MOUSE_BUTTON_RIGHT 2
 #define LEAFOS_MOUSE_BUTTON_MIDDLE 4
@@ -115,7 +134,8 @@ typedef long long leafos_result_t;
 
 /*
  * GUI events: 1=key, 2=window-local mouse state, 3=window closed,
- * 4=window-local button press. Mouse wheel_delta is a signed little-endian i32.
+ * 4=window-local button press, 5=resized (x_or_key=width, y=height in pixels).
+ * Mouse wheel_delta is a signed little-endian i32.
  */
 typedef struct {
     leafos_u64 kind;
@@ -151,7 +171,14 @@ typedef struct {
 #define LEAFOS_E2BIG (-7LL)
 #define LEAFOS_EIO (-5LL)
 #define LEAFOS_EPIPE (-32LL)
+#define LEAFOS_ENFILE (-23LL)
+#define LEAFOS_EADDRINUSE (-98LL)
+#define LEAFOS_ENETDOWN (-100LL)
+#define LEAFOS_ETIMEDOUT (-110LL)
+#define LEAFOS_ECONNREFUSED (-111LL)
+#define LEAFOS_EHOSTUNREACH (-113LL)
 #define LEAFOS_EAGAIN (-11LL)
+#define LEAFOS_ENOMEM (-12LL)
 #define LEAFOS_EFAULT (-14LL)
 #define LEAFOS_EINVAL (-22LL)
 #define LEAFOS_ENOENT (-2LL)
@@ -183,7 +210,23 @@ typedef struct {
     leafos_u64 active_task_count;
     leafos_u64 max_task_count;
     leafos_u64 cpu_count;
+    leafos_u64 battery;
 } leafos_sysinfo_t;
+
+#define LEAFOS_BATTERY_PRESENT 1ULL
+#define LEAFOS_BATTERY_DISCHARGING 2ULL
+#define LEAFOS_BATTERY_CHARGING 4ULL
+#define LEAFOS_BATTERY_CRITICAL 8ULL
+#define LEAFOS_BATTERY_STATUS_UNAVAILABLE 16ULL
+#define LEAFOS_BATTERY_PERCENT(status) (((status) >> 8) & 255ULL)
+#define LEAFOS_BATTERY_UNKNOWN 255ULL
+
+static inline const char *leafos_battery_mode(leafos_u64 status) {
+    if (status & LEAFOS_BATTERY_STATUS_UNAVAILABLE) return "Status unavailable";
+    if (status & LEAFOS_BATTERY_CHARGING) return "Charging";
+    if (status & LEAFOS_BATTERY_DISCHARGING) return "Discharging";
+    return LEAFOS_BATTERY_PERCENT(status) == 100 ? "Full" : "Not charging";
+}
 
 leafos_u64 leafos_get_ticks(void);
 void leafos_exit(leafos_u64 status) __attribute__((noreturn));
@@ -209,6 +252,8 @@ leafos_result_t leafos_open(
     leafos_size_t path_length,
     leafos_u64 flags
 );
+leafos_result_t leafos_fd_try_read(leafos_u64 descriptor, void *buffer, leafos_size_t capacity);
+leafos_result_t leafos_fd_try_write(leafos_u64 descriptor, const void *buffer, leafos_size_t length);
 leafos_result_t leafos_fd_read(
     leafos_u64 descriptor,
     void *buffer,
@@ -226,6 +271,36 @@ leafos_result_t leafos_seek(
 );
 leafos_result_t leafos_pipe(leafos_u64 *read_descriptor, leafos_u64 *write_descriptor);
 leafos_result_t leafos_close(leafos_u64 descriptor);
+
+typedef struct {
+    unsigned char mac[6], prefix_len, reserved;
+    unsigned char address[4], gateway[4], dns[4];
+} leafos_net_info_t;
+
+/* Pass &report.info and sizeof(report) to leafos_net_info for an additional
+   NUL-terminated status line. On LEAFOS_ENETDOWN the extended report
+   includes the status and the interface MAC if known. */
+typedef struct {
+    leafos_net_info_t info;
+    char status[384];
+} leafos_net_report_t;
+
+/* Numeric IPv4 in dotted order (10.0.2.2 = 0x0a000202), ordinary integer ports.
+   Bind address 0 selects any interface. Listen supports one pending connection. */
+leafos_result_t leafos_net_info(leafos_net_info_t *info, leafos_size_t size);
+/* Root only. Set a temporary address and on-link gateway, or pass 0,0,0 for DHCP. */
+leafos_result_t leafos_net_config(leafos_u64 ipv4, leafos_u64 prefix, leafos_u64 gateway);
+leafos_result_t leafos_socket(leafos_u64 family, leafos_u64 type, leafos_u64 protocol);
+leafos_result_t leafos_connect(leafos_u64 fd, leafos_u64 ipv4, leafos_u64 port);
+leafos_result_t leafos_bind(leafos_u64 fd, leafos_u64 ipv4, leafos_u64 port);
+leafos_result_t leafos_listen(leafos_u64 fd, leafos_u64 backlog);
+leafos_result_t leafos_accept(leafos_u64 fd);
+/* Returns round-trip milliseconds, or a negative error. */
+leafos_result_t leafos_ping(leafos_u64 ipv4);
+/* IPv4 values use the same high-octet-first convention as leafos_connect. */
+leafos_result_t leafos_resolve(const char *host, leafos_size_t length);
+/* Mode 0 reads the effective server. Mode 1 sets it and saves on ext2 (0 follows DHCP). */
+leafos_result_t leafos_dns_server(leafos_u64 mode, leafos_u64 ipv4);
 leafos_result_t leafos_dup2(leafos_u64 source_descriptor, leafos_u64 target_descriptor);
 
 static inline leafos_result_t leafos_sleep_seconds(leafos_u64 seconds) {
@@ -236,6 +311,8 @@ static inline leafos_result_t leafos_sleep_seconds(leafos_u64 seconds) {
 }
 
 leafos_result_t leafos_write(const void *buffer, leafos_size_t length);
+/* 48 kHz signed 16-bit stereo PCM. Zero return means retry, zero length stops playback. */
+leafos_result_t leafos_audio_write(const void *buffer, leafos_size_t length);
 leafos_result_t leafos_read(void *buffer, leafos_size_t capacity);
 leafos_result_t leafos_read_file(
     const void *path,
@@ -266,6 +343,9 @@ leafos_result_t leafos_gui_create_window(
 );
 leafos_result_t leafos_gui_poll_event(void *event, leafos_size_t capacity);
 leafos_result_t leafos_gui_close_window(leafos_u64 window_id);
+/* Begin (1) a replacement layout or publish it (0) on the next compositor frame. */
+leafos_result_t leafos_gui_frame(leafos_u64 window_id, leafos_u64 begin);
+/* Painting the entire client area (0, 40, width, height - 40) resets retained drawing commands. */
 leafos_result_t leafos_gui_draw_rect(
     leafos_u64 window_id,
     leafos_size_t x,
@@ -360,12 +440,19 @@ static inline const char *leafos_strerror(leafos_result_t err) {
         case LEAFOS_EIO:       return "I/O error";
         case LEAFOS_E2BIG:     return "Argument or path too long";
         case LEAFOS_EAGAIN:    return "Resource temporarily unavailable";
+        case LEAFOS_ENOMEM:    return "Not enough memory";
         case LEAFOS_EFAULT:    return "Bad address";
         case LEAFOS_EEXIST:    return "Already exists";
         case LEAFOS_ENOTDIR:   return "Not a directory";
         case LEAFOS_EINVAL:    return "Invalid argument";
         case LEAFOS_EMFILE:    return "Too many open files";
         case LEAFOS_EPIPE:     return "Broken pipe";
+        case LEAFOS_ENFILE:    return "Socket pool full";
+        case LEAFOS_EADDRINUSE: return "Address in use";
+        case LEAFOS_ENETDOWN:  return "Network unavailable";
+        case LEAFOS_ETIMEDOUT: return "Timed out";
+        case LEAFOS_ECONNREFUSED: return "Connection refused";
+        case LEAFOS_EHOSTUNREACH: return "DNS lookup failed";
         case LEAFOS_ERANGE:    return "Result too large";
         case LEAFOS_ENOSYS:    return "Function not implemented";
         case LEAFOS_ENOTEMPTY: return "Directory not empty";

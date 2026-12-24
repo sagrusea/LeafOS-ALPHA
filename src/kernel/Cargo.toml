@@ -1,6 +1,6 @@
 [package]
 name = "kernel"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 
 [dependencies]
@@ -10,9 +10,14 @@ uart_16550 = "0.6.0"
 x86_64 = "0.15.5"
 linked_list_allocator = { version = "0.10.5", default-features = false }
 fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "medium-ethernet", "proto-ipv4", "socket-dhcpv4", "socket-tcp",
+    "socket-icmp", "auto-icmp-echo-reply", "socket-dns", "dns-max-name-size-255",
+] }
 
 [features]
 test-hooks = []
+rtl8168-loopback = []
 
 [profile.dev]
 opt-level = 2
@@ -42,4 +47,8 @@ harness = false
 
 [[test]]
 name = "stack_overflow"
+harness = false
+
+[[test]]
+name = "virtio_net"
 harness = false

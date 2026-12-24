@@ -60,10 +60,7 @@ extern "x86-interrupt" fn reschedule_ipi_handler(stack_frame: InterruptStackFram
     }
     crate::drivers::apic::eoi();
     crate::smp::reschedule_ipi_received();
-    crate::tasking::scheduler::preempt_from_timer(
-        from_user.then_some(stack_frame.stack_pointer.as_u64()),
-        false,
-    );
+    crate::tasking::scheduler::preempt(from_user.then_some(stack_frame.stack_pointer.as_u64()));
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
@@ -108,10 +105,8 @@ extern "x86-interrupt" fn timer_interrupt_handler(stack_frame: InterruptStackFra
         signal_eoi(InterruptIndex::Timer.as_u8() - PIC_1_OFFSET);
     }
 
-    crate::tasking::scheduler::preempt_from_timer(
-        from_user.then_some(stack_frame.stack_pointer.as_u64()),
-        true,
-    );
+    crate::tasking::scheduler::on_timer_tick(crate::timer::ticks());
+    crate::tasking::scheduler::preempt(from_user.then_some(stack_frame.stack_pointer.as_u64()));
     if from_user {
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
@@ -158,7 +153,10 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
     let mut keyboard = KEYBOARD.lock();
 
     if let Some(event) = keyboard.process_scancode(scancode) {
-        if event.state == KeyState::Pressed && event.code == KeyCode::F(12) {
+        if keyboard.lock_shortcut(event) {
+            drop(keyboard);
+            crate::gui::lockscreen::lock_screen();
+        } else if event.state == KeyState::Pressed && event.code == KeyCode::F(12) {
             crate::drivers::gpu::intel::stats::request_dump();
         } else if event.state == KeyState::Pressed && event.code == KeyCode::Tab && keyboard.alt_pressed()
         {
@@ -167,7 +165,7 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
             crate::gui::cycle_focus(reverse);
         } else if event.state == KeyState::Pressed {
             if let Some(byte) = event.ascii {
-                if matches!(byte, b'\n' | b'\t' | 0x08 | 0x03 | 0x11 | 0x13 | 0x1b)
+                if matches!(byte, b'\n' | b'\t' | 0x08 | 0x03 | 0x04 | 0x11 | 0x13 | 0x1b)
                     || (0x20..=0x7e).contains(&byte)
                 {
                     if user_task_running && byte == 0x03 {

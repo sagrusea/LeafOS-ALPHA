@@ -1,5 +1,54 @@
 use crate::sync::Once;
 
+mod aml;
+pub mod battery;
+mod lenovo;
+
+// Only call after heap setup. Firmware tables are permanently direct-mapped.
+unsafe fn aml_tables(rsdp: u64, offset: u64) -> Option<alloc::vec::Vec<&'static [u8]>> {
+    let (root, count, stride) = unsafe { root_table(rsdp, offset) }?;
+    let mut streams = alloc::vec::Vec::new();
+    for i in 0..count {
+        let entry = root as usize + 36 + i * stride;
+        let addr = if stride == 8 {
+            unsafe { read_u64(entry) }
+        } else {
+            u64::from(unsafe { read_u32(entry) })
+        };
+        if addr == 0 {
+            continue;
+        }
+        let Some((ptr, len)) = (unsafe { table(addr as usize, offset) }) else {
+            continue;
+        };
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        match &bytes[..4] {
+            b"SSDT" => streams.push(&bytes[36..]),
+            b"FACP" if len >= 44 => {
+                let extended = bytes
+                    .get(140..148)
+                    .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+                    .unwrap_or(0);
+                let legacy = u64::from(unsafe { read_u32(ptr as usize + 40) });
+                for address in [extended, legacy] {
+                    if address == 0 {
+                        continue;
+                    }
+                    if let Some((p, n)) = unsafe { table(address as usize, offset) } {
+                        let dsdt = unsafe { core::slice::from_raw_parts(p, n) };
+                        if &dsdt[..4] == b"DSDT" {
+                            streams.insert(0, &dsdt[36..]);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(streams)
+}
+
 const MAX_PROCESSORS: usize = 64;
 
 #[derive(Clone, Copy)]

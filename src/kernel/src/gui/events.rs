@@ -21,6 +21,7 @@ pub enum GuiEvent {
         y: i32,
         button: u8,
     },
+    Resized { width: usize, height: usize },
     Closed,
 }
 
@@ -198,7 +199,7 @@ fn dock_action_for_index(index: usize) -> Option<DockAction> {
     }
 }
 
-fn dock_index_for_action(action: DockAction) -> usize {
+pub(super) fn dock_index_for_action(action: DockAction) -> usize {
     match action {
         DockAction::Terminal => 0,
         DockAction::Edit => 1,
@@ -318,6 +319,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
     let mut scroll_owner = None;
     let mut close_terminal_owner = None;
     let mut launch_action = None;
+    let mut wallpaper_changed = false;
     let mut lock_screen = false;
     let mut set_password = false;
     let mut launcher_changed = false;
@@ -390,6 +392,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     }
                     4 => {
                         gui.cycle_wallpaper_preset();
+                        wallpaper_changed = true;
                     }
                     5 => lock_screen = true,
                     6 => set_password = true,
@@ -501,6 +504,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     window.height = height;
                     window.mark_dirty();
                     damage = Some((old_geometry, (window.x, window.y, width, height)));
+                    window.notify_resize();
                 }
             } else {
                 gui.resizing = None;
@@ -601,6 +605,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     // invalidate its old bounds so the compositor removes it.
                     let bounds = (window.x, window.y, window.width, window.height);
                     damage = Some((bounds, bounds));
+                    window.release_surfaces();
                     window.visible = false;
                     window.minimized = false;
                 }
@@ -665,7 +670,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         focus_changed = gui.focused != old_focus;
         geometry_damage = damage;
         let owner = pointer_event_owner(&gui, hit_slot, effective_wheel_delta);
-        if !system_layer_pointer {
+        if !system_layer_pointer && gui.resizing.is_none() {
             enqueue_pointer_events(
                 &mut gui,
                 owner,
@@ -687,10 +692,12 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         if needs_render {
             queue_pending_gui_frame(
                 &mut gui,
-                old_cursor,
                 focus_changed || launcher_changed || ui_changed,
             );
         }
+    }
+    if wallpaper_changed {
+        super::wallpaper_manager::save();
     }
     if let Some(owner) = close_terminal_owner
         && let Err(error) =
@@ -730,7 +737,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     error
                 );
                 if matches!(action, DockAction::Terminal) {
-                    match crate::scheduler::spawn_detached(crate::shell::run_primary_shell_task) {
+                    match crate::scheduler::spawn_detached("shell-launcher", crate::shell::run_primary_shell_task) {
                         Ok(task) => {
                             crate::serial_println!(
                                 "[INFO] Started terminal shell task {} from the desktop",
@@ -776,8 +783,8 @@ mod tests {
         window.visible = true;
         window.x = 100;
         window.y = 50;
-        gui.windows[0] = window;
         gui.focused = Some(window.id);
+        gui.windows[0] = window;
 
         assert_eq!(local_mouse_coordinates(&gui, 3, 110, 65), (10, 15));
         gui.windows[0].x = 160;
@@ -795,8 +802,8 @@ mod tests {
         window.visible = true;
         window.x = 100;
         window.y = 50;
-        gui.windows[0] = window;
         gui.focused = Some(window.id);
+        gui.windows[0] = window;
 
         enqueue_pointer_events(&mut gui, 3, 123, 166, 1, 0, 0);
         assert_eq!(
@@ -832,12 +839,12 @@ mod tests {
         focused.id = 7;
         focused.owner = 3;
         focused.visible = true;
-        gui.windows[0] = focused;
+        gui.windows[0] = focused.clone();
         let mut hovered = Window::empty();
         hovered.id = 8;
         hovered.owner = 4;
         hovered.visible = true;
-        gui.windows[1] = hovered;
+        gui.windows[1] = hovered.clone();
         gui.focused = Some(focused.id);
 
         assert_eq!(pointer_event_owner(&gui, Some(1), 1), hovered.owner);
@@ -854,7 +861,7 @@ mod tests {
                 gui.mouse_buttons,
                 gui.dragging,
                 gui.resizing,
-                gui.pending_cursor_old,
+                gui.displayed_cursor,
                 gui.pending_full_redraw,
                 gui.event_queue,
                 gui.needs_frame
@@ -865,7 +872,7 @@ mod tests {
             gui.mouse_buttons = 0;
             gui.dragging = None;
             gui.resizing = None;
-            gui.pending_cursor_old = None;
+            gui.displayed_cursor = (10, 20);
             gui.pending_full_redraw = false;
             saved
         };
@@ -876,7 +883,7 @@ mod tests {
         {
             let mut gui = state().lock();
             assert_eq!(gui.cursor, (-40, -30));
-            assert_eq!(gui.pending_cursor_old, Some((10, 20)));
+            assert_eq!(gui.displayed_cursor, (10, 20));
             assert!(
                 gui.needs_frame
                     .swap(false, core::sync::atomic::Ordering::AcqRel)
@@ -887,7 +894,7 @@ mod tests {
             gui.mouse_buttons = saved.2;
             gui.dragging = saved.3;
             gui.resizing = saved.4;
-            gui.pending_cursor_old = saved.5;
+            gui.displayed_cursor = saved.5;
             gui.pending_full_redraw = saved.6;
             gui.event_queue = saved.7;
             gui.needs_frame
@@ -896,12 +903,12 @@ mod tests {
     }
 
     #[test_case]
-    fn clicking_a_window_closes_the_launcher_and_queues_full_redraw() {
+    fn clicking_a_window_closes_launcher_and_dragging_grip_resizes_it() {
         let saved = {
             let mut gui = state().lock();
             let saved = (
                 gui.active,
-                gui.windows,
+                gui.windows.clone(),
                 gui.z_order,
                 gui.focused,
                 gui.cursor,
@@ -909,14 +916,14 @@ mod tests {
                 gui.launcher_open,
                 gui.dragging,
                 gui.resizing,
-                gui.pending_cursor_old,
+                gui.displayed_cursor,
                 gui.pending_full_redraw,
                 gui.event_queue,
                 gui.needs_frame
                     .swap(false, core::sync::atomic::Ordering::AcqRel),
             );
             gui.active = true;
-            gui.windows = [Window::empty(); super::super::MAX_WINDOWS];
+            gui.windows = [const { Window::empty() }; super::super::MAX_WINDOWS];
             let mut window = Window::empty();
             window.id = 42;
             window.owner = 7;
@@ -927,13 +934,13 @@ mod tests {
             window.visible = true;
             gui.windows[0] = window;
             gui.z_order = [1, 2, 3, 4, 5, 6, 7, 0];
-            gui.focused = Some(window.id);
+            gui.focused = Some(gui.windows[0].id);
             gui.cursor = (90, 90);
             gui.mouse_buttons = 0;
             gui.launcher_open = true;
             gui.dragging = None;
             gui.resizing = None;
-            gui.pending_cursor_old = None;
+            gui.displayed_cursor = gui.cursor;
             gui.pending_full_redraw = false;
             gui.event_queue = EventQueue::new();
             saved
@@ -942,10 +949,21 @@ mod tests {
         push_mouse(120, 130, 1, 0);
 
         {
-            let mut gui = state().lock();
+            let gui = state().lock();
             assert!(!gui.launcher_open);
             assert!(gui.pending_full_redraw);
             assert!(gui.needs_frame.load(core::sync::atomic::Ordering::Acquire));
+        }
+        push_mouse(120, 130, 0, 0);
+        push_mouse(338, 278, 1, 0);
+        push_mouse(358, 288, 1, 0);
+        push_mouse(368, 298, 1, 0);
+        {
+            let mut gui = state().lock();
+            assert_eq!(gui.pop_event(7), Some(GuiEvent::Resized {
+                width: 270,
+                height: 200,
+            }));
 
             gui.active = saved.0;
             gui.windows = saved.1;
@@ -956,7 +974,7 @@ mod tests {
             gui.launcher_open = saved.6;
             gui.dragging = saved.7;
             gui.resizing = saved.8;
-            gui.pending_cursor_old = saved.9;
+            gui.displayed_cursor = saved.9;
             gui.pending_full_redraw = saved.10;
             gui.event_queue = saved.11;
             gui.needs_frame

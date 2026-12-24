@@ -61,9 +61,9 @@ impl TerminalLine {
     };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TerminalBuffer {
-    pub(super) lines: [TerminalLine; TERMINAL_ROWS],
+    pub(super) lines: alloc::vec::Vec<TerminalLine>,
     pub(super) first_line: usize,
     pub(super) line_count: usize,
     pub(super) cursor_column: usize,
@@ -76,9 +76,10 @@ pub(super) struct TerminalBuffer {
 }
 
 impl TerminalBuffer {
-    pub(super) const fn new() -> Self {
+    // Regular GUI windows never need a kernel terminal's scrollback.
+    pub(super) const fn empty() -> Self {
         Self {
-            lines: [TerminalLine::EMPTY; TERMINAL_ROWS],
+            lines: alloc::vec::Vec::new(),
             first_line: 0,
             line_count: 1,
             cursor_column: 0,
@@ -89,6 +90,13 @@ impl TerminalBuffer {
             pending_full_redraw: false,
             foreground: DEFAULT_TERMINAL_TEXT,
         }
+    }
+
+    pub(super) fn try_new() -> Option<Self> {
+        let mut buffer = Self::empty();
+        buffer.lines.try_reserve_exact(TERMINAL_ROWS).ok()?;
+        buffer.lines.resize(TERMINAL_ROWS, TerminalLine::EMPTY);
+        Some(buffer)
     }
 
     pub(super) fn reset(&mut self) {

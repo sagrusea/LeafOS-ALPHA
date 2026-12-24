@@ -27,7 +27,9 @@ const WC_MEMORY_TYPE: u64 = 1;
 static FRAMEBUFFER_WC_ACTIVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 const EFI_DESCRIPTOR_MIN_SIZE: usize = 40;
-const RECLAIMED_FRAME_CAPACITY: usize = 260;
+// Track runs rather than individual frames. A large image buffer alone can
+// return tens of thousands of adjacent pages when a viewer exits.
+const RECLAIMED_RUN_CAPACITY: usize = 1024;
 // One unmapped leaf frame plus up to three now-empty lower-level page tables.
 const MAX_FRAMES_RECLAIMED_PER_UNMAP: usize = 4;
 const EFI_MEMORY_MAP_VERSION: u32 = 2;
@@ -101,10 +103,17 @@ pub enum UserMemoryError {
 
 pub struct AddressSpace {
     root: Option<PhysFrame<Size4KiB>>,
+    // Keep mappings ordered so allocating a large contiguous buffer doesn't
+    // scan every existing mapping once for each additional page.
     user_pages: Vec<(Page<Size4KiB>, UserPageAccess)>,
 }
 
 impl AddressSpace {
+    fn page_index(&self, page: Page<Size4KiB>) -> Result<usize, usize> {
+        self.user_pages
+            .binary_search_by_key(&page.start_address(), |(p, _)| p.start_address())
+    }
+
     pub fn root_physical_address(&self) -> Option<PhysAddr> {
         self.root.map(|root| root.start_address())
     }
@@ -122,9 +131,10 @@ impl AddressSpace {
         if usize::from(page.p4_index()) != USER_PML4_INDEX {
             return Err(AddressSpaceError::InvalidUserPage);
         }
-        if self.user_pages.iter().any(|(mapped, _)| *mapped == page) {
-            return Err(AddressSpaceError::DuplicateUserPage);
-        }
+        let index = match self.page_index(page) {
+            Ok(_) => return Err(AddressSpaceError::DuplicateUserPage),
+            Err(index) => index,
+        };
         self.user_pages
             .try_reserve(1)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
@@ -132,17 +142,15 @@ impl AddressSpace {
         let frame = with_manager(|manager| manager.map_user_page(root, page, access))
             .map_err(AddressSpaceError::Memory)?
             .map_err(AddressSpaceError::Mapping)?;
-        self.user_pages.push((page, access));
+        self.user_pages.insert(index, (page, access));
         Ok(frame.start_address())
     }
 
     pub fn unmap_user_page(&mut self, page: Page<Size4KiB>) -> Result<(), AddressSpaceError> {
         let root = self.root.ok_or(AddressSpaceError::Released)?;
         let index = self
-            .user_pages
-            .iter()
-            .position(|(mapped, _)| *mapped == page)
-            .ok_or(AddressSpaceError::UserPageNotMapped)?;
+            .page_index(page)
+            .map_err(|_| AddressSpaceError::UserPageNotMapped)?;
         with_manager(|manager| manager.unmap_page(root, page))
             .map_err(AddressSpaceError::Memory)?
             .map_err(AddressSpaceError::Unmapping)?;
@@ -151,9 +159,9 @@ impl AddressSpace {
     }
 
     pub fn user_page_access(&self, page: Page<Size4KiB>) -> Option<UserPageAccess> {
-        self.user_pages
-            .iter()
-            .find_map(|(mapped, access)| (*mapped == page).then_some(*access))
+        self.page_index(page)
+            .ok()
+            .map(|index| self.user_pages[index].1)
     }
 
     pub fn set_user_page_access(
@@ -165,11 +173,10 @@ impl AddressSpace {
         if usize::from(page.p4_index()) != USER_PML4_INDEX {
             return Err(AddressSpaceError::InvalidUserPage);
         }
-        let entry = self
-            .user_pages
-            .iter_mut()
-            .find(|(mapped, _)| *mapped == page)
-            .ok_or(AddressSpaceError::UserPageNotMapped)?;
+        let index = self
+            .page_index(page)
+            .map_err(|_| AddressSpaceError::UserPageNotMapped)?;
+        let entry = &mut self.user_pages[index];
         if entry.1 == access {
             return Ok(());
         }
@@ -484,6 +491,44 @@ fn reserved_ranges(
     ])
 }
 
+// Preserve LIFO reuse in both directions, including reverse-order teardown
+// of mappings. The physical allocator must work before the heap is available.
+#[derive(Clone, Copy, Default)]
+struct ReclaimedRun {
+    top: u64,
+    count: u32,
+    descending: bool,
+}
+
+impl ReclaimedRun {
+    fn extend(&mut self, address: u64) -> bool {
+        let descending = address < self.top;
+        if self.top.abs_diff(address) != PAGE_SIZE
+            || self.count == u32::MAX
+            || (self.count > 1 && descending != self.descending)
+        {
+            return false;
+        }
+        self.top = address;
+        self.count += 1;
+        self.descending = descending;
+        true
+    }
+
+    fn pop(&mut self) -> u64 {
+        let address = self.top;
+        self.count -= 1;
+        if self.count != 0 {
+            if self.descending {
+                self.top += PAGE_SIZE;
+            } else {
+                self.top -= PAGE_SIZE;
+            }
+        }
+        address
+    }
+}
+
 pub struct BootInfoFrameAllocator<'a> {
     memory_map: &'a [u8],
     descriptor_size: usize,
@@ -492,7 +537,8 @@ pub struct BootInfoFrameAllocator<'a> {
     page_index: u64,
     physical_limit: u64,
     reserved_ranges: [PhysicalRange; 6],
-    reclaimed_frames: [Option<PhysFrame<Size4KiB>>; RECLAIMED_FRAME_CAPACITY],
+    runs: [ReclaimedRun; RECLAIMED_RUN_CAPACITY],
+    run_count: usize,
     reclaimed_count: usize,
 }
 
@@ -549,15 +595,21 @@ impl<'a> BootInfoFrameAllocator<'a> {
             page_index: 0,
             physical_limit,
             reserved_ranges,
-            reclaimed_frames: [None; RECLAIMED_FRAME_CAPACITY],
+            runs: [ReclaimedRun::default(); RECLAIMED_RUN_CAPACITY],
+            run_count: 0,
             reclaimed_count: 0,
         })
     }
 
     fn next_usable_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        if self.reclaimed_count != 0 {
+        if self.run_count != 0 {
+            let run = &mut self.runs[self.run_count - 1];
+            let addr = PhysAddr::new(run.pop());
+            if run.count == 0 {
+                self.run_count -= 1;
+            }
             self.reclaimed_count -= 1;
-            return self.reclaimed_frames[self.reclaimed_count].take();
+            return Some(PhysFrame::containing_address(addr));
         }
 
         while self.descriptor_index < self.descriptor_count {
@@ -592,13 +644,20 @@ impl<'a> BootInfoFrameAllocator<'a> {
     }
 
     fn reclaim_frame(&mut self, frame: PhysFrame<Size4KiB>) -> bool {
-        if self.reclaimed_count < RECLAIMED_FRAME_CAPACITY {
-            self.reclaimed_frames[self.reclaimed_count] = Some(frame);
-            self.reclaimed_count += 1;
-            true
-        } else {
-            false
+        let address = frame.start_address().as_u64();
+        if self.run_count == 0 || !self.runs[self.run_count - 1].extend(address) {
+            let Some(run) = self.runs.get_mut(self.run_count) else {
+                return false;
+            };
+            *run = ReclaimedRun {
+                top: address,
+                count: 1,
+                descending: false,
+            };
+            self.run_count += 1;
         }
+        self.reclaimed_count += 1;
+        true
     }
 
     /// Counts cached frames plus conventional frames not yet visited by the
@@ -1134,8 +1193,8 @@ impl MemoryManager<'_> {
         root: PhysFrame<Size4KiB>,
         page: Page<Size4KiB>,
     ) -> Result<(), UnmappingError> {
-        if self.frame_allocator.reclaimed_count
-            > RECLAIMED_FRAME_CAPACITY - MAX_FRAMES_RECLAIMED_PER_UNMAP
+        if self.frame_allocator.run_count
+            > RECLAIMED_RUN_CAPACITY - MAX_FRAMES_RECLAIMED_PER_UNMAP
         {
             return Err(UnmappingError::ReclaimCapacityExceeded);
         }
@@ -1253,8 +1312,8 @@ impl MemoryManager<'_> {
         // Unmapping may prune up to three empty page-table pages as well as
         // returning the leaf frame. Reserve capacity before changing any mapping
         // so reclamation cannot panic halfway through the operation.
-        if self.frame_allocator.reclaimed_count
-            > RECLAIMED_FRAME_CAPACITY - MAX_FRAMES_RECLAIMED_PER_UNMAP
+        if self.frame_allocator.run_count
+            > RECLAIMED_RUN_CAPACITY - MAX_FRAMES_RECLAIMED_PER_UNMAP
         {
             return Err(UnmappingError::ReclaimCapacityExceeded);
         }
@@ -1597,7 +1656,8 @@ mod tests {
             page_index: 0,
             physical_limit: 1 << 32,
             reserved_ranges: reserved,
-            reclaimed_frames: [None; RECLAIMED_FRAME_CAPACITY],
+            runs: [ReclaimedRun::default(); RECLAIMED_RUN_CAPACITY],
+            run_count: 0,
             reclaimed_count: 0,
         };
 
@@ -1628,7 +1688,7 @@ mod tests {
 
     #[test_case]
     fn reclaimed_frame_allocator_round_trips_frames_under_stress() {
-        const FRAME_COUNT: usize = 128;
+        const FRAME_COUNT: usize = 320;
         const ROUNDS: usize = 100;
 
         let (bytes, length) = map_bytes(
@@ -1647,7 +1707,8 @@ mod tests {
             page_index: 0,
             physical_limit: 1 << 32,
             reserved_ranges: [PhysicalRange::EMPTY; 6],
-            reclaimed_frames: [None; RECLAIMED_FRAME_CAPACITY],
+            runs: [ReclaimedRun::default(); RECLAIMED_RUN_CAPACITY],
+            run_count: 0,
             reclaimed_count: 0,
         };
 
@@ -1680,5 +1741,20 @@ mod tests {
             assert_eq!(allocator.reclaimed_count, FRAME_COUNT);
             assert_eq!(allocator.available_frame_count(), FRAME_COUNT);
         }
+
+        // Simulate closing a 64 MiB image with interspersed page tables,
+        // then allocating every returned frame in exact reverse order.
+        let first = 0x1000_0000;
+        let address = |i: u64| first + (i + i / 512) * PAGE_SIZE;
+        for i in (0..16384).rev() {
+            let frame = PhysFrame::from_start_address(PhysAddr::new(address(i))).unwrap();
+            assert!(allocator.reclaim_frame(frame));
+        }
+        assert_eq!(allocator.available_frame_count(), FRAME_COUNT + 16384);
+        for i in 0..16384 {
+            let frame = allocator.allocate_frame().unwrap();
+            assert_eq!(frame.start_address().as_u64(), address(i));
+        }
+        assert_eq!(allocator.available_frame_count(), FRAME_COUNT);
     }
 }
