@@ -11,7 +11,7 @@ SECTIONS
     . = ALIGN(4096);
     .data :
     {
-        *(.data .data.* .ldata .ldata.*)
+        *(.data .data.* .ldata .ldata.* .got .got.*)
         . = ALIGN(16);
     }
     .bss :

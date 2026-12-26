@@ -167,7 +167,7 @@ struct AppIcon {
     detail_argb: u32,
 }
 
-const APP_ICONS: [AppIcon; 5] = [
+const APP_ICONS: [AppIcon; DOCK_APPS] = [
     AppIcon {
         base: scale_icon_mask([0x7e, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7e]),
         detail: scale_icon_mask([0x00, 0x00, 0x30, 0x18, 0x0c, 0x18, 0x18, 0x00]),
@@ -197,6 +197,12 @@ const APP_ICONS: [AppIcon; 5] = [
         detail: scale_icon_mask([0x00, 0x00, 0x00, 0x7e, 0x7e, 0x7e, 0x7e, 0x00]),
         base_argb: 0xffcf853a,
         detail_argb: 0xffffce72,
+    },
+    AppIcon {
+        base: scale_icon_mask([0x7e, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e]),
+        detail: [0, 0, 0x0600, 0x1ff8, 0x0600, 0, 0x0060, 0x1ff8, 0x0060, 0, 0x0600, 0x1ff8, 0x0600, 0, 0, 0],
+        base_argb: 0xff6bdac6,
+        detail_argb: 0xff15273a,
     },
 ];
 
@@ -280,31 +286,24 @@ pub fn flush_pending_gui_frame() {
 
     let tick = crate::time::timer::ticks();
     let frame_slot = tick.saturating_mul(60) / crate::time::timer::TICKS_PER_SECOND;
-    let gui = state();
-    if !gui.lock().needs_frame.load(Ordering::Acquire) {
-        return;
-    }
-
-    let previous_slot = LAST_GUI_FRAME_SLOT.load(Ordering::Acquire);
-    if previous_slot == frame_slot
-        || LAST_GUI_FRAME_SLOT
-            .compare_exchange(
-                previous_slot,
-                frame_slot,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
+    if LAST_GUI_FRAME_SLOT.load(Ordering::Acquire) == frame_slot
+        || !state().try_lock().is_some_and(|gui| gui.needs_frame.load(Ordering::Acquire))
     {
         return;
     }
 
-    let _canvas = CANVAS_LOCK.lock();
+    // Every idle CPU can call this. Never spin with interrupts masked behind
+    // a window copy, or consume a frame slot before we can actually draw it.
+    let Some(_canvas) = CANVAS_LOCK.try_lock() else { return };
     let (old_cursor, full_redraw, cursor) = {
-        let mut gui = gui.lock();
-        if !gui.needs_frame.swap(false, Ordering::AcqRel) || !gui.active {
+        let Some(mut gui) = state().try_lock() else { return };
+        let slot = crate::timer::ticks().saturating_mul(60) / crate::timer::TICKS_PER_SECOND;
+        if !gui.active || LAST_GUI_FRAME_SLOT.load(Ordering::Relaxed) == slot
+            || !gui.needs_frame.swap(false, Ordering::AcqRel)
+        {
             return;
         }
+        LAST_GUI_FRAME_SLOT.store(slot, Ordering::Release);
         let full_redraw = core::mem::replace(&mut gui.pending_full_redraw, false);
         (gui.displayed_cursor, full_redraw, gui.cursor)
     };
@@ -312,6 +311,14 @@ pub fn flush_pending_gui_frame() {
         render_desktop_locked();
     } else {
         render_mouse_update_locked(old_cursor, cursor);
+    }
+    // Input that arrived while this canvas was busy could not move the
+    // hardware plane. Catch it up now, leaving window damage queued.
+    if let Some(mut gui) = state().try_lock()
+        && gui.active && gui.dragging.is_some() && gui.cursor != gui.displayed_cursor
+        && framebuffer::try_move_pointer(gui.cursor)
+    {
+        gui.displayed_cursor = gui.cursor;
     }
 }
 
@@ -336,6 +343,8 @@ fn refresh_compositor_layers_with_damage(
             damage_id == window.id
                 && !window.terminal
                 && window.displayed().surface.is_none()
+                && !window.displayed().texts.iter().any(|t| t.style != 0)
+                && !window.displayed().rects[..window.displayed().rect_count].iter().any(|r| r.radius != 0)
                 && damage.y >= 40
                 && damage.bottom() <= window.height
                 && compositor.can_partial_update(window.id, bounds, is_focused, window.frame_revision)
@@ -444,9 +453,6 @@ fn restore_system_overlays(compositor_damage: DamageBatch) {
         redraw_launcher |= launcher_open && rect.intersection(launcher_menu).is_some();
         redraw_switcher |= switcher_menu.is_some_and(|bounds| rect.intersection(bounds).is_some());
     }
-    if !redraw_top_bar && !redraw_launcher && !redraw_switcher {
-        return;
-    }
     if redraw_top_bar {
         draw_top_bar(
             screen_width,
@@ -461,6 +467,7 @@ fn restore_system_overlays(compositor_damage: DamageBatch) {
     if redraw_switcher {
         draw_window_switcher_menu(screen_width, screen_height);
     }
+    draw_volume_menu(screen_width, false, Some(&compositor_damage));
 }
 
 fn render_desktop_locked() {
@@ -500,6 +507,7 @@ fn render_desktop_locked() {
     );
     draw_launcher_menu();
     draw_window_switcher_menu(screen_width, screen_height);
+    draw_volume_menu(screen_width, false, None);
     present_cursor(cursor);
     framebuffer::end_frame();
 }
@@ -537,6 +545,8 @@ fn draw_launcher_menu() {
     let preset_label = wallpaper_preset.label();
     let label_len = prefix.len() + preset_label.len();
     wallpaper_label[prefix.len()..label_len].copy_from_slice(preset_label);
+    let protected = super::lockscreen::has_password();
+    let password_action: &[u8] = if protected { b"Remove Password" } else { b"Set Password" };
     for (row, label, icon, color) in [
         (0, b"Calculator".as_slice(), 3, ACCENT),
         (1, b"Open terminal".as_slice(), 0, TEXT),
@@ -561,8 +571,9 @@ fn draw_launcher_menu() {
             if show_cpu_usage { ACCENT } else { MUTED },
         ),
         (4, &wallpaper_label[..label_len], 1, ACCENT),
-        (5, b"Lock Screen".as_slice(), 1, TEXT),
-        (6, b"Set Password".as_slice(), 3, TEXT),
+        (5, b"Lock Screen".as_slice(), 1, if protected { TEXT } else { MUTED }),
+        (6, password_action, 3, TEXT),
+        (7, b"Settings".as_slice(), 5, TEXT),
     ] {
         let y = bounds.1 + row * LAUNCHER_MENU_ROW_HEIGHT + 6;
         draw_app_icon(bounds.0 + 10, y, &APP_ICONS[icon]);
@@ -888,13 +899,31 @@ fn render_window_surface(window: &Window, surface: &mut Surface, focused: bool) 
             pixels.composite_into(surface.pixels_mut(), window.width * 4, clip.x, clip.y, clip);
         }
         for rect in drawing.rects[..drawing.rect_count].iter() {
-            surface.fill_rect(
+            surface.rounded(
                 Rect::new(rect.x, rect.y, rect.width, rect.height),
+                rect.radius as usize,
                 rect.color,
             );
         }
         for text in drawing.texts.iter() {
-            surface.draw_text(text.x, text.y, &text.bytes[..text.length], text.color);
+            let bytes = &text.bytes[..text.length];
+            let (font, size) = match text.style {
+                1 => (FontId::Regular, 13),
+                2 => (FontId::SemiBold, 15),
+                3 => (FontId::Bold, 26),
+                4 => (FontId::Mono, 14),
+                5 | 6 => {
+                    super::symbols::draw(surface, text.x, text.y, bytes[0], text.style == 6, text.color);
+                    continue;
+                }
+                _ => {
+                    surface.draw_text(text.x, text.y, bytes, text.color);
+                    continue;
+                }
+            };
+            if let Ok(label) = core::str::from_utf8(bytes) {
+                draw_text_ttf(surface, text.x, text.y, font, size, text.color, label);
+            }
         }
     }
 }
@@ -1180,8 +1209,11 @@ pub(super) fn render_mouse_update_locked(old: (i32, i32), new: (i32, i32)) {
         return;
     };
     let mut compositor = compositor.lock();
-    let gui = state().lock();
+    let mut gui = state().lock();
     refresh_compositor_layers(&mut compositor, &gui);
+    let width = compositor.wallpaper().width();
+    let cpu = gui.show_cpu_usage;
+    gui.volume.mark_damage(&mut compositor, width, false, cpu);
     drop(gui);
     // Dragging a window can also queue a mouse update. Keep its scene
     // damage, but let cursor-only motion skip all desktop pixel copies.
@@ -1248,9 +1280,57 @@ impl Indicators {
     }
 
     fn lock_rect(self, width: usize) -> Rect {
-        let w = indicator_width(true, self.battery);
-        Rect::new(width.saturating_sub(w + 16), 16, w, STATUS_BAR_HEIGHT)
+        volume::lock_pill(width, self.battery)
     }
+}
+
+fn draw_speaker(s: &mut Surface, x: usize, y: usize, level: u8) {
+    let color = if level == 0 { MUTED } else { TEXT };
+    s.rounded(Rect::new(x, y + 6, 6, 8), 2, color);
+    for i in 0..6 {
+        s.fill_rect(Rect::new(x + 4 + i, y + 6 - i, 1, 8 + 2 * i), color);
+    }
+    if level == 0 {
+        for (a, b) in [(7, 13), (13, 7)] {
+            s.stroke((x + 13, y + a), (x + 19, y + b), 8, (255, 124, 122));
+        }
+        return;
+    }
+    for (threshold, left, height, bend) in [(1, 12, 2, 1), (34, 15, 5, 2), (67, 18, 8, 3)] {
+        if level >= threshold {
+            let top = (x + left + bend, y + 10 - height / 3);
+            let bottom = (x + left + bend, y + 10 + height / 3);
+            s.stroke((x + left, y + 10 - height), top, 7, ACCENT);
+            s.stroke(top, bottom, 7, ACCENT);
+            s.stroke(bottom, (x + left, y + 10 + height), 7, ACCENT);
+        }
+    }
+}
+
+fn draw_volume_menu(width: usize, locked: bool, damage: Option<&DamageBatch>) {
+    let gui = state().lock();
+    let Some(rect) = gui.volume.bounds(width, locked, gui.show_cpu_usage) else { return };
+    drop(gui);
+    if damage.is_some_and(|batch| !batch.iter().any(|r| r.intersection(rect).is_some())) {
+        return;
+    }
+    let level = crate::devices::audio::volume();
+    panel_icon(rect.x, rect.y, rect.width, rect.height, |s| {
+        s.fill_rect(Rect::new(0, 0, rect.width, rect.height), ACCENT_DIM);
+        s.fill_rect(Rect::new(1, 1, rect.width - 2, rect.height - 2), PANEL);
+        draw_speaker(s, 12, 14, level);
+        let left = volume::TRACK_LEFT;
+        let fill = (usize::from(level) * volume::TRACK_WIDTH + 50) / 100;
+        s.rounded(Rect::new(left, 21, volume::TRACK_WIDTH, 6), 3, MUTED);
+        if fill > 0 {
+            s.rounded(Rect::new(left, 21, fill, 6), 3, ACCENT);
+        }
+        s.rounded(Rect::new(left + fill - 7, 17, 14, 14), 7, TEXT);
+        let label = alloc::format!("{level}%");
+        let (w, h) = measure_text_ttf(FontId::Mono, MENU_ITEM_FONT_SIZE, &label);
+        draw_text_ttf(s, rect.width - 12 - w, (rect.height - h) / 2,
+            FontId::Mono, MENU_ITEM_FONT_SIZE, TEXT, &label);
+    });
 }
 
 fn draw_network(s: &mut Surface, x: usize, network: Option<LinkKind>) {
@@ -1304,7 +1384,8 @@ fn draw_indicators(x: usize, y: usize, status: Indicators, wallpaper: Option<&Su
     } else {
         s.fill_rect(bounds, PANEL);
     }
-    let inset = if wallpaper.is_some() { 12 } else { 2 };
+    draw_speaker(&mut s, if wallpaper.is_some() { 11 } else { 5 }, 6, crate::devices::audio::volume());
+    let inset = volume::BUTTON_WIDTH + if wallpaper.is_some() { 12 } else { 2 };
     draw_network(&mut s, inset, status.network);
     if status.battery & battery::PRESENT != 0 {
         draw_battery(&mut s, inset + 28, status.battery);
@@ -1634,6 +1715,7 @@ pub(super) fn render_lock_screen_full(cursor: (i32, i32)) {
     let rect = status.lock_rect(width);
     draw_indicators(rect.x, rect.y, status, Some(wallpaper));
     *LAST_LOCK_INDICATORS.lock() = Some(status);
+    draw_volume_menu(width, true, None);
     present_cursor(cursor);
     framebuffer::end_frame_with_rects(&[(0, 0, width, height)]);
 }
@@ -1673,6 +1755,7 @@ pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
         let old = previous.map_or(indicator, |s| s.lock_rect(width));
         compositor.mark_damage(old.union(indicator));
     }
+    state().lock().volume.mark_damage(&mut compositor, width, true, false);
     let batch = compositor.take_damage();
 
     let card = super::lockscreen::card_damage(width, height);
@@ -1716,6 +1799,7 @@ pub(super) fn render_lock_screen_update(old: (i32, i32), new: (i32, i32)) {
     if batch.iter().any(|rect| rect.intersection(indicator).is_some()) {
         draw_indicators(indicator.x, indicator.y, status, Some(compositor.wallpaper()));
     }
+    draw_volume_menu(width, true, Some(&batch));
     if software_cursor {
         draw_cursor_locked(new);
     }
@@ -1772,7 +1856,7 @@ pub(super) fn present_user_surface(
     surface_width: usize,
     surface_height: usize,
     dirty: Rect,
-    mut copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
+    mut copy_rows: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
 ) -> Result<Option<(usize, usize, usize, usize)>, PresentSurfaceError> {
     use PresentSurfaceError::*;
     let owned = |w: &Window| w.visible && w.id == window_id && w.owner == owner;
@@ -1786,16 +1870,38 @@ pub(super) fn present_user_surface(
         .and_then(|rect| rect.intersection(bounds)) else {
         return Ok(None);
     };
-    let mut patch = Surface::new(local.width, local.height).ok_or(NoMemory)?;
-    for (row, dst) in patch.pixels_mut().chunks_exact_mut(local.width * 4).enumerate() {
-        copy_scanline(local.x, local.y + row, local.width, dst).map_err(|_| CopyFailed)?;
+    // The previous complete buffer can be reused once it is no longer
+    // displayed. Take it out of the window before touching any user pages.
+    let spare = if local == bounds {
+        let mut gui = state().lock();
+        let window = gui.windows.iter_mut().find(|w| owned(w)).ok_or(InvalidWindow)?;
+        window.spare_surface.take().filter(|s|
+            s.width() == local.width && s.height() == local.height)
+    } else {
+        None
+    };
+    let mut patch = spare.or_else(|| Surface::new(local.width, local.height)).ok_or(NoMemory)?;
+    // Whole rows are contiguous in the user buffer. Bound each copy so the
+    // scheduler lock is released between batches on large displays.
+    let pitch = local.width * 4;
+    let rows = if local.width == surface_width {
+        (128 * 1024 / pitch).max(1)
+    } else {
+        1
+    };
+    for (batch, dst) in patch.pixels_mut().chunks_mut(rows * pitch).enumerate() {
+        copy_rows(local.x, local.y + batch * rows, local.width, dst).map_err(|_| CopyFailed)?;
     }
 
     let mut gui = state().lock();
     let window = gui.windows.iter_mut().find(|w| owned(w)).ok_or(InvalidWindow)?;
     let retained = &mut window.drawing.surface;
     if local == bounds {
-        *retained = Some(patch);
+        let old = retained.replace(patch);
+        if !window.building {
+            window.spare_surface = old.filter(|s|
+                s.width() == bounds.width && s.height() == bounds.height);
+        }
     } else {
         if retained.as_ref().is_none_or(|s| s.width() != bounds.width || s.height() != bounds.height) {
             let mut next = Surface::new(bounds.width, bounds.height).ok_or(NoMemory)?;
@@ -1826,6 +1932,16 @@ mod tests {
     use super::*;
 
     #[test_case]
+    fn busy_canvas_keeps_drag_frame_pending_without_claiming_a_slot() {
+        let _canvas = CANVAS_LOCK.lock();
+        let slot = LAST_GUI_FRAME_SLOT.swap(u64::MAX, Ordering::AcqRel);
+        let pending = state().lock().needs_frame.swap(true, Ordering::AcqRel);
+        flush_pending_gui_frame();
+        assert_eq!(LAST_GUI_FRAME_SLOT.swap(slot, Ordering::AcqRel), u64::MAX);
+        assert!(state().lock().needs_frame.swap(pending, Ordering::AcqRel));
+    }
+
+    #[test_case]
     fn surface_updates_are_clipped_atomic_and_retained_across_repaints() {
         let owner = u64::MAX - 19;
         let id = create_window(owner, 10, 20, 120, 100, b"Pixels").unwrap();
@@ -1838,7 +1954,21 @@ mod tests {
                    Err(PresentSurfaceError::InvalidWindow));
         assert_eq!(present_user_surface(owner, id, 118, 59, full, paint),
                    Ok(Some((11, 60, 118, 59))));
+        let original = {
+            let gui = state().lock();
+            let window = gui.windows.iter().find(|w| w.id == id).unwrap();
+            window.displayed().surface.as_ref().unwrap().pixels().as_ptr()
+        };
+        present_user_surface(owner, id, 118, 59, full, paint).unwrap();
         let result = present_user_surface(owner, id, 118, 59, full, |_, y, _, dst| {
+            assert_eq!(dst.as_ptr(), original);
+            assert_eq!((y, dst.len()), (0, 118 * 59 * 4));
+            dst.fill(0);
+            Err(())
+        });
+        assert_eq!(result, Err(PresentSurfaceError::CopyFailed));
+        let result = present_user_surface(owner, id, 119, 59, full, |_, y, _, dst| {
+            assert_eq!(dst.len(), 118 * 4);
             dst.fill(0);
             if y == 23 { Err(()) } else { Ok(()) }
         });
@@ -1872,7 +2002,7 @@ mod tests {
         assert_eq!(charged.lock_rect(800).right(), 784);
         assert_eq!(empty.lock_rect(800).right(), 784);
         assert_eq!(charged.lock_rect(800).width - empty.lock_rect(800).width, TOP_BAR_BATTERY_WIDTH);
-        assert_eq!(indicator_width(false, 0), TOP_BAR_NETWORK_WIDTH);
+        assert_eq!(indicator_width(false, 0), TOP_BAR_NETWORK_WIDTH + volume::BUTTON_WIDTH);
 
         let wallpaper = Surface::new(240, 64).unwrap();
         let render = |network| {
@@ -1881,7 +2011,7 @@ mod tests {
             draw_indicators(rect.x, rect.y, status, Some(&wallpaper));
             let capture = |x, w| crate::framebuffer::snapshot_rect(rect.x + x, rect.y, w, rect.height)
                 .expect("test framebuffer").2;
-            (capture(12, 20), capture(40, 62))
+            (capture(volume::BUTTON_WIDTH + 12, 20), capture(volume::BUTTON_WIDTH + 40, 62))
         };
         let offline = render(None);
         let wired = render(Some(LinkKind::Ethernet));
@@ -1934,6 +2064,7 @@ mod tests {
         assert_eq!(icon_for_title(b"Calculator"), 3);
         assert_eq!(icon_for_title(b"File Explorer"), 4);
         assert_eq!(icon_for_title(b"Calc"), 3);
+        assert_eq!(icon_for_title(b"Settings"), 5);
     }
 
     #[test_case]

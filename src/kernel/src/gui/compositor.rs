@@ -66,6 +66,19 @@ impl Rect {
         Self::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
     }
 
+    // Disjoint strips around the part of this rectangle hidden by a window.
+    fn uncovered(self, opaque: Option<Self>) -> [Self; 4] {
+        let Some(c) = opaque.and_then(|r| self.intersection(r)) else {
+            return [self, Self::default(), Self::default(), Self::default()];
+        };
+        [
+            Self::new(self.x, self.y, self.width, c.y - self.y),
+            Self::new(self.x, c.bottom(), self.width, self.bottom() - c.bottom()),
+            Self::new(self.x, c.y, c.x - self.x, c.height),
+            Self::new(c.right(), c.y, self.right() - c.right(), c.height),
+        ]
+    }
+
     fn touches(self, other: Self) -> bool {
         self.x <= other.right()
             && other.x <= self.right()
@@ -644,9 +657,22 @@ impl Compositor {
         assert!(output_stride >= output_width * PIXEL_BYTES);
         assert!(output_pixels.len() / output_stride >= output_height);
         let wallpaper_stride = wallpaper_width * PIXEL_BYTES;
-        {
-            let wallpaper_pixels = self.wallpaper.pixels();
-            for damage in batch.iter() {
+        // A dragged window is topmost. Its cached opaque rows replace every
+        // pixel beneath them, but the rounded ends still need their backdrop.
+        let (top, lower) = match self.layers.split_last() {
+            Some((layer, rest)) => (Some(layer), rest),
+            None => (None, &[][..]),
+        };
+        let opaque = top.and_then(|layer| {
+            let inset = layer.surface.opaque_inset?;
+            let b = layer.bounds;
+            let height = b.height.checked_sub(inset.checked_mul(2)?)?;
+            Some(Rect::new(b.x, b.y + inset, b.width, height))
+        });
+        let wallpaper_pixels = self.wallpaper.pixels();
+        for damage in batch.iter() {
+            let Some(clip) = damage.intersection(self.screen) else { continue };
+            for damage in clip.uncovered(opaque) {
                 let x = damage.x.min(output_width);
                 let y = damage.y.min(output_height);
                 let right = damage.right().min(output_width);
@@ -668,11 +694,13 @@ impl Compositor {
                         destination_row.fill(0xff);
                     }
                 }
+                for layer in lower {
+                    layer.surface.composite_into(
+                        output_pixels, output_stride, layer.bounds.x, layer.bounds.y, damage,
+                    );
+                }
             }
-        }
-        for damage in batch.iter() {
-            let Some(clip) = damage.intersection(self.screen) else { continue };
-            for layer in &self.layers {
+            if let Some(layer) = top {
                 layer.surface.composite_into(
                     output_pixels,
                     output_stride,
@@ -732,6 +760,34 @@ mod tests {
         let batch = damage.take();
         let rects: Vec<_> = batch.iter().collect();
         assert_eq!(rects, [Rect::new(2, 3, 14, 10)]);
+    }
+
+    #[test_case]
+    fn opaque_drag_matches_full_composition_including_rounded_edges() {
+        let mut scene = Compositor::new(32, 24).unwrap();
+        let lower = scene.upsert_window(1, Rect::new(0, 0, 25, 20), 1, false, 0).unwrap().0;
+        lower.fill_rect(Rect::new(0, 0, 25, 20), (32, 80, 120));
+        let top = scene.upsert_window(2, Rect::new(5, 3, 18, 14), 1, true, 1).unwrap().0;
+        top.fill_rect(Rect::new(0, 0, 18, 14), (200, 150, 100));
+        top.pixels[3] = 128;
+        top.pixels[18 * 13 * 4 + 3] = 0;
+        scene.finish_scene_update();
+        scene.take_damage();
+        for bounds in [Rect::new(5, 3, 18, 14), Rect::new(17, 12, 18, 14)] {
+            scene.upsert_window(2, bounds, 1, true, 1).unwrap();
+            scene.take_damage();
+            for clip in [scene.screen, Rect::new(7, 6, 8, 5), Rect::new(0, 5, 20, 12)] {
+                scene.mark_damage(clip);
+                let damage = scene.take_damage();
+                let mut reference = [0x55; 136 * 24];
+                let mut actual = reference;
+                scene.layers[1].surface.opaque_inset = None;
+                scene.paint(damage, Some((&mut reference, 136)));
+                scene.layers[1].surface.mark_opaque_interior(2);
+                scene.paint(damage, Some((&mut actual, 136)));
+                assert!(actual == reference);
+            }
+        }
     }
 
     #[test_case]

@@ -719,7 +719,7 @@ impl FramebufferWriter {
         let full = (0, 0, self.info.width, self.info.height);
         let mut dest = self.info.buffer;
         dest.copy_rect_from(&self.info, &self.back_buffer, full);
-        intel::finish_direct();
+        finish_direct_copy();
     }
 
     fn flush_rects(&mut self, rects: &[(usize, usize, usize, usize)]) {
@@ -738,10 +738,35 @@ impl FramebufferWriter {
             let height = rect.3.min(self.info.height.saturating_sub(rect.1));
             copied += (width * height * self.info.bytes_per_pixel) as u64;
         }
-        intel::finish_direct();
+        finish_direct_copy();
         if intel::single_buffer() {
             intel::stats::single(start, copied);
         }
+    }
+}
+
+fn finish_direct_copy() {
+    if crate::mm::framebuffer_wc_active() {
+        unsafe { core::arch::x86_64::_mm_sfence() }
+    } else {
+        intel::finish_direct();
+    }
+}
+
+// RAM to GOP only. Never read or merge pixels from the WC destination.
+// SAFETY: dst must be writable for src.len() bytes and disjoint from src.
+unsafe fn copy_gop_row(dst: *mut u8, src: &[u8]) {
+    let head = dst.align_offset(8).min(src.len());
+    let words = (src.len() - head) / 8;
+    let tail = head + words * 8;
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst, head);
+        core::arch::asm!("rep movsq",
+            inout("rsi") src.as_ptr().add(head) => _,
+            inout("rdi") dst.add(head) => _,
+            inout("rcx") words => _,
+            options(nostack, preserves_flags));
+        core::ptr::copy_nonoverlapping(src.as_ptr().add(tail), dst.add(tail), src.len()-tail);
     }
 }
 
@@ -766,7 +791,7 @@ impl FramebufferBuffer {
             assert!(offset + bytes <= self.size);
             unsafe {
                 let dst = self.ptr.as_ptr().add(offset);
-                core::ptr::copy_nonoverlapping(source.as_ptr(), dst, bytes);
+                copy_gop_row(dst, source);
             }
         }
     }
@@ -1018,9 +1043,16 @@ fn append_editor_number(
 // Global writer and macros
 
 static WRITER: Once<Mutex<FramebufferWriter>> = Once::new();
+// The boot mode stays fixed even when the scanout backend changes. Input
+// handlers must not wait on a full frame copy just to clamp a coordinate.
+static DIMENSIONS: Once<(usize, usize)> = Once::new();
 
 pub fn init(info: FramebufferInfo) {
-    WRITER.call_once(|| Mutex::new(FramebufferWriter::new(info)));
+    WRITER.call_once(|| {
+        let writer = FramebufferWriter::new(info);
+        DIMENSIONS.call_once(|| (writer.info.width, writer.info.height));
+        Mutex::new(writer)
+    });
 }
 
 pub(crate) fn display_memory() -> Option<(usize, usize, usize, usize)> {
@@ -1097,7 +1129,14 @@ pub(crate) fn service_intel() {
         return;
     }
     if let Some(writer) = WRITER.get() {
-        let mut writer = writer.lock();
+        // All idle CPUs service flips. One writer is enough, and another
+        // service pass will retry as long as a flip is pending.
+        let Some(mut writer) = writer.try_lock() else {
+            if dump {
+                intel::stats::request_dump();
+            }
+            return;
+        };
         if !writer.defer_flush && writer.back_buffer.scanout.is_some() {
             writer.flush_rects(&[]);
         }
@@ -1109,6 +1148,7 @@ pub(crate) fn service_intel() {
             }
             drop(writer);
             intel::stats::dump();
+            crate::drivers::input::elan_i2c::dump_stats();
         }
     }
 }
@@ -1130,15 +1170,20 @@ pub(crate) fn move_pointer(x: i32, y: i32) -> bool {
     })
 }
 
+/// Input must never spin waiting for a scanout copy. The pending GUI
+/// frame will retry the latest position if the device is busy.
+pub(crate) fn try_move_pointer(x: i32, y: i32) -> bool {
+    WRITER.get().and_then(|writer| writer.try_lock()).is_some_and(|mut writer| {
+        writer.back_buffer.pointer().is_some_and(|pointer| pointer.move_to(x, y))
+    })
+}
+
 pub fn is_initialized() -> bool {
     WRITER.get().is_some()
 }
 
 pub fn dimensions() -> Option<(usize, usize)> {
-    WRITER.get().map(|writer| {
-        let writer = writer.lock();
-        (writer.info.width, writer.info.height)
-    })
+    DIMENSIONS.get().copied()
 }
 
 pub fn clear() {
@@ -2063,6 +2108,20 @@ mod tests {
     const TEST_STRIDE: usize = TEST_WIDTH * 4;
 
     static mut TEST_BUFFER: [u8; TEST_STRIDE * TEST_HEIGHT] = [0; TEST_STRIDE * TEST_HEIGHT];
+
+    #[test_case]
+    fn gop_copy_keeps_unaligned_edges_and_padding_intact() {
+        let src = [0x5a; 97];
+        for offset in 0..8 {
+            for n in 0..=96 {
+                let mut dst = [0xa5; 112];
+                unsafe { copy_gop_row(dst.as_mut_ptr().add(offset), &src[1..1+n]) };
+                assert!(dst[..offset].iter().all(|&b| b == 0xa5));
+                assert_eq!(&dst[offset..offset+n], &src[1..1+n]);
+                assert!(dst[offset+n..].iter().all(|&b| b == 0xa5));
+            }
+        }
+    }
 
     fn init_test_framebuffer() {
         let buffer = unsafe {

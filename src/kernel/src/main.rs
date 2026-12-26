@@ -225,17 +225,25 @@ pub extern "C" fn _start(boot_info: *const BootInfo) -> ! {
             gop_println!("GOP: software framebuffer active");
         }
     } else {
-        serial_println!("[GPU] Desktop unavailable: {}", kernel::drivers::gpu::output_name());
+        serial_println!("[AUTH] No graphical login available. User session disabled.");
+        kernel::hlt_loop();
     }
 
+    kernel::gui::lockscreen::initialize();
     kernel::init();
     if ext2_status.is_ok() && framebuffer::is_initialized() {
         kernel::gui::restore_wallpaper();
     }
     serial_println!("[OK] Essential kernel startup complete");
-    serial_println!("[INFO] Starting Ring 3 shell supervisor with rescue fallback");
+    serial_println!("[AUTH] Waiting for desktop authentication");
 
-    let shell_task = match kernel::scheduler::spawn("shell-launcher", kernel::shell::run_primary_shell_task) {
+    let shell_task = match kernel::scheduler::spawn("shell-launcher", || {
+        while kernel::gui::lockscreen::is_locked() {
+            kernel::timer::sleep_ticks(1);
+        }
+        serial_println!("[AUTH] Starting authenticated shell");
+        kernel::shell::run_primary_shell_task();
+    }) {
         Ok(task) => task,
         Err(error) => {
             serial_println!("[FATAL] Failed to schedule shell task: {:?}", error);

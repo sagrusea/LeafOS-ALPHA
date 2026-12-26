@@ -164,8 +164,11 @@ pub(super) fn new(nic: &mut dyn NetDevice, now: i64, seed: u64) -> Box<dyn Netwo
         .expect("ICMP identifier");
     let icmp = sockets.add(echo);
     let tcp = core::array::from_fn(|_| {
-        let buffer = || tcp::SocketBuffer::new(storage(0u8, 8192));
-        let handle = sockets.add(tcp::Socket::new(buffer(), buffer()));
+        // Accommodate a full 32-frame poll and give readers time to commit
+        // data to disk without advertising a zero receive window.
+        let rx = tcp::SocketBuffer::new(storage(0u8, 64 * 1024));
+        let tx = tcp::SocketBuffer::new(storage(0u8, 8192));
+        let handle = sockets.add(tcp::Socket::new(rx, tx));
         Slot {
             handle,
             role: Role::Free,

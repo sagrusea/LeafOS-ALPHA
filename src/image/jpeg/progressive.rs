@@ -4,6 +4,16 @@ use super::*;
 use alloc::vec::Vec;
 
 type Coefficients = [i16; 64];
+// Map retained frequency coordinates directly to the scan's zigzag order.
+const SCAN_INDEX: [usize; 64] = {
+    let mut index = [0; 64];
+    let mut k = 0;
+    while k < 64 {
+        index[ZIGZAG[k]] = k;
+        k += 1;
+    }
+    index
+};
 const UNSEEN: u8 = 255;
 
 struct Plane<'a> {
@@ -185,12 +195,12 @@ impl<'a> Frame<'a> {
         Ok(())
     }
 
-    pub(super) fn render(self, dec: &Decoder) -> Result<Image> {
+    pub(super) fn render<const N: usize>(self, dec: &Decoder) -> Result<Image> {
         if self.planes.iter().any(|p| p.quant.is_none()) {
             return Err(Invalid);
         }
-        let mut image = Image::new(dec.width, dec.height)?;
-        let mut blocks = [Block::default(); 6];
+        let mut image = Image::scaled(dec.width, dec.height, 8 / N)?;
+        let mut blocks = [Block::<N>::EMPTY; 6];
         for y in 0..self.rows {
             for x in 0..self.cols {
                 for (i, p) in self.planes.iter().enumerate() {
@@ -198,16 +208,19 @@ impl<'a> Frame<'a> {
                     for by in 0..p.v {
                         for bx in 0..p.h {
                             let block = &p.blocks[(y * p.v + by) * p.stride + x * p.h + bx];
-                            let mut coeff = [0; 64];
-                            for k in 0..64 {
-                                coeff[ZIGZAG[k]] = i64::from(block[k]) * i64::from(q[k]);
-                            }
+                            let coeff = core::array::from_fn(|row| {
+                                core::array::from_fn(|col| {
+                                    let k = SCAN_INDEX[row * 8 + col];
+                                    i64::from(block[k]) * i64::from(q[k])
+                                })
+                            });
                             let slot = if i == 0 { by * p.h + bx } else { 3 + i };
-                            blocks[slot] = inverse(coeff, block[1..].iter().all(|&n| n == 0));
+                            blocks[slot] =
+                                inverse(coeff, N == 8 && block[1..].iter().all(|&n| n == 0));
                         }
                     }
                 }
-                dec.write_mcu(&blocks, x * 8 * dec.hs, y * 8 * dec.vs, &mut image);
+                dec.write_mcu(&blocks, x * N * dec.hs, y * N * dec.vs, &mut image);
             }
         }
         Ok(image)

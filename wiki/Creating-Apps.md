@@ -35,7 +35,7 @@ All files needed to build an app live in `userland/`:
 | `userland/leafos.h` | Syscall numbers, constants, structs, error codes, and C declarations |
 | `userland/leafos_start.S` | `_start` entry point; calls `main(argc, argv)` and passes the return code to `leafos_exit` |
 | `userland/leafos_syscall.S` | Freestanding `x86_64` `syscall` wrappers |
-| `userland/apps/runtime.c` | Freestanding `memset`, `memcpy`, and `memmove` implementations (link this if the compiler emits implicit memory intrinsic calls) |
+| `userland/apps/shared/runtime.c` | Freestanding `memset`, `memcpy`, and `memmove` implementations (link this if the compiler emits implicit memory intrinsic calls) |
 | `userland/heap.c` | Optional freestanding heap allocator (`leafos_malloc`, `leafos_free`, `leafos_realloc`) backed by `leafos_mmap` |
 | `userland/app.ld` | Linker script placing `.text`/`.rodata` at `0x7f8000001000`, page-aligning `.data`, and placing `.bss` contiguously |
 
@@ -43,7 +43,7 @@ All files needed to build an app live in `userland/`:
 
 ## Step 1: Write a console app
 
-Create a C source file (for example, `userland/apps/hello.c`). Include `"leafos.h"` and define `main`:
+Create a C source file (for example, `userland/apps/hello/hello.c`). Include `"leafos.h"` and define `main`:
 
 ```c
 #include "leafos.h"
@@ -213,13 +213,13 @@ int main(void) {
 }
 ```
 
-For full GUI examples in the repository, see `tests/fixtures/gui_demo_app.c` and `userland/apps/calculator.c`.
+For full GUI examples in the repository, see `tests/fixtures/gui_demo_app.c` and `userland/apps/calculator/calculator.c`.
 
 ---
 
 ## Step 3: Compile, link, and package as `.app`
 
-Compile your source together with `userland/leafos_start.S`, `userland/leafos_syscall.S`, and (if needed) `userland/apps/runtime.c`, link with `userland/app.ld`, extract the `.text`+`.rodata` and `.data` sections, and package them with `tools/pack-leaf-app.ps1`.
+Compile your source together with `userland/leafos_start.S`, `userland/leafos_syscall.S`, and (if needed) `userland/apps/shared/runtime.c`, link with `userland/app.ld`, extract the `.text`+`.rodata` and `.data` sections, and package them with `tools/pack-leaf-app.ps1`.
 
 Here is a PowerShell build script template (`tools/build-hello-app.ps1`):
 
@@ -253,8 +253,8 @@ $compileFlags = @(
 )
 
 $units = @(
-    @{ Src = (Join-Path $root "userland\apps\hello.c"); Obj = (Join-Path $build "hello.o") },
-    @{ Src = (Join-Path $root "userland\apps\runtime.c"); Obj = (Join-Path $build "runtime.o") },
+    @{ Src = (Join-Path $root "userland\apps\hello\hello.c"); Obj = (Join-Path $build "hello.o") },
+    @{ Src = (Join-Path $root "userland\apps\shared\runtime.c"); Obj = (Join-Path $build "runtime.o") },
     @{ Src = (Join-Path $root "userland\leafos_start.S"); Obj = (Join-Path $build "leafos_start.o") },
     @{ Src = (Join-Path $root "userland\leafos_syscall.S"); Obj = (Join-Path $build "leafos_syscall.o") }
 )

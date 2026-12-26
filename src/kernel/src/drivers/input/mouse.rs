@@ -45,7 +45,21 @@ impl MouseEventQueue {
             }
         }
         if self.length == EVENT_CAPACITY {
-            return;
+            if !event.button_changed {
+                return;
+            }
+            // An interrupt can arrive while a long frame is being painted.
+            // Reclaim a motion/wheel sample before losing a button edge.
+            // If all slots are edges, retain the newest hardware state.
+            let victim = (0..self.length).find(|&offset| {
+                self.entries[(self.head + offset) % EVENT_CAPACITY]
+                    .is_some_and(|e| !e.button_changed)
+            }).unwrap_or(0);
+            for offset in victim..self.length - 1 {
+                let i = (self.head + offset) % EVENT_CAPACITY;
+                self.entries[i] = self.entries[(i + 1) % EVENT_CAPACITY];
+            }
+            self.length -= 1;
         }
         let tail = (self.head + self.length) % EVENT_CAPACITY;
         self.entries[tail] = Some(event);
@@ -254,9 +268,12 @@ pub fn process_pending() {
 }
 
 pub fn run_service_task() {
+    let mut trace = crate::drivers::input::elan_i2c::TraceWriter::new();
     loop {
         process_pending();
         crate::gui::flush_pending_gui_frame();
+        crate::gui::lockscreen::process_pending();
+        trace.flush();
         crate::time::timer::sleep_ticks(1);
     }
 }
@@ -264,6 +281,28 @@ pub fn run_service_task() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn full_wrapped_queue_keeps_press_and_final_release_coordinates() {
+        let mut events = MouseEventQueue::new();
+        let press = MouseEvent {
+            x: 10, y: 20, buttons: 1, button_changed: true, wheel_delta: 0,
+        };
+        events.push(press);
+        events.pop();
+        events.push(press);
+        for _ in 1..EVENT_CAPACITY {
+            events.push(MouseEvent { button_changed: false, wheel_delta: 1, ..press });
+        }
+        let release = MouseEvent { x: 250, y: 300, buttons: 0, ..press };
+        events.push(release);
+        assert_eq!(events.pop(), Some(press));
+        for _ in 2..EVENT_CAPACITY {
+            assert_eq!(events.pop().unwrap().buttons, 1);
+        }
+        assert_eq!(events.pop(), Some(release));
+        assert_eq!(events.pop(), None);
+    }
 
     #[test_case]
     fn queued_motion_coalesces_without_losing_button_transitions() {

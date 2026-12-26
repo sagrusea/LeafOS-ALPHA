@@ -15,6 +15,9 @@ impl Damage {
     pub fn empty(&self) -> bool {
         self.len == 0
     }
+    pub fn copy_pixels(&self) -> usize {
+        self.rects().iter().map(|r| r.2 * r.3).sum()
+    }
     pub fn push(&mut self, (x, y, w, h): Rect, full: Rect) {
         let right = x.saturating_add(w).min(full.2);
         let bottom = y.saturating_add(h).min(full.3);
@@ -124,4 +127,16 @@ fn bounded_damage_clips_and_merges_without_copying_the_whole_screen() {
     ]);
     assert_eq!(q.changes.rects(), &[(5, 5, 15, 10), (1900, 1079, 20, 1)]);
     assert_eq!(q.copy_damage().rects(), &[q.full]);
+}
+
+#[cfg(test)]
+#[test_case]
+fn drag_repair_counts_only_extra_pixels_in_the_merged_copy() {
+    let mut q = Queue::new(1920, 1080);
+    q.record(&[(100, 100, 1000, 700)]);
+    q.arm(1, 0, 0);
+    q.record(&[(112, 100, 1000, 700)]);
+    let merged = q.copy_damage();
+    assert_eq!(merged.rects(), &[(100, 100, 1012, 700)]);
+    assert_eq!(merged.copy_pixels() - q.changes.copy_pixels(), 12 * 700);
 }

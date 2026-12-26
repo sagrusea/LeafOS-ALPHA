@@ -324,18 +324,20 @@ impl Blitter {
             // This transaction doesn't touch the desktop, present via CPU.
             return false;
         }
+        let combined = q.copy_damage();
         let work = if let Some(rows) = scroll {
             p.copy(src, dst, stride as u32, (0, 0, full.2, full.3 - rows), rows);
             Work::Scroll
-        } else if let [r] = q.copy_damage().rects()
+        } else if let [r] = combined.rects()
             && r.2 * r.3 >= MIN_PIXELS
             && let Some(color) = solid_color(pixels, stride, *r)
         {
             p.fill(dst, stride as u32, *r, color);
             Work::Solid(*r)
         } else if let [r] = q.repair.rects()
-            && r.2 * r.3 >= MIN_PIXELS
-            && q.changes.rects() != [full]
+            // During a drag most of the old window is about to be overwritten.
+            // Wait for a repair fence only if it saves a substantial CPU copy.
+            && combined.copy_pixels().saturating_sub(q.changes.copy_pixels()) >= MIN_PIXELS
         {
             p.copy(src, dst, stride as u32, *r, r.1);
             Work::Repair

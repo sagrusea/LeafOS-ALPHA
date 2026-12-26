@@ -101,6 +101,7 @@ pub fn exit_qemu(exit_code: QemuExitCode) {
 
 pub fn shutdown() -> ! {
     x86_64::instructions::interrupts::disable();
+    arch::syscall::shutdown_clipboard();
     gui::shutdown::render(gui::shutdown::ShutdownPhase::SyncingDisks, true);
 
     serial_println!("[INFO] Flushing disk buffers before shutdown");

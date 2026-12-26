@@ -24,7 +24,8 @@ accessing them; invalid buffers return `LEAFOS_EFAULT`.
 
 | Limit | Value | Constant |
 | --- | ---: | --- |
-| Console / pipe / file I/O per call | 4096 bytes | `LEAFOS_MAX_SYSCALL_BUFFER` |
+| Default I/O limit per call | 4096 bytes | `LEAFOS_MAX_SYSCALL_BUFFER` |
+| `fd_write` on a writable file from `open` | 65536 bytes | `LEAFOS_MAX_FILE_WRITE` |
 | Path length | 255 bytes | `LEAFOS_MAX_SYSCALL_PATH` |
 | Sleep duration | 360000 ticks (3600 s) | `LEAFOS_MAX_SYSCALL_SLEEP_TICKS` |
 | Timer rate | 100 Hz | `LEAFOS_TICKS_PER_SECOND` |
@@ -53,9 +54,12 @@ non-empty (except where noted), and contain no NUL bytes.
 | `LEAFOS_EEXIST` | `-17` | Directory already exists |
 | `LEAFOS_EINVAL` | `-22` | Invalid argument, descriptor, geometry, or format |
 | `LEAFOS_EMFILE` | `-24` | Descriptor table full |
+| `LEAFOS_ENOSPC` | `-28` | No space left on device |
 | `LEAFOS_EPIPE` | `-32` | Write to a pipe with no open read ends |
 | `LEAFOS_ENOSYS` | `-38` | Unknown syscall number |
 | `LEAFOS_ENOTEMPTY` | `-39` | Directory is not empty |
+| `LEAFOS_ECONNRESET` | `-104` | TCP connection reset |
+| `LEAFOS_ETIMEDOUT` | `-110` | Operation timed out |
 
 ## Syscall summary
 
@@ -100,8 +104,91 @@ non-empty (except where noted), and contain no NUL bytes.
 | 36 | `surface_destroy` | `leafos_surface_destroy` |
 | 62 | `resolve` | `leafos_resolve` |
 | 63 | `dns_server` | `leafos_dns_server` |
+| 64 | `perf_sample` | `leafos_perf_sample` |
+| 65 | `clipboard_set` | `leafos_clipboard_set` |
+| 66 | `clipboard_get` | `leafos_clipboard_get` |
+| 67 | `clipboard_get_versioned` | `leafos_clipboard_get_versioned`, `leafos_clipboard_get_sized` |
+| 68 | `wallpaper` | `leafos_wallpaper(mode, path, length)` |
+| 69 | `spawn_detached` | `leafos_spawn_detached(path, length, arguments, count)` |
 
 ---
+
+## Clipboard IPC
+
+The kernel owns one volatile clipboard. Any task can replace or clear it.
+Only tasks with the last writer's UID can read it. Other UIDs see an empty
+clipboard. The last successful SET wins, even across UIDs. The data survives
+writer exit until replaced, cleared or rebooted. The kernel scrubs the
+entire slot on replacement, clear and orderly shutdown, and scrubs temporary
+transfer buffers even on failure. Applications own their own copies.
+
+Children inherit the parent's UID. The initial shell waits for unlock,
+and locking or unlocking neither changes credentials nor clears the slot.
+The lock screen gates UI access only. Same-UID tasks can still read while
+locked. Root and privileged helpers have no cross-UID read exception.
+The lockscreen and compositor run in kernel context. Neither accesses the
+clipboard. Input services route application keys to the focused window's
+owner, which polls events under its own credentials. Keep copy/paste in
+that application. A system service's UID may differ from the window owner's.
+
+All three calls take a user pointer in RDI, a byte count in RSI and a MIME tag
+in RDX. The only supported tag is `LEAFOS_CLIPBOARD_TEXT_PLAIN` (1),
+meaning `text/plain;charset=utf-8`. Embedded NUL bytes count as data.
+Neither call requires or adds a terminator.
+
+* `SYS_CLIPBOARD_SET(src, len, mime)` copies up to
+  `LEAFOS_CLIPBOARD_MAX_BYTES` (16 KiB, 16384 bytes) into kernel memory, validates
+  UTF-8 and atomically replaces the clipboard. It returns the byte count.
+  Zero length ignores the pointer and still validates the MIME tag.
+  Clear with `leafos_clipboard_set(NULL, 0, LEAFOS_CLIPBOARD_TEXT_PLAIN)`.
+  An unsupported tag returns `-EINVAL` even on clear. Failed writes preserve
+  the previous contents. The caller can immediately reuse its buffer.
+* `SYS_CLIPBOARD_GET(dst, capacity, mime)` copies one complete snapshot
+  without consuming it and returns the byte count, or zero when empty.
+  Zero capacity queries the current size without accessing the pointer.
+  A later GET may see a different value. A short nonzero buffer returns
+  `-ERANGE` without writing any bytes. Retry or use a 16 KiB buffer.
+* `SYS_CLIPBOARD_GET_VERSIONED(dst, capacity, mime, generation)` also
+  writes the snapshot's 64-bit generation to the separate writable word
+  pointed to by R10 on success (including size queries) and on `-ERANGE`.
+  RAX holds the usual GET result. RDX returns the full byte length on
+  success and `-ERANGE`, and zero on other errors. The C wrapper
+  `leafos_clipboard_get_sized` exposes both as `result` and `required`.
+  The original wrapper returns RAX alone. A short read leaves the payload
+  buffer untouched. The kernel captures length, generation and any copied
+  bytes under one lock, then releases it before writing user memory.
+  A retry can observe a newer snapshot. Compare the generation with
+  the last successful read to detect changes. The per-boot counter starts
+  at zero and advances on every successful SET, including clear and identical
+  writes. It wraps to 1 after the maximum value. Other UIDs receive zero
+  for both size and generation. A different UID replacing the slot can
+  therefore make a previously visible generation disappear.
+
+Unsupported tags and invalid UTF-8 return `-EINVAL`. Oversized writes return
+`-E2BIG`. No operation truncates data. Invalid pointers return `-EFAULT`
+when a copy is required. Overlapping generation and payload outputs return
+`-EINVAL`. Transfer buffer allocation failure returns `-ENOMEM`.
+
+### GUI editor shortcuts
+
+In `edit` and `textedit`, drag in either direction across lines to select
+text, or press Ctrl+A to select the document. Ctrl+C copies the selection,
+Ctrl+X cuts it after a successful copy, and Ctrl+V replaces the selection
+or inserts at the caret. Both editors accept documents up to 16 KiB.
+Pasting never truncates the text to fit. The status line shows the generation
+of the pasted snapshot, including after a retry. The fixed-width display
+uses `?` for unsupported glyphs and NULs while preserving the original bytes.
+
+## Performance counters
+
+`leafos_perf_sample(&sample, sizeof(sample))` fills a `leafos_perf_sample_t`
+and returns zero. The ten 64-bit words contain the timestamp counter, its
+reported Hz (zero if unavailable), initial APIC ID, base MHz, APERF, MPERF,
+feature flags from `leafos.h`, desktop output count, cumulative output TSC
+ticks and the low 32 bits of HD Audio WALLCLK (all ones if unavailable).
+Use same-CPU deltas for APERF/MPERF. The call only reads the supported
+Intel counters on bare metal and never enables HWP or changes CPU policy.
+Desktop totals measure backend submissions across all clients.
 
 ## DNS
 
@@ -257,9 +344,8 @@ to 16 entries and are inherited by spawned children.
 ### 11 — `fd_read`
 
 - **Arguments:** `RDI=descriptor`, `RSI=buffer`, `RDX=capacity`
-- **Returns:** bytes read, or `LEAFOS_EINVAL` (invalid descriptor or
-  `capacity > 4096`), `LEAFOS_EAGAIN` (interactive stdin with no input),
-  `LEAFOS_EPIPE`, `LEAFOS_EFAULT`, `LEAFOS_EIO`
+- **Returns:** up to 4096 bytes read, or `LEAFOS_EINVAL` (invalid descriptor),
+  `LEAFOS_EAGAIN`, `LEAFOS_ECONNRESET`, `LEAFOS_EFAULT`, `LEAFOS_EIO`
 - **C wrapper:** `leafos_result_t leafos_fd_read(leafos_u64 descriptor, void *buffer, leafos_size_t capacity)`
 
 Reads from a descriptor:
@@ -270,22 +356,27 @@ Reads from a descriptor:
   still open; returns `0` (EOF) once all write ends are closed.
 - **File read descriptor:** returns bytes from the current offset and advances
   it; returns `0` at end of file.
+- **TCP socket** returns `0` on clean EOF and `LEAFOS_ECONNRESET` on reset
+  once any buffered data has been read. This also applies to `fd_try_read`.
 
 ### 12 — `fd_write`
 
 - **Arguments:** `RDI=descriptor`, `RSI=buffer`, `RDX=length`
-- **Returns:** bytes written, or `LEAFOS_EINVAL` (invalid descriptor or
-  `length > 4096`), `LEAFOS_EPIPE` (pipe with no readers), `LEAFOS_EFAULT`,
+- **Returns:** bytes written, or `LEAFOS_EINVAL` (invalid descriptor),
+  `LEAFOS_EPIPE` (pipe with no readers), `LEAFOS_ENOSPC`, `LEAFOS_EFAULT`,
   `LEAFOS_EIO`
 - **C wrapper:** `leafos_result_t leafos_fd_write(leafos_u64 descriptor, const void *buffer, leafos_size_t length)`
 
-Writes to a descriptor:
+Each call can write up to 65536 bytes to a writable regular file from
+`open` or 4096 bytes to other descriptors. Short writes are possible.
+Advance the buffer by the returned byte count and retry the remaining bytes.
 
 - **Console (1, 2):** writes to the owning task's terminal window (or serial
   when no framebuffer is available).
 - **Pipe write end:** blocks while the pipe is full; returns `LEAFOS_EPIPE`
   when all read ends are closed.
-- **File write descriptor:** appends to the file and rewrites it on ext2.
+- **Writable file from `open`:** writes at the current offset and advances it.
+- **File write descriptor from redirection:** appends to the file on ext2.
 
 ### 13 — `pipe`
 
@@ -338,7 +429,7 @@ Voluntarily yields the CPU to another runnable task.
   `LEAFOS_EIO`
 - **C wrapper:** `leafos_result_t leafos_sleep(leafos_u64 ticks)`
 
-Blocks the calling task for the requested number of PIT timer ticks (100 per
+Blocks the calling task for the requested number of scheduler ticks (100 per
 second). `leafos_sleep_seconds(seconds)` is an inline helper that converts
 seconds to ticks and rejects values above `LEAFOS_MAX_SLEEP_SECONDS` with
 `LEAFOS_E2BIG`.
@@ -419,9 +510,14 @@ Each record is a 64-byte `leafos_task_info_t`:
   `LEAFOS_EFAULT`
 - **C wrapper:** `leafos_result_t leafos_sysinfo(leafos_sysinfo_t *info, leafos_size_t buffer_length)`
 
-Fills a 40-byte `leafos_sysinfo_t` with five little-endian `u64` fields:
+The first 40 bytes of `leafos_sysinfo_t` contain five little-endian `u64` fields
 `uptime_ticks`, `heap_mapped_bytes`, `active_task_count`, `max_task_count`,
 and `cpu_count`.
+Buffers of at least 48 bytes also receive `battery`. At 64 bytes the kernel
+appends `ram_total_bytes` and `ram_free_bytes`. Their difference is the
+physical RAM currently in use from the kernel's usable memory pool.
+Pass `&report.info` and `sizeof(report)` for a 96-byte `leafos_system_report_t`.
+The last 32 bytes hold the NUL-terminated kernel version from Cargo.
 
 ### 26 — `shutdown`
 
@@ -540,6 +636,15 @@ Event kinds:
 Mouse button bits: `LEAFOS_MOUSE_BUTTON_LEFT` (`1`),
 `LEAFOS_MOUSE_BUTTON_RIGHT` (`2`), `LEAFOS_MOUSE_BUTTON_MIDDLE` (`4`).
 
+A press inside the client area captures the pointer for that window until
+all buttons are released or capture is cancelled. Continue handling signed
+window-local coordinates outside the client bounds during a drag. A move
+may replace an older move with the same button mask. A release keeps its
+own coordinates even if the pointer moves again before the app polls.
+Minimizing the captured window or locking the desktop ends the gesture
+with a zero-button mouse event. The window manager handles title-bar moves
+and resize-grip drags itself.
+
 ### 19 — `gui_close_window`
 
 - **Arguments:** `RDI=window ID`
@@ -556,6 +661,9 @@ Closes a window owned by the calling task.
   unowned window, or 32 retained rectangles already used)
 - **C wrapper:** `leafos_result_t leafos_gui_draw_rect(leafos_u64 window_id, leafos_size_t x, leafos_size_t y, leafos_size_t width, leafos_size_t height, leafos_u64 rgb)`
 
+Combine RGB with `LEAFOS_GUI_RADIUS(px)` for rounded corners. The radius
+occupies bits 24 through 31 and accepts 0 through 16 pixels.
+
 Adds a retained rectangle in window-local coordinates. Rectangles must be
 non-empty and fully inside the window. Drawing at the same position and size
 replaces the existing rectangle. Retained primitives are replayed after
@@ -570,8 +678,19 @@ desktop redraws.
   already used), `LEAFOS_EFAULT`
 - **C wrapper:** `leafos_result_t leafos_gui_draw_text(leafos_u64 window_id, leafos_size_t x, leafos_size_t y, const void *text, leafos_size_t length, leafos_u64 rgb)`
 
-Draws retained text with the kernel's fixed 8x8 font. A single line is at most
-64 bytes and must fit inside the window (`x + length * 8 <= width`,
+Single-line ASCII text can use a desktop font by combining RGB with
+`LEAFOS_GUI_CAPTION` (13 px), `LEAFOS_GUI_LABEL` (15 px),
+`LEAFOS_GUI_HEADING` (26 px), or `LEAFOS_GUI_MONO` (14 px). These styles
+use bits 24 through 31. Leave extra room for the rendered glyphs.
+
+For a single stock icon use `LEAFOS_GUI_SYMBOL` (20 px) or
+`LEAFOS_GUI_SYMBOL_LARGE` (60 px) and pass a single ASCII byte. The full
+square must fit in the window. The available symbols are folder (F),
+application (A), video (V), music (M), image (I), text (T), binary (B),
+code (C), archive (Z), home (H), up (U) and refresh (R).
+
+The default is the kernel's fixed 8x8 font. A single line is at most
+64 bytes and must pass the bounds check (`x + length * 9 <= width`,
 `y + 8 <= height`). If the text contains `\n`, it is treated as a text block of
 up to 32 lines, each at most 64 bytes (up to 2080 bytes total). Drawing at the
 same `(x, y)` replaces the existing text item.
@@ -628,3 +747,18 @@ snapshot. A full client background clears the snapshot. See the
 
 Releases a surface slot owned by the calling task. The user pixel buffer is
 not freed.
+
+### 68 — `wallpaper`
+
+The caller must own a visible window. Mode 0 returns the active choice.
+Modes 1 through 4 select Aurora Slate, Horizon Dusk, Minimal Grid and Blue
+Hour respectively. Mode 5 takes a readable BMP or JPEG path and its byte
+length. Changes return 0 when saved to `/etc/wallpaper.conf`, 1 when
+applied for this session only, or a negative error on failure.
+
+### 69 — `spawn_detached`
+
+Takes the same arguments as `leafos_spawn_with_arguments` and uses the same
+executable permission checks. The kernel supplies argv[0]. A successful
+call returns the task ID and schedules automatic cleanup when the app
+exits. File Explorer uses this to keep browsing while a viewer is open.

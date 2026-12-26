@@ -1,6 +1,23 @@
 use crate::framebuffer as framebuffer_driver;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+// Draw and output happen asynchronously from SYS_SURFACE_PRESENT. Keep
+// cumulative totals so a client can sample a whole playback interval.
+static FRAMES: AtomicUsize = AtomicUsize::new(0);
+static OUTPUT_TSC: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn output_totals() -> (u64, u64) {
+    (FRAMES.load(Ordering::Acquire) as u64, OUTPUT_TSC.load(Ordering::Relaxed) as u64)
+}
+
+fn time_output(f: impl FnOnce()) {
+    let start = unsafe { core::arch::x86_64::_rdtsc() };
+    f();
+    let elapsed = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
+    OUTPUT_TSC.fetch_add(elapsed as usize, Ordering::Relaxed);
+    FRAMES.fetch_add(1, Ordering::Release);
+}
+
 fn log_frame() {
     static FRAMES: AtomicUsize = AtomicUsize::new(0);
     if FRAMES.load(Ordering::Relaxed) < 60 {
@@ -23,6 +40,10 @@ pub(super) fn configure_pointer(width: usize, rows: &[u16], color: (u8, u8, u8))
 
 pub(super) fn move_pointer((x, y): (i32, i32)) -> bool {
     !crate::drivers::gpu::virtio::is_initialized() && framebuffer_driver::move_pointer(x, y)
+}
+
+pub(super) fn try_move_pointer((x, y): (i32, i32)) -> bool {
+    !crate::drivers::gpu::virtio::is_initialized() && framebuffer_driver::try_move_pointer(x, y)
 }
 
 fn present_virtio(damage: Option<&[(usize, usize, usize, usize)]>) {
@@ -279,13 +300,15 @@ pub(super) fn paint_scanout(
 }
 
 pub(super) fn end_frame() {
-    active().end_frame();
+    time_output(|| active().end_frame());
     log_frame();
 }
 
 pub(super) fn end_frame_with_rects(rects: &[(usize, usize, usize, usize)]) {
-    active().end_frame_with_rects(rects);
-    if !rects.is_empty() {
+    if rects.is_empty() {
+        active().end_frame_with_rects(rects);
+    } else {
+        time_output(|| active().end_frame_with_rects(rects));
         log_frame();
     }
 }

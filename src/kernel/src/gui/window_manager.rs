@@ -51,9 +51,12 @@ pub struct Window {
     pub(super) minimized: bool,
     pub(super) maximized: bool,
     resize_pending: bool,
+    yield_after_resize: bool,
     restore_bounds: Option<(usize, usize, usize, usize)>,
     pub(super) drawing: Drawing,
     previous: Drawing,
+    // A fully overwritten staging buffer. Never used by displayed().
+    pub(super) spare_surface: Option<super::Surface>,
     pub(super) building: bool,
     pub(super) frame_revision: u64,
     pub(super) terminal: bool,
@@ -64,12 +67,14 @@ pub struct Window {
 
 impl Window {
     pub(super) fn release_surfaces(&mut self) {
+        self.spare_surface = None;
         self.drawing.surface = None;
         self.previous.surface = None;
     }
 
     // Retain the latest dimensions even when the input queue is full.
     pub(super) fn notify_resize(&mut self) {
+        self.spare_surface = None;
         self.resize_pending = !self.terminal && self.owner != 0;
     }
 
@@ -90,9 +95,11 @@ impl Window {
         self.minimized = false;
         self.maximized = false;
         self.resize_pending = false;
+        self.yield_after_resize = false;
         self.restore_bounds = None;
         self.drawing = Drawing::EMPTY;
         self.previous = Drawing::EMPTY;
+        self.spare_surface = None;
         self.building = false;
         self.frame_revision = 0;
         self.terminal = false;
@@ -117,9 +124,11 @@ impl Window {
             minimized: false,
             maximized: false,
             resize_pending: false,
+            yield_after_resize: false,
             restore_bounds: None,
             drawing: Drawing::EMPTY,
             previous: Drawing::EMPTY,
+            spare_surface: None,
             building: false,
             frame_revision: 0,
             terminal: false,
@@ -158,19 +167,28 @@ impl Window {
             self.previous.surface = None;
             return false;
         }
-        self.previous.surface = None;
+        self.spare_surface = self.previous.surface.take().filter(|old| {
+            self.drawing.surface.as_ref().is_some_and(|new|
+                old.width() == new.width() && old.height() == new.height())
+        });
         self.mark_dirty();
         self.frame_revision = self.revision;
         true
     }
 
-    pub(super) fn add_rect(
+    #[cfg(test)]
+    pub(super) fn add_rect(&mut self, x: usize, y: usize, width: usize, height: usize, color: (u8, u8, u8)) -> bool {
+        self.add_rounded_rect(x, y, width, height, color, 0)
+    }
+
+    pub(super) fn add_rounded_rect(
         &mut self,
         x: usize,
         y: usize,
         width: usize,
         height: usize,
         color: (u8, u8, u8),
+        radius: u8,
     ) -> bool {
         if width == 0
             || height == 0
@@ -180,7 +198,7 @@ impl Window {
             return false;
         }
         // A full client-area background starts a fresh retained layout.
-        if x == 0 && y == super::renderer::WINDOW_TITLE_BAR_HEIGHT && width == self.width
+        if radius == 0 && x == 0 && y == super::renderer::WINDOW_TITLE_BAR_HEIGHT && width == self.width
             && y + height == self.height
         {
             self.drawing.clear();
@@ -189,6 +207,7 @@ impl Window {
             return true;
         }
         let rect = WindowRect {
+            radius,
             x,
             y,
             width,
@@ -217,18 +236,31 @@ impl Window {
         true
     }
 
-    pub(super) fn add_text(
+    pub(super) fn add_text(&mut self, x: usize, y: usize, text: &[u8], color: (u8, u8, u8)) -> bool {
+        self.add_styled_text(x, y, text, color, 0)
+    }
+
+    pub(super) fn add_styled_text(
         &mut self,
         x: usize,
         y: usize,
         text: &[u8],
         color: (u8, u8, u8),
+        style: u8,
     ) -> bool {
-        let pixel_width = text.len().saturating_mul(TERMINAL_CELL_WIDTH);
+        if style != 0 && !text.is_ascii() { return false; }
+        let (pixel_width, pixel_height) = match style {
+            5 | 6 => {
+                if text.len() != 1 || !super::symbols::supports(text[0]) { return false; }
+                let size = if style == 5 { 20 } else { 60 };
+                (size, size)
+            }
+            _ => (text.len().saturating_mul(TERMINAL_CELL_WIDTH), 8),
+        };
         if text.is_empty()
             || text.len() > MAX_TEXT_BYTES
             || x.saturating_add(pixel_width) > self.width
-            || y.saturating_add(8) > self.height
+            || y.saturating_add(pixel_height) > self.height
         {
             return false;
         }
@@ -238,6 +270,7 @@ impl Window {
         {
             command.bytes[..text.len()].copy_from_slice(text);
             command.length = text.len();
+            command.style = style;
             command.color = color;
             if !self.building { self.mark_dirty(); }
             return true;
@@ -246,6 +279,7 @@ impl Window {
             return false;
         }
         let mut command = WindowText::EMPTY;
+        command.style = style;
         command.x = x;
         command.y = y;
         command.bytes[..text.len()].copy_from_slice(text);
@@ -346,6 +380,8 @@ pub(super) fn dock_index_for_title(title: &[u8]) -> usize {
         || title.eq_ignore_ascii_case(b"Text editor")
     {
         1
+    } else if title.eq_ignore_ascii_case(b"Settings") {
+        5
     } else if title.eq_ignore_ascii_case(b"File Explorer") {
         4
     } else if title.eq_ignore_ascii_case(b"Calculator") || title.eq_ignore_ascii_case(b"Calc") {
@@ -399,10 +435,12 @@ pub(super) struct GuiState {
     pub(super) focused: Option<u32>,
     pub(super) cursor: (i32, i32),
     pub(super) mouse_buttons: u8,
+    pub(super) pointer_capture: Option<u32>,
     pub(super) mouse_inverse: bool,
     pub(super) show_cpu_usage: bool,
     pub(super) wallpaper_preset: WallpaperPreset,
     pub(super) launcher_open: bool,
+    pub(super) volume: super::volume::Menu,
     pub(super) switcher: Option<WindowSwitcher>,
     pub(super) dragging: Option<(u32, i32, i32)>,
     pub(super) resizing: Option<(u32, i32, i32, usize, usize)>,
@@ -425,10 +463,12 @@ impl GuiState {
             focused: None,
             cursor: (640, 400),
             mouse_buttons: 0,
+            pointer_capture: None,
             mouse_inverse: false,
             show_cpu_usage: true,
             wallpaper_preset: WallpaperPreset::AuroraSlate,
             launcher_open: false,
+            volume: super::volume::Menu::CLOSED,
             switcher: None,
             dragging: None,
             resizing: None,
@@ -462,6 +502,9 @@ impl GuiState {
     }
 
     pub(super) fn minimize_window(&mut self, id: u32) -> bool {
+        if self.pointer_capture == Some(id) {
+            super::events::cancel_capture(self);
+        }
         let Some(window) = self
             .windows
             .iter_mut()
@@ -606,20 +649,36 @@ impl GuiState {
         if let Some(window) = self.windows.iter_mut().find(|window| {
             window.visible && window.owner == owner && window.resize_pending
         }) {
+            // A stream of resize notifications must not starve the input
+            // queue. Keep the latest geometry pending for the next poll.
+            if window.yield_after_resize && let Some(event) = self.event_queue.pop(owner) {
+                window.yield_after_resize = false;
+                return Some(event);
+            }
+            window.yield_after_resize = true;
             window.resize_pending = false;
             return Some(GuiEvent::Resized {
                 width: window.width,
                 height: window.height,
             });
         }
+        for window in &mut self.windows {
+            if window.owner == owner {
+                window.yield_after_resize = false;
+            }
+        }
         self.event_queue.pop(owner)
     }
 
     pub(super) fn remove_owner_events(&mut self, owner: u64) {
+        if self.windows.iter().any(|w| w.owner == owner && Some(w.id) == self.pointer_capture) {
+            self.pointer_capture = None;
+        }
         self.event_queue.remove_owner(owner);
     }
 
     pub(super) fn clear_events(&mut self) {
+        self.pointer_capture = None;
         self.event_queue.clear();
     }
 }
@@ -674,7 +733,7 @@ pub(super) fn window_switcher_bounds(
         }
         WindowSwitcher::DockApp(dock_index) => {
             let dock = bottom_dock_bounds(screen_width, screen_height);
-            let button = dock_button_bounds(dock_index.min(4), dock);
+            let button = dock_button_bounds(dock_index.min(super::DOCK_APPS - 1), dock);
             let center_x = button.0 + button.2 / 2;
             let ideal_x = center_x.saturating_sub(width / 2);
             let max_x = screen_width.saturating_sub(width).saturating_sub(8);

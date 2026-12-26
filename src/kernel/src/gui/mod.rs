@@ -5,6 +5,7 @@ use backend as framebuffer;
 use crate::drivers::battery;
 
 mod backend;
+pub(crate) use backend::output_totals;
 mod compositor;
 mod dock;
 mod events;
@@ -12,6 +13,8 @@ pub mod fonts;
 pub mod lockscreen;
 mod renderer;
 mod vector;
+mod symbols;
+mod volume;
 pub mod shutdown;
 mod wallpaper_manager;
 mod widgets;
@@ -44,7 +47,8 @@ const MIN_WINDOW_WIDTH: usize = 200;
 const MIN_WINDOW_HEIGHT: usize = 150;
 const RESIZE_GRIP_SIZE: usize = 12;
 const TERMINAL_LINE_STRIDE: usize = 20;
-const DOCK_WIDTH: usize = 340;
+const DOCK_APPS: usize = 6;
+const DOCK_WIDTH: usize = 404;
 const DOCK_HEIGHT: usize = 56;
 const DOCK_BOTTOM_OFFSET: usize = 72;
 const DOCK_BUTTON_MARGIN: usize = 14;
@@ -52,7 +56,7 @@ const DOCK_BUTTON_GAP: usize = 8;
 const LAUNCHER_TRIGGER_WIDTH: usize = 92;
 const LAUNCHER_MENU_WIDTH: usize = 204;
 const LAUNCHER_MENU_ROW_HEIGHT: usize = 28;
-const LAUNCHER_MENU_HEIGHT: usize = 200;
+const LAUNCHER_MENU_HEIGHT: usize = 228;
 const SWITCHER_WIDTH: usize = 264;
 const SWITCHER_ROW_HEIGHT: usize = 28;
 const SWITCHER_PADDING_TOP: usize = 4;
@@ -115,6 +119,8 @@ pub fn initialize() {
     let _ = state();
     renderer::initialize();
 }
+
+pub(crate) use wallpaper_manager::wallpaper;
 
 pub fn restore_wallpaper() {
     let Some((fallback, image)) = wallpaper_manager::load() else { return };
@@ -220,7 +226,7 @@ pub(super) fn top_bar_cpu_rect(screen_width: usize) -> (usize, usize, usize, usi
 
 fn indicator_width(locked: bool, status: u64) -> usize {
     let network = if locked { LOCK_NETWORK_WIDTH } else { TOP_BAR_NETWORK_WIDTH };
-    network + if status & battery::PRESENT != 0 { TOP_BAR_BATTERY_WIDTH } else { 0 }
+    volume::BUTTON_WIDTH + network + if status & battery::PRESENT != 0 { TOP_BAR_BATTERY_WIDTH } else { 0 }
 }
 
 pub(super) fn top_bar_clock_rect(
@@ -264,8 +270,8 @@ fn dock_button_bounds(
 ) -> (usize, usize, usize, usize) {
     let button_width = dock
         .2
-        .saturating_sub(DOCK_BUTTON_MARGIN * 2 + DOCK_BUTTON_GAP * 4)
-        / 5;
+        .saturating_sub(DOCK_BUTTON_MARGIN * 2 + DOCK_BUTTON_GAP * (DOCK_APPS - 1))
+        / DOCK_APPS;
     let button_height = 48.min(dock.3);
     let x = dock.0 + DOCK_BUTTON_MARGIN + index * (button_width + DOCK_BUTTON_GAP);
     let y = dock.1 + dock.3.saturating_sub(button_height) / 2;
@@ -287,9 +293,9 @@ pub(crate) fn cursor_position() -> (i32, i32) {
     state().lock().cursor
 }
 
-pub fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
+pub fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) -> bool {
     if !crate::drivers::usb::hid::mouse_active() {
-        events::push_mouse(x, y, buttons, wheel_delta);
+        events::push_mouse(x, y, buttons, wheel_delta)
     } else if wheel_delta != 0 {
         // The USB mouse owns the pointer. Scroll at its position without
         // restoring the touchpad's stale coordinates or releasing a drag.
@@ -297,7 +303,9 @@ pub fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             let gui = state().lock();
             (gui.cursor, gui.mouse_buttons)
         };
-        events::push_mouse(x, y, buttons, wheel_delta);
+        events::push_mouse(x, y, buttons, wheel_delta)
+    } else {
+        false
     }
 }
 
@@ -359,8 +367,11 @@ pub fn open_window(
 ) -> Option<u32> {
     enable();
     let id = create_window(owner, x, y, width, height, title)?;
-    state().lock().focused = Some(id);
-    render_desktop();
+    let mut gui = state().lock();
+    gui.focused = Some(id);
+    // Let the first surface update join this frame. A synchronous desktop
+    // repaint here would display an empty client before the app can submit.
+    renderer::queue_pending_gui_frame(&mut gui, true);
     Some(id)
 }
 
@@ -776,6 +787,7 @@ pub fn draw_window_rect(
     width: usize,
     height: usize,
     color: (u8, u8, u8),
+    radius: u8,
 ) -> bool {
     let redraw = {
         let mut gui = state().lock();
@@ -787,7 +799,7 @@ pub fn draw_window_rect(
         else {
             return false;
         };
-        if !window.add_rect(x, y, width, height, color) {
+        if !window.add_rounded_rect(x, y, width, height, color, radius) {
             return false;
         }
         active && !window.building
@@ -805,8 +817,9 @@ pub fn draw_window_text(
     y: usize,
     text: &[u8],
     color: (u8, u8, u8),
+    style: u8,
 ) -> bool {
-    let (redraw, damage_width) = {
+    let (redraw, damage_width, damage_height) = {
         let mut gui = state().lock();
         let active = gui.active;
         let Some(window) = gui
@@ -816,22 +829,25 @@ pub fn draw_window_text(
         else {
             return false;
         };
-        let previous_length = window.drawing.texts
+        let previous = window.drawing.texts
             .iter()
-            .find(|command| command.x == x && command.y == y)
-            .map_or(0, |command| command.length);
-        if !window.add_text(x, y, text, color) {
+            .find(|command| command.x == x && command.y == y);
+        let previous_length = previous.map_or(0, |command| command.length);
+        let symbol = style >= 5 || previous.is_some_and(|command| command.style >= 5);
+        if !window.add_styled_text(x, y, text, color, style) {
             return false;
         }
         (
             active && !window.building,
             previous_length
                 .max(text.len())
-                .saturating_mul(TERMINAL_CELL_WIDTH),
+                .saturating_mul(TERMINAL_CELL_WIDTH)
+                .max(if symbol { 60 } else { 0 }),
+            if symbol { 60 } else { 8 },
         )
     };
     if redraw {
-        render_window_area(owner, id, Rect::new(x, y, damage_width, 8));
+        render_window_area(owner, id, Rect::new(x, y, damage_width, damage_height));
     }
     true
 }
@@ -1041,7 +1057,7 @@ pub fn present_user_surface(
     y: usize,
     width: usize,
     height: usize,
-    copy_scanline: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
+    copy_rows: impl FnMut(usize, usize, usize, &mut [u8]) -> Result<(), ()>,
 ) -> Result<Option<(usize, usize, usize, usize)>, PresentSurfaceError> {
     renderer::present_user_surface(
         owner,
@@ -1049,7 +1065,7 @@ pub fn present_user_surface(
         surface_width,
         surface_height,
         Rect::new(x, y, width, height),
-        copy_scanline,
+        copy_rows,
     )
 }
 
@@ -1272,6 +1288,7 @@ mod tests {
             DockAction::Info,
             DockAction::Calculator,
             DockAction::Files,
+            DockAction::Settings,
         ];
         for (index, action) in actions.into_iter().enumerate() {
             let button = dock_button_bounds(index, dock);

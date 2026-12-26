@@ -25,133 +25,112 @@ pub enum GuiEvent {
     Closed,
 }
 
+// Reserve room for down, click, latest held motion and up even if the
+// normal queue is saturated with keys. No allocations on the input path.
+const QUEUE_SLOTS: usize = EVENT_CAPACITY + 4 * super::MAX_WINDOWS;
+
+#[derive(Clone, Copy)]
+struct QueuedEvent {
+    owner: u64,
+    event: GuiEvent,
+    transition: bool,
+}
+
+impl QueuedEvent {
+    fn motion(self) -> bool {
+        !self.transition && matches!(self.event, GuiEvent::Mouse { wheel_delta: 0, .. })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct EventQueue {
-    entries: [Option<(u64, GuiEvent)>; EVENT_CAPACITY],
-    head: usize,
+    entries: [Option<QueuedEvent>; QUEUE_SLOTS],
     length: usize,
 }
 
 impl EventQueue {
     pub(super) const fn new() -> Self {
-        Self {
-            entries: [None; EVENT_CAPACITY],
-            head: 0,
-            length: 0,
-        }
+        Self { entries: [None; QUEUE_SLOTS], length: 0 }
     }
 
     pub(super) fn push(&mut self, owner: u64, event: GuiEvent) {
-        // Coalesce consecutive mouse motion events for the same owner into the latest position.
-        // This prevents fast cursor movement from flooding the queue with redundant frames.
-        if let GuiEvent::Mouse {
-            buttons,
-            wheel_delta: 0,
-            ..
-        } = event
-        {
-            for offset in (0..self.length).rev() {
-                let index = (self.head + offset) % EVENT_CAPACITY;
-                let Some((event_owner, previous)) = self.entries[index] else {
-                    continue;
-                };
-                if event_owner != owner {
-                    continue;
-                }
-                if matches!(
-                    previous,
-                    GuiEvent::Mouse {
-                        buttons: previous_buttons,
-                        wheel_delta: 0,
-                        ..
-                    } if previous_buttons == buttons
-                ) {
-                    // Replace the previous mouse motion with the latest one
-                    self.entries[index] = Some((owner, event));
-                    return;
-                }
-                break;
-            }
-        }
-        if self.length == EVENT_CAPACITY {
-            return;
-        }
-        let index = (self.head + self.length) % EVENT_CAPACITY;
-        self.entries[index] = Some((owner, event));
-        self.length += 1;
+        self.insert(owner, event, false);
     }
 
     pub(super) fn push_click(&mut self, owner: u64, event: GuiEvent) {
-        if self.length == EVENT_CAPACITY {
-            let offset = (0..self.length)
-                .find(|&offset| {
-                    let index = (self.head + offset) % EVENT_CAPACITY;
-                    self.entries[index].is_some_and(|(event_owner, event)| {
-                        event_owner == owner && matches!(event, GuiEvent::Mouse { .. })
-                    })
-                })
-                .or_else(|| {
-                    (0..self.length).find(|&offset| {
-                        let index = (self.head + offset) % EVENT_CAPACITY;
-                        self.entries[index]
-                            .is_some_and(|(_, event)| matches!(event, GuiEvent::Mouse { .. }))
-                    })
-                });
-            if let Some(offset) = offset {
-                self.remove_at(offset);
-            }
-        }
-        self.push(owner, event);
+        self.insert(owner, event, true);
     }
 
-    fn remove_at(&mut self, offset: usize) -> Option<(u64, GuiEvent)> {
-        let index = (self.head + offset) % EVENT_CAPACITY;
-        let removed = self.entries[index].take();
-        for current_offset in offset..self.length.saturating_sub(1) {
-            let current = (self.head + current_offset) % EVENT_CAPACITY;
-            let next = (self.head + current_offset + 1) % EVENT_CAPACITY;
-            self.entries[current] = self.entries[next].take();
+    fn insert(&mut self, owner: u64, event: GuiEvent, transition: bool) {
+        let next = QueuedEvent { owner, event, transition };
+        if !transition && let GuiEvent::Mouse { buttons, wheel_delta: 0, .. } = event
+            && let Some(last) = self.entries[..self.length].iter_mut().rev().flatten()
+                .find(|e| e.owner == owner)
+            && last.motion()
+            && matches!(last.event, GuiEvent::Mouse { buttons: b, .. } if b == buttons)
+        {
+            *last = next;
+            return;
         }
-        let tail = (self.head + self.length - 1) % EVENT_CAPACITY;
-        self.entries[tail] = None;
+
+        if self.length >= EVENT_CAPACITY {
+            let held = matches!(event, GuiEvent::Mouse { buttons, wheel_delta: 0, .. } if buttons != 0);
+            if !transition && !held {
+                return;
+            }
+            // Displace hover before using the reserve. Never turn a release
+            // into a later hover or discard an unrelated owner's last up.
+            let queued = &self.entries[..self.length];
+            let hover = queued.iter().position(|e| e.is_some_and(|e|
+                e.motion() && matches!(e.event, GuiEvent::Mouse { buttons: 0, .. })));
+            if let Some(i) = hover {
+                self.remove_at(i);
+            } else if self.length == QUEUE_SLOTS {
+                let victim = queued.iter().position(|e| e.is_some_and(QueuedEvent::motion))
+                    .or_else(|| queued.iter().position(|e| e.is_some_and(|e|
+                        e.owner == owner && e.transition)))
+                    .or_else(|| queued.iter().position(|e| e.is_some_and(|e|
+                        matches!(e.event, GuiEvent::Click { .. }))));
+                if let Some(i) = victim {
+                    self.remove_at(i);
+                } else if transition {
+                    self.remove_at(0);
+                } else {
+                    return;
+                }
+            }
+        }
+        self.entries[self.length] = Some(next);
+        self.length += 1;
+    }
+
+    fn remove_at(&mut self, index: usize) -> Option<QueuedEvent> {
+        let removed = self.entries[index];
+        self.entries.copy_within(index + 1..self.length, index);
         self.length -= 1;
+        self.entries[self.length] = None;
         removed
     }
 
     pub(super) fn pop(&mut self, owner: u64) -> Option<GuiEvent> {
-        if self.length == 0 {
-            return None;
-        }
-        for offset in 0..self.length {
-            let index = (self.head + offset) % EVENT_CAPACITY;
-            if self.entries[index].is_some_and(|(event_owner, _)| event_owner == owner) {
-                return self.remove_at(offset).map(|(_, event)| event);
-            }
-        }
-        None
+        let index = self.entries[..self.length].iter()
+            .position(|e| e.is_some_and(|e| e.owner == owner))?;
+        self.remove_at(index).map(|e| e.event)
     }
 
     pub(super) fn clear(&mut self) {
-        self.entries = [None; EVENT_CAPACITY];
-        self.head = 0;
         self.length = 0;
     }
 
     pub(super) fn remove_owner(&mut self, owner: u64) {
-        let mut retained = [None; EVENT_CAPACITY];
-        let mut retained_length = 0;
-        for offset in 0..self.length {
-            let index = (self.head + offset) % EVENT_CAPACITY;
-            if let Some(event) = self.entries[index]
-                && event.0 != owner
-            {
-                retained[retained_length] = Some(event);
-                retained_length += 1;
+        let mut kept = 0;
+        for i in 0..self.length {
+            if self.entries[i].is_some_and(|e| e.owner != owner) {
+                self.entries[kept] = self.entries[i];
+                kept += 1;
             }
         }
-        self.entries = retained;
-        self.head = 0;
-        self.length = retained_length;
+        self.length = kept;
     }
 }
 
@@ -162,6 +141,7 @@ pub(super) enum DockAction {
     Info,
     Calculator,
     Files,
+    Settings,
 }
 
 fn point_in_rect(x: i32, y: i32, rect: (usize, usize, usize, usize)) -> bool {
@@ -195,6 +175,7 @@ fn dock_action_for_index(index: usize) -> Option<DockAction> {
         2 => Some(DockAction::Info),
         3 => Some(DockAction::Calculator),
         4 => Some(DockAction::Files),
+        5 => Some(DockAction::Settings),
         _ => None,
     }
 }
@@ -206,6 +187,7 @@ pub(super) fn dock_index_for_action(action: DockAction) -> usize {
         DockAction::Info => 2,
         DockAction::Calculator => 3,
         DockAction::Files => 4,
+        DockAction::Settings => 5,
     }
 }
 
@@ -222,6 +204,7 @@ pub(super) fn dock_action_at(
         DockAction::Info,
         DockAction::Calculator,
         DockAction::Files,
+        DockAction::Settings,
     ]
     .into_iter()
     .enumerate()
@@ -231,6 +214,11 @@ pub(super) fn dock_action_at(
 }
 
 fn local_mouse_coordinates(gui: &GuiState, owner: u64, x: i32, y: i32) -> (i32, i32) {
+    if let Some(window) = gui.windows.iter().find(|w|
+        Some(w.id) == gui.pointer_capture && w.owner == owner)
+    {
+        return (x.saturating_sub(window.x as i32), y.saturating_sub(window.y as i32));
+    }
     let window_at_pointer = gui
         .z_order
         .iter()
@@ -259,6 +247,9 @@ fn local_mouse_coordinates(gui: &GuiState, owner: u64, x: i32, y: i32) -> (i32, 
 }
 
 fn pointer_event_owner(gui: &GuiState, hit_slot: Option<usize>, wheel_delta: i32) -> u64 {
+    if let Some(window) = gui.windows.iter().find(|w| Some(w.id) == gui.pointer_capture) {
+        return window.owner;
+    }
     if wheel_delta != 0
         && let Some(slot) = hit_slot
     {
@@ -287,7 +278,7 @@ fn enqueue_pointer_events(
     wheel_delta: i32,
 ) {
     let (event_x, event_y) = local_mouse_coordinates(gui, owner, x, y);
-    gui.push_event(
+    gui.event_queue.insert(
         owner,
         GuiEvent::Mouse {
             x: event_x,
@@ -295,6 +286,7 @@ fn enqueue_pointer_events(
             buttons,
             wheel_delta,
         },
+        buttons != previous_buttons,
     );
     for button in [1, 2, 4] {
         if buttons & !previous_buttons & button != 0 {
@@ -310,10 +302,25 @@ fn enqueue_pointer_events(
     }
 }
 
-pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
-    if super::lockscreen::handle_mouse(x, y, buttons) {
-        return;
+// The app ABI represents cancellation as a final button-up at the last
+// captured coordinates. Do not send a click or retarget the remainder.
+pub(super) fn cancel_capture(gui: &mut GuiState) {
+    if let Some(id) = gui.pointer_capture {
+        if let Some(owner) = gui.windows.iter().find(|w| w.id == id).map(|w| w.owner) {
+            let (x, y) = gui.cursor;
+            enqueue_pointer_events(gui, owner, x, y, 0, gui.mouse_buttons, 0);
+        }
+        gui.pointer_capture = None;
     }
+}
+
+// Return whether a task waiting for input may need waking. Captured title-bar
+// motion only queues a desktop frame, which the GUI service already polls.
+pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) -> bool {
+    if super::lockscreen::handle_mouse(x, y, buttons) {
+        return true;
+    }
+    let captured_motion;
     let (old_cursor, focus_changed, geometry_damage, effective_wheel_delta);
     let mut drag_ended = false;
     let mut scroll_owner = None;
@@ -327,11 +334,13 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
     {
         let mut gui = state().lock();
         if !gui.active {
-            return;
+            return false;
         }
         old_cursor = gui.cursor;
         let old_focus = gui.focused;
         let old_buttons = gui.mouse_buttons;
+        captured_motion = gui.dragging.is_some() && buttons == 1 && old_buttons == 1
+            && wheel_delta == 0;
         let screen = framebuffer::dimensions().unwrap_or((1280, 800));
         let dock = bottom_dock_bounds(screen.0, screen.1);
         let launcher_rect = launcher_menu_bounds();
@@ -345,11 +354,15 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             super::window_manager::window_switcher_bounds(&gui, screen.0, screen.1)
                 .is_some_and(|bounds| point_in_rect(x, y, bounds));
         let pointer_in_launcher_menu = gui.launcher_open && point_in_rect(x, y, launcher_rect);
-        let system_layer_pointer = pointer_in_top_bar
+        let captured = gui.pointer_capture;
+        let click_started = captured.is_none() && buttons & 1 != 0 && old_buttons & 1 == 0;
+        let cpu = gui.show_cpu_usage;
+        let volume_pointer = captured.is_none()
+            && gui.volume.pointer(screen.0, false, cpu, (x, y), click_started, buttons & 1 != 0);
+        let system_layer_pointer = volume_pointer || pointer_in_top_bar
             || pointer_in_dock
             || pointer_in_switcher
             || pointer_in_launcher_menu;
-        let click_started = buttons & 1 != 0 && old_buttons & 1 == 0;
         if click_started
             && !pointer_in_launcher_menu
             && gui.launcher_open
@@ -379,7 +392,10 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         if click_started && system_layer_pointer {
             gui.dragging = None;
             gui.resizing = None;
-            if pointer_in_launcher_menu {
+            if volume_pointer {
+                launcher_changed |= core::mem::take(&mut gui.launcher_open);
+                ui_changed |= gui.switcher.take().is_some();
+            } else if pointer_in_launcher_menu {
                 let row = (y as usize).saturating_sub(launcher_rect.1) / LAUNCHER_MENU_ROW_HEIGHT;
                 match row {
                     0 => launch_action = Some(DockAction::Calculator),
@@ -396,6 +412,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     }
                     5 => lock_screen = true,
                     6 => set_password = true,
+                    7 => launch_action = Some(DockAction::Settings),
                     _ => {}
                 }
                 gui.launcher_open = false;
@@ -478,10 +495,6 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                     launch_action = Some(action);
                 }
             }
-        } else if buttons & 1 == 0 {
-            drag_ended = old_buttons & 1 != 0 && gui.dragging.is_some();
-            gui.dragging = None;
-            gui.resizing = None;
         } else if let Some((id, start_x, start_y, start_width, start_height)) = gui.resizing {
             if let Some(window) = gui
                 .windows
@@ -538,18 +551,22 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             }
         }
 
-        let hit_slot = (!system_layer_pointer)
-            .then(|| {
-                gui.z_order.iter().rev().copied().find(|&slot| {
-                    let window = &gui.windows[slot];
-                    window.visible
-                        && x >= window.x as i32
-                        && y >= window.y as i32
-                        && x < window.x.saturating_add(window.width) as i32
-                        && y < window.y.saturating_add(window.height) as i32
-                })
+        // Apply the release sample's coordinates before ending a move or resize.
+        if buttons & 1 == 0 {
+            drag_ended = gui.dragging.take().is_some() || gui.resizing.is_some();
+            gui.resizing = None;
+        }
+        let hit_slot = if let Some(id) = captured {
+            gui.windows.iter().position(|w| w.visible && w.id == id)
+        } else if system_layer_pointer {
+            None
+        } else {
+            gui.z_order.iter().rev().copied().find(|&slot| {
+                let window = &gui.windows[slot];
+                window.visible
+                    && point_in_rect(x, y, (window.x, window.y, window.width, window.height))
             })
-            .flatten();
+        };
         if effective_wheel_delta != 0 {
             if let Some(slot) = hit_slot {
                 let window = &mut gui.windows[slot];
@@ -571,6 +588,11 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             }
         }
 
+        // Test the old bounds. After maximize, the same screen position
+        // can lie inside the client, but this press belongs to the title bar.
+        let title_press = click_started && hit_slot.is_some_and(|slot| {
+            y < gui.windows[slot].y.saturating_add(WINDOW_TITLE_BAR_HEIGHT) as i32
+        });
         if click_started && !system_layer_pointer {
             let hit = hit_slot.map(|slot| gui.windows[slot].id);
             let close_id = hit.and_then(|id| {
@@ -669,8 +691,17 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
         }
         focus_changed = gui.focused != old_focus;
         geometry_damage = damage;
-        let owner = pointer_event_owner(&gui, hit_slot, effective_wheel_delta);
-        if !system_layer_pointer && gui.resizing.is_none() {
+        if old_buttons == 0 && buttons != 0 && !title_press
+            && gui.dragging.is_none() && gui.resizing.is_none()
+        {
+            gui.pointer_capture = hit_slot.map(|slot| gui.windows[slot].id);
+        }
+        // The window manager captured the title press. Sending the held
+        // motion to the app can trigger a second redraw on every drag sample.
+        if gui.pointer_capture.is_some()
+            || (!system_layer_pointer && old_buttons == 0 && buttons == 0 && !drag_ended)
+        {
+            let owner = pointer_event_owner(&gui, hit_slot, effective_wheel_delta);
             enqueue_pointer_events(
                 &mut gui,
                 owner,
@@ -681,7 +712,11 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
                 effective_wheel_delta,
             );
         }
+        if buttons == 0 {
+            gui.pointer_capture = None;
+        }
         let needs_render = gui.cursor != old_cursor
+            || gui.volume.dirty()
             || focus_changed
             || geometry_damage.is_some()
             || drag_ended
@@ -690,6 +725,16 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             || ui_changed
             || launch_action.is_some();
         if needs_render {
+            // Move a hardware cursor at input cadence. Never wait for the
+            // canvas while holding GUI state (the renderer locks in reverse).
+            // Serializing with partial paints keeps their cursor snapshots
+            // from restoring an older position after this update.
+            if gui.cursor != old_cursor && x >= 0 && y >= 0
+                && let Some(_canvas) = super::renderer::CANVAS_LOCK.try_lock()
+                && framebuffer::try_move_pointer(gui.cursor)
+            {
+                gui.displayed_cursor = gui.cursor;
+            }
             queue_pending_gui_frame(
                 &mut gui,
                 focus_changed || launcher_changed || ui_changed,
@@ -721,6 +766,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             DockAction::Info => "/apps/info.app",
             DockAction::Calculator => "/apps/calculator.app",
             DockAction::Files => "/apps/file-explorer.app",
+            DockAction::Settings => "/apps/settings.app",
         };
         match crate::user_program::launch_detached_from_ext2(path) {
             Ok(task) => {
@@ -755,6 +801,7 @@ pub(super) fn push_mouse(x: i32, y: i32, buttons: u8, wheel_delta: i32) {
             }
         }
     }
+    !captured_motion
 }
 
 pub(super) fn toggle_mouse_inverse() -> bool {
@@ -864,6 +911,7 @@ mod tests {
                 gui.displayed_cursor,
                 gui.pending_full_redraw,
                 gui.event_queue,
+                gui.pointer_capture.take(),
                 gui.needs_frame
                     .swap(false, core::sync::atomic::Ordering::AcqRel),
             );
@@ -877,6 +925,12 @@ mod tests {
             saved
         };
 
+        // A busy renderer must leave the latest movement queued and return
+        // without blocking the input task or moving the displayed cursor.
+        let canvas = super::super::renderer::CANVAS_LOCK.lock();
+        push_mouse(50, 60, 0, 0);
+        assert_eq!(state().lock().displayed_cursor, (10, 20));
+        drop(canvas);
         push_mouse(-50, -60, 0, 0);
         push_mouse(-40, -30, 0, 0);
 
@@ -897,8 +951,9 @@ mod tests {
             gui.displayed_cursor = saved.5;
             gui.pending_full_redraw = saved.6;
             gui.event_queue = saved.7;
+            gui.pointer_capture = saved.8;
             gui.needs_frame
-                .store(saved.8, core::sync::atomic::Ordering::Release);
+                .store(saved.9, core::sync::atomic::Ordering::Release);
         }
     }
 
@@ -919,6 +974,7 @@ mod tests {
                 gui.displayed_cursor,
                 gui.pending_full_redraw,
                 gui.event_queue,
+                gui.pointer_capture.take(),
                 gui.needs_frame
                     .swap(false, core::sync::atomic::Ordering::AcqRel),
             );
@@ -946,7 +1002,8 @@ mod tests {
             saved
         };
 
-        push_mouse(120, 130, 1, 0);
+        // The launcher covers the left part of the window's title bar.
+        push_mouse(230, 130, 1, 0);
 
         {
             let gui = state().lock();
@@ -954,16 +1011,65 @@ mod tests {
             assert!(gui.pending_full_redraw);
             assert!(gui.needs_frame.load(core::sync::atomic::Ordering::Acquire));
         }
-        push_mouse(120, 130, 0, 0);
+        assert!(!push_mouse(240, 135, 1, 0));
+        {
+            let gui = state().lock();
+            assert_eq!((gui.windows[0].x, gui.windows[0].y), (110, 105));
+        }
+        push_mouse(230, 130, 1, 0);
+        assert!(push_mouse(230, 130, 0, 0));
+        assert_eq!(state().lock().pop_event(7), None);
         push_mouse(338, 278, 1, 0);
         push_mouse(358, 288, 1, 0);
         push_mouse(368, 298, 1, 0);
+        push_mouse(370, 300, 0, 0);
         {
             let mut gui = state().lock();
             assert_eq!(gui.pop_event(7), Some(GuiEvent::Resized {
-                width: 270,
-                height: 200,
+                width: 272,
+                height: 202,
             }));
+            assert_eq!(gui.pop_event(7), None);
+        }
+
+        // Client capture must survive leaving the window, crossing another
+        // window of the same app, a focus change and release on a system bar.
+        push_mouse(140, 180, 1, 0);
+        {
+            let mut gui = state().lock();
+            assert_eq!(gui.pointer_capture, Some(42));
+            assert!(matches!(gui.pop_event(7), Some(GuiEvent::Mouse { buttons: 1, .. })));
+            assert!(matches!(gui.pop_event(7), Some(GuiEvent::Click { .. })));
+            let other = &mut gui.windows[1];
+            other.id = 43;
+            other.owner = 7;
+            other.x = 400;
+            other.y = 100;
+            other.width = 200;
+            other.height = 200;
+            other.visible = true;
+            gui.focused = Some(43);
+        }
+        push_mouse(440, 190, 1, 0);
+        {
+            let mut gui = state().lock();
+            assert_eq!(gui.pop_event(7), Some(GuiEvent::Mouse {
+                x: 340, y: 90, buttons: 1, wheel_delta: 0,
+            }));
+            gui.windows[1].owner = 8;
+        }
+        push_mouse(55, 10, 1, 0);
+        push_mouse(60, 12, 0, 0);
+        {
+            let mut gui = state().lock();
+            assert_eq!(gui.pop_event(7), Some(GuiEvent::Mouse {
+                x: -45, y: -90, buttons: 1, wheel_delta: 0,
+            }));
+            assert_eq!(gui.pop_event(7), Some(GuiEvent::Mouse {
+                x: -40, y: -88, buttons: 0, wheel_delta: 0,
+            }));
+            assert_eq!(gui.pop_event(8), None);
+            assert_eq!(gui.pointer_capture, None);
 
             gui.active = saved.0;
             gui.windows = saved.1;
@@ -977,9 +1083,59 @@ mod tests {
             gui.displayed_cursor = saved.9;
             gui.pending_full_redraw = saved.10;
             gui.event_queue = saved.11;
+            gui.pointer_capture = saved.12;
             gui.needs_frame
-                .store(saved.12, core::sync::atomic::Ordering::Release);
+                .store(saved.13, core::sync::atomic::Ordering::Release);
         }
+    }
+
+    #[test_case]
+    fn full_queue_and_continuous_resize_preserve_down_last_move_and_up() {
+        let mut gui = GuiState::new();
+        gui.windows[0].visible = true;
+        gui.windows[0].owner = 7;
+        for i in 0..EVENT_CAPACITY {
+            gui.push_event(9, GuiEvent::Key(i as u8));
+        }
+        enqueue_pointer_events(&mut gui, 7, 10, 0, 1, 0, 0);
+        for x in 11..=500 {
+            enqueue_pointer_events(&mut gui, 7, x, 0, 1, 1, 0);
+        }
+        enqueue_pointer_events(&mut gui, 7, 501, 0, 0, 1, 0);
+        for expected in [
+            GuiEvent::Mouse { x: 10, y: 0, buttons: 1, wheel_delta: 0 },
+            GuiEvent::Click { x: 10, y: 0, button: 1 },
+            GuiEvent::Mouse { x: 500, y: 0, buttons: 1, wheel_delta: 0 },
+            GuiEvent::Mouse { x: 501, y: 0, buttons: 0, wheel_delta: 0 },
+        ] {
+            gui.windows[0].notify_resize();
+            assert!(matches!(gui.pop_event(7), Some(GuiEvent::Resized { .. })));
+            gui.windows[0].notify_resize();
+            assert_eq!(gui.pop_event(7), Some(expected));
+        }
+        for i in 0..EVENT_CAPACITY {
+            assert_eq!(gui.pop_event(9), Some(GuiEvent::Key(i as u8)));
+        }
+    }
+
+    #[test_case]
+    fn cancel_capture_sends_one_release_that_hover_cannot_replace() {
+        let mut gui = GuiState::new();
+        gui.windows[0].id = 12;
+        gui.windows[0].owner = 3;
+        gui.windows[0].visible = true;
+        gui.windows[0].x = 100;
+        gui.pointer_capture = Some(12);
+        gui.cursor = (95, 10);
+        gui.mouse_buttons = 1;
+        cancel_capture(&mut gui);
+        cancel_capture(&mut gui);
+        enqueue_pointer_events(&mut gui, 3, 300, 90, 0, 0, 0);
+        assert_eq!(gui.pop_event(3), Some(GuiEvent::Mouse {
+            x: -5, y: 10, buttons: 0, wheel_delta: 0,
+        }));
+        assert!(matches!(gui.pop_event(3), Some(GuiEvent::Mouse { y: 90, .. })));
+        assert_eq!(gui.pop_event(3), None);
     }
 
     #[test_case]

@@ -4,6 +4,40 @@ LeafOS ALPHA is a 64-bit kernel-first operating system project built as a minima
 
 The project is intentionally small, direct, and architecture-aware. At this stage, the goal is less about shiny user-facing features and more about building a sound foundation: a boot path, a usable kernel model, interrupt handling, framebuffer output, and a clear mental model of how the OS starts.
 
+## Lock screen
+
+On the first graphical boot, create a nonempty password of up to 32 printable
+ASCII characters. Press Enter to save it and start the desktop. Use **Win+L**
+to lock and **Set Password** in the launcher to change it. Esc, Ctrl+C and
+60 seconds of idle time clear typed input. Failed guesses delay retries
+by 1, 2, 4, 8, 16 and then 32 seconds. Restarting resets the delay.
+
+The shell and apps require a graphical login. Headless boot, unreadable
+credentials and unavailable ext2 storage block the session. Use
+`build-release.ps1 -PreserveExt2` to reuse the existing data image.
+Deleting the record or rebuilding the disk permits new enrollment. The
+screen lock provides no disk encryption or protection against offline edits.
+
+### Password record v1
+
+The single local account uses a 76-byte record in `/etc/lock.password`.
+After the eight bytes `LeafA2id`, five little-endian u32 fields store format
+version 1, Argon2id version 19, memory cost 19456 KiB, time cost 2 and
+parallelism 1. A 16-byte salt and a 32-byte tag follow. The kernel checks
+all fields before allocating. Previous `LeafA2i1` records upgrade after
+successful verification. A previously disabled password requires setup.
+
+Enrollment, password changes and the first verified login per boot use
+a fresh RDSEED or RDRAND salt. Login verifies the previous tag first,
+then reuses the same memory budget to hash again and persist the new
+record. This requires writable ext2 and hardware randomness at boot.
+
+One native Windows release run on an Intel Core i5-14400F took 25.47 ms
+to hash and 24.83 ms to verify, including workspace allocation and wiping,
+excluding disk I/O. The i3-7020U has not been measured. For on-device
+timings, boot with an existing password and capture both `[AUTH] Argon2id`
+serial lines. Each 100 Hz tick represents 10 ms.
+
 ## Filesystem layout
 
 The shell searches `/apps`. User documents, examples and media live in
@@ -160,19 +194,43 @@ If the advertised server differs from the active one, `ip` shows both.
 ```sh
 set dns 1.1.1.1
 ping example.com 2
-fetch http://example.com/ -o example.html
+fetch https://example.com/ -o example.html
+fetch --quiet https://example.com/image.jpg -o image.jpg
+fetch --resume https://example.com/image.jpg -o image.jpg
 set dns dhcp
 ```
 
-Without `-o`, `fetch` prints the final response including HTTP headers. Use
+Without `-o`, `fetch` prints the final headers and displays text. It suppresses
+binary and redirect bodies. Use
 `-o file` before or after the URL to save just the binary body on ext2.
-Bare filenames go to `/home/user/Downloads`. Use `./file` for the working directory. Downloads support
-Content-Length, chunked and close-delimited responses. The app stages data
-in `/var/tmp` and renames it over the destination
-after a successful transfer. A forced exit can leave a `.fetch-*` file.
-Both modes follow up to five HTTP 301 or 302 redirects, including relative
-locations. Only plain HTTP is supported. A redirect to HTTPS, a missing
+File downloads show receiving and verification progress on stderr, followed by
+the saved path, byte count, elapsed time and average speed. Use `--quiet` to
+hide progress and the summary. Errors remain visible.
+Bare filenames go to `/home/user/Downloads`. Use `./file` for the working
+directory. A verified download replaces the destination by rename.
+
+After a timeout, connection reset or short read, retry with `--resume` and
+the same URL and `-o` path. `fetch` saves progress in `file.part` and
+`file.meta` beside the destination. The metadata includes the final URL
+and its query string, the strong ETag and Last-Modified when available,
+the expected size, saved byte count and CRC32. Only a strong ETag enables
+range requests. A weak ETag or Last-Modified alone requires a fresh download.
+HTTP 200, a missing or changed validator, or a mismatched range restarts
+the download from zero. Disk write or verification errors trigger cleanup
+of both files. The destination stays intact until verification succeeds.
+Downloads without a validator use `/var/tmp` for staging. A forced exit
+can leave a `.fetch-*` file there.
+Both modes follow up to five 301, 302, 303, 307 or 308 redirects, including
+relative locations and upgrades to HTTPS. A downgrade to HTTP, a missing
 Location or a sixth redirect stops the transfer and preserves the destination.
+
+HTTPS uses TLS 1.2 or 1.3 and verifies the server certificate against the URL
+host and the guest UTC clock. It requires RDRAND for entropy. When starting
+QEMU manually, expose it with `-cpu qemu64,+rdrand`. On the first build,
+`tools/build-interactive-apps.ps1` uses Git to download the pinned Mbed TLS
+3.6.8 C sources into `build/mbedtls`. Clang and `ar` build the client library.
+The build embeds the Mozilla root certificates bundled with Node.js. Rebuild
+the app with an updated Node.js installation to refresh the trust store.
 
 ### QEMU
 
@@ -230,6 +288,18 @@ The guest checks that UID 1000 gets `EPERM` for protected writes, verifies
 both DNS controls and checks `/var/tmp` for leftover staging files.
 The guest checks binary contents and verifies that a short transfer, a 404,
 conflicting headers and failed redirects leave the previous file intact.
+The resume test interrupts a response after 70,001 bytes and checks the
+requested range, final contents and cleanup over HTTP and optionally HTTPS.
+
+For HTTPS tests, also set `LEAFOS_TEST_HTTPS=1` in the fixture and build
+environments. Start the fixture from the repository root before building.
+It uses OpenSSL 3 (set `OPENSSL` to the executable path if needed) to create a
+one-day localhost test certificate for `leafos.test`. Only the test initrd's
+`apps/fetch-test.app` trusts the generated CA. The regular app must reject it.
+Keep the fixture running through the test, as restarting it changes the CA.
+To time a large HTTPS download and check every byte, also set
+`LEAFOS_TEST_FETCH_LARGE=1` when building the test kernel and running the
+UEFI tests. This uses an 8 MiB test disk for a 3 MiB plus 17 byte response.
 
 For the optional LAN test, run `node tests/fixtures/fetch.js <host-ipv4>`
 from the repository root with Node 22 or newer. This also serves a generated

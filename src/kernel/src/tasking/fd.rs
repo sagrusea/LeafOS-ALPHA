@@ -18,6 +18,7 @@ const PIPE_CAPACITY: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenError {
+    NoSpace,
     InvalidFlags,
     InvalidPath,
     NotFound,
@@ -35,11 +36,13 @@ pub enum SeekError {
 pub enum ReadError {
     Invalid,
     WouldBlock,
+    ConnectionReset,
     Io,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteError {
+    NoSpace,
     Invalid,
     WouldBlock,
     BrokenPipe,
@@ -261,6 +264,7 @@ pub fn open(path: &str, flags: u64) -> Result<FileDescriptor, OpenError> {
             if writable && flags & O_TRUNC != 0 {
                 crate::fs::ext2::write_file(path, &[]).map_err(|error| match error {
                     crate::fs::ext2::Ext2Error::PermissionDenied => OpenError::PermissionDenied,
+                    crate::fs::ext2::Ext2Error::NoSpace => OpenError::NoSpace,
                     _ => OpenError::Io,
                 })?;
             }
@@ -272,6 +276,7 @@ pub fn open(path: &str, flags: u64) -> Result<FileDescriptor, OpenError> {
             }
             crate::fs::ext2::write_file(path, &[]).map_err(|error| match error {
                 crate::fs::ext2::Ext2Error::NotFound => OpenError::NotFound,
+                crate::fs::ext2::Ext2Error::NoSpace => OpenError::NoSpace,
                 crate::fs::ext2::Ext2Error::PermissionDenied => OpenError::PermissionDenied,
                 _ => OpenError::Io,
             })?;
@@ -408,6 +413,7 @@ pub fn read(descriptor: &FileDescriptor, output: &mut [u8]) -> Result<usize, Rea
     match descriptor {
         FileDescriptor::Socket(socket) => socket.read(output).map_err(|error| match error {
             crate::net::Error::WouldBlock => ReadError::WouldBlock,
+            crate::net::Error::BrokenPipe => ReadError::ConnectionReset,
             crate::net::Error::Invalid => ReadError::Invalid,
             _ => ReadError::Io,
         }),
@@ -485,6 +491,13 @@ pub(crate) fn write_with_owner(
     write_inner(descriptor, input, Some(owner))
 }
 
+fn file_write_error(error: crate::fs::ext2::Ext2Error) -> WriteError {
+    match error {
+        crate::fs::ext2::Ext2Error::NoSpace => WriteError::NoSpace,
+        _ => WriteError::Io,
+    }
+}
+
 fn write_inner(
     descriptor: &FileDescriptor,
     input: &[u8],
@@ -531,7 +544,7 @@ fn write_inner(
             file.contents.extend_from_slice(input);
             let path =
                 core::str::from_utf8(&file.path[..file.path_len]).map_err(|_| WriteError::Io)?;
-            crate::fs::ext2::write_file(path, &file.contents).map_err(|_| WriteError::Io)?;
+            crate::fs::ext2::write_file(path, &file.contents).map_err(file_write_error)?;
             Ok(input.len())
         }
         FileDescriptor::File(file) => {
@@ -545,7 +558,7 @@ fn write_inner(
                 .ok_or(WriteError::Io)?;
             if start != 0
                 && crate::fs::ext2::try_append_blocks(path, start, input)
-                    .map_err(|_| WriteError::Io)?
+                    .map_err(file_write_error)?
             {
                 file.offset = end;
                 return Ok(input.len());
@@ -559,7 +572,7 @@ fn write_inner(
             } else {
                 contents[start..end as usize].copy_from_slice(input);
             }
-            crate::fs::ext2::write_file(path, &contents).map_err(|_| WriteError::Io)?;
+            crate::fs::ext2::write_file(path, &contents).map_err(file_write_error)?;
             file.offset = end;
             Ok(input.len())
         }

@@ -5,13 +5,13 @@ use super::{
     *,
 };
 
-const NAMES: [&str; 5] = ["Terminal", "Text Editor", "Info", "Calculator", "Files"];
+const NAMES: [&str; DOCK_APPS] = ["Terminal", "Text Editor", "Info", "Calculator", "Files", "Settings"];
 const TIP: usize = 36;
 
 pub(super) struct DockLayer {
     pub(super) bounds: Rect,
     pub(super) surface: Surface,
-    apps: [DockAppSummary; 5],
+    apps: [DockAppSummary; DOCK_APPS],
     hover: Option<usize>,
 }
 
@@ -194,6 +194,14 @@ fn icon(s: &mut Surface, i: usize, x: usize, y: usize) {
                         if a == 24 { (255, 214, 129) } else { ink },
                     );
                 }
+            }
+        }
+        5 => {
+            s.rounded(shape(1, 1, 34, 34), 10, (107, 218, 198));
+            for (row, knob) in [(10, 14), (18, 23), (26, 13)] {
+                s.rounded(shape(7, row - 1, 22, 2), 1, ink);
+                s.rounded(shape(knob - 4, row - 4, 8, 8), 4, ink);
+                s.rounded(shape(knob - 2, row - 2, 4, 4), 2, TEXT);
             }
         }
         _ => {

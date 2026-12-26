@@ -210,11 +210,16 @@ fn rescue_cat(owner: u64, has_gui: bool, path: &str) {
 }
 
 fn rescue_memory(owner: u64, has_gui: bool) {
-    let text = format!(
+    let mut text = format!(
         "uptime: {} ticks\nheap mapped: {} bytes\n",
         crate::timer::ticks(),
         crate::mm::heap::mapped_bytes()
     );
+    if let Ok((total, free)) = crate::mm::with_manager(|m| m.ram_bytes()) {
+        use core::fmt::Write;
+        let used = total.saturating_sub(free);
+        let _ = writeln!(text, "RAM used: {} / {} KiB", used / 1024, total / 1024);
+    }
     rescue_write(owner, has_gui, text.as_bytes());
 }
 

@@ -1206,6 +1206,8 @@ pub enum SchedulerError {
     FileNotFound,
     WouldBlock,
     BrokenPipe,
+    ConnectionReset,
+    NoSpace,
     Io,
     NoChild,
     ChildRunning,
@@ -1640,6 +1642,10 @@ pub fn spawn_user_with_name_and_arguments_and_env_and_fds(
     user_stack_size: usize,
 ) -> Result<TaskId, SchedulerError> {
     let mut address_space = Some(address_space);
+    if crate::gui::lockscreen::is_locked() {
+        destroy_unspawned_address_space(&mut address_space)?;
+        return Err(SchedulerError::PermissionDenied);
+    }
     let context = match UserContext::for_address_space_with_arguments_and_env(
         address_space.as_ref().expect("user address space missing"),
         entry,
@@ -2744,6 +2750,7 @@ pub fn read_current_fd(fd_number: usize, output: &mut [u8]) -> Result<usize, Sch
     fd::read(descriptor, output).map_err(|error| match error {
         fd::ReadError::Invalid => SchedulerError::InvalidFd,
         fd::ReadError::WouldBlock => SchedulerError::WouldBlock,
+        fd::ReadError::ConnectionReset => SchedulerError::ConnectionReset,
         fd::ReadError::Io => SchedulerError::Io,
     })
 }
@@ -2768,6 +2775,7 @@ pub fn write_current_fd(fd_number: usize, input: &[u8]) -> Result<usize, Schedul
         fd::WriteError::WouldBlock => SchedulerError::WouldBlock,
         fd::WriteError::BrokenPipe => SchedulerError::BrokenPipe,
         fd::WriteError::Io => SchedulerError::Io,
+        fd::WriteError::NoSpace => SchedulerError::NoSpace,
     })
 }
 
@@ -2810,6 +2818,7 @@ pub fn open_file_read_for_current(path: &str) -> Result<usize, SchedulerError> {
         fd::OpenError::NotFound => SchedulerError::FileNotFound,
         fd::OpenError::PermissionDenied => SchedulerError::PermissionDenied,
         fd::OpenError::Io => SchedulerError::Io,
+        fd::OpenError::NoSpace => SchedulerError::NoSpace,
     })?;
     let mut scheduler = current_runqueue().lock();
     let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
@@ -2846,6 +2855,7 @@ pub fn open_file_for_current(path: &str, flags: u64) -> Result<usize, SchedulerE
         fd::OpenError::NotFound => SchedulerError::FileNotFound,
         fd::OpenError::PermissionDenied => SchedulerError::PermissionDenied,
         fd::OpenError::Io => SchedulerError::Io,
+        fd::OpenError::NoSpace => SchedulerError::NoSpace,
     })?;
     let mut scheduler = current_runqueue().lock();
     let current = running_task_index(&scheduler).ok_or(SchedulerError::NotStarted)?;
@@ -3002,6 +3012,15 @@ pub fn set_current_cwd(path: &str) -> Result<(), SchedulerError> {
     task.cwd[..bytes.len()].copy_from_slice(bytes);
     task.cwd_len = bytes.len();
     Ok(())
+}
+
+pub(crate) fn current_fd_is_writable_file(number: usize) -> bool {
+    let scheduler = current_runqueue().lock();
+    let descriptor = running_task_index(&scheduler)
+        .and_then(|i| scheduler.tasks[i].as_ref())
+        .and_then(|task| task.fds.get(number))
+        .and_then(Option::as_ref);
+    matches!(descriptor, Some(FileDescriptor::File(_)))
 }
 
 pub(crate) fn current_socket(number: usize) -> Option<alloc::sync::Arc<crate::net::Socket>> {

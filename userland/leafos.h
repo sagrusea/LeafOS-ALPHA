@@ -73,6 +73,12 @@ typedef long long leafos_result_t;
 #define LEAFOS_SYS_NET_CONFIG 61
 #define LEAFOS_SYS_RESOLVE 62
 #define LEAFOS_SYS_DNS_SERVER 63
+#define LEAFOS_SYS_PERF_SAMPLE 64
+#define LEAFOS_SYS_CLIPBOARD_SET 65
+#define LEAFOS_SYS_CLIPBOARD_GET 66
+#define LEAFOS_SYS_CLIPBOARD_GET_VERSIONED 67
+#define LEAFOS_CLIPBOARD_TEXT_PLAIN 1 /* text/plain;charset=utf-8 */
+#define LEAFOS_CLIPBOARD_MAX_BYTES 16384
 #define LEAFOS_AF_INET 2
 #define LEAFOS_SOCK_STREAM 1
 #define LEAFOS_IPPROTO_TCP 6
@@ -87,6 +93,7 @@ typedef long long leafos_result_t;
 #define LEAFOS_CLOCK_MONOTONIC 1
 
 #define LEAFOS_MAX_SYSCALL_BUFFER 4096
+#define LEAFOS_MAX_FILE_WRITE (64 * 1024)
 #define LEAFOS_MAX_SYSCALL_PATH 255
 #define LEAFOS_TICKS_PER_SECOND 100
 #define LEAFOS_MAX_SYSCALL_SLEEP_TICKS 360000
@@ -96,13 +103,17 @@ typedef long long leafos_result_t;
 #define LEAFOS_GUI_CENTER ((leafos_size_t)-1)
 #define LEAFOS_MAX_SLEEP_SECONDS \
     (LEAFOS_MAX_SYSCALL_SLEEP_TICKS / LEAFOS_TICKS_PER_SECOND)
-#define LEAFOS_KERNEL_VERSION "0.5.0"
+#define LEAFOS_SYS_WALLPAPER 68
+#define LEAFOS_SYS_SPAWN_DETACHED 69
 #define LEAFOS_SHELL_VERSION "Ring 3 userland"
 #define LEAFOS_GUI_EVENT_KEY 1
 #define LEAFOS_GUI_EVENT_MOUSE 2
 #define LEAFOS_GUI_EVENT_CLOSED 3
 #define LEAFOS_GUI_EVENT_CLICK 4
 #define LEAFOS_GUI_EVENT_RESIZED 5
+#define LEAFOS_KEY_CTRL_SHIFT_C 0x89
+#define LEAFOS_KEY_CTRL_SHIFT_V 0x8a
+#define LEAFOS_KEY_CTRL_SHIFT_X 0x8b
 #define LEAFOS_MOUSE_BUTTON_LEFT 1
 #define LEAFOS_MOUSE_BUTTON_RIGHT 2
 #define LEAFOS_MOUSE_BUTTON_MIDDLE 4
@@ -170,10 +181,12 @@ typedef struct {
 #define LEAFOS_EPERM (-1LL)
 #define LEAFOS_E2BIG (-7LL)
 #define LEAFOS_EIO (-5LL)
+#define LEAFOS_ENOSPC (-28LL)
 #define LEAFOS_EPIPE (-32LL)
 #define LEAFOS_ENFILE (-23LL)
 #define LEAFOS_EADDRINUSE (-98LL)
 #define LEAFOS_ENETDOWN (-100LL)
+#define LEAFOS_ECONNRESET (-104LL)
 #define LEAFOS_ETIMEDOUT (-110LL)
 #define LEAFOS_ECONNREFUSED (-111LL)
 #define LEAFOS_EHOSTUNREACH (-113LL)
@@ -211,7 +224,20 @@ typedef struct {
     leafos_u64 max_task_count;
     leafos_u64 cpu_count;
     leafos_u64 battery;
+    leafos_u64 ram_total_bytes;
+    leafos_u64 ram_free_bytes;
 } leafos_sysinfo_t;
+
+typedef struct {
+    leafos_sysinfo_t info;
+    char kernel_version[32];
+} leafos_system_report_t;
+
+/* Query (0), select preset (1..4), or use an image file (5).
+ * Changes return 0 when saved, 1 for session only, or a negative error. */
+leafos_result_t leafos_wallpaper(leafos_u64 mode, const char *path, leafos_size_t length);
+leafos_result_t leafos_spawn_detached(const char *path, leafos_size_t length,
+                                      const char *const *args, leafos_size_t count);
 
 #define LEAFOS_BATTERY_PRESENT 1ULL
 #define LEAFOS_BATTERY_DISCHARGING 2ULL
@@ -313,6 +339,36 @@ static inline leafos_result_t leafos_sleep_seconds(leafos_u64 seconds) {
 leafos_result_t leafos_write(const void *buffer, leafos_size_t length);
 /* 48 kHz signed 16-bit stereo PCM. Zero return means retry, zero length stops playback. */
 leafos_result_t leafos_audio_write(const void *buffer, leafos_size_t length);
+typedef struct {
+    leafos_u64 tsc, tsc_hz, cpu, base_mhz, aperf, mperf, flags, outputs, output_tsc, hda_wall;
+} leafos_perf_sample_t;
+#define LEAFOS_PERF_GOP_WC 1
+#define LEAFOS_PERF_HWP_SUPPORTED 2
+#define LEAFOS_PERF_HWP_ENABLED 4
+#define LEAFOS_PERF_APERF 8
+#define LEAFOS_PERF_VIRTIO 16
+#define LEAFOS_PERF_INTEL_FLIP 32
+leafos_result_t leafos_perf_sample(leafos_perf_sample_t *sample, leafos_size_t size);
+
+/* UTF-8 byte spans include embedded NULs. No terminator is added.
+ * SET copies immediately (zero clears with a valid MIME), returning -E2BIG above 16 KiB
+ * or -EINVAL for invalid UTF-8 or an unsupported MIME tag.
+ * GET copies the last same-UID snapshot without consuming it. Zero capacity
+ * queries its size. A short nonzero buffer returns -ERANGE without copying. */
+leafos_result_t leafos_clipboard_set(const void *src, leafos_size_t len, leafos_u64 mime);
+leafos_result_t leafos_clipboard_get(void *dst, leafos_size_t capacity, leafos_u64 mime);
+/* Same GET, also returning a snapshot ID on success and -ERANGE in a separate writable word.
+ * Compare IDs for equality within a boot. Zero means no visible generation. */
+leafos_result_t leafos_clipboard_get_versioned(void *dst, leafos_size_t capacity,
+                                               leafos_u64 mime, leafos_u64 *generation);
+/* SysV AMD64 returns these two words in RAX and RDX. On -ERANGE the
+ * destination is untouched and required gives the full snapshot size. */
+typedef struct {
+    leafos_result_t result;
+    leafos_u64 required;
+} leafos_clipboard_read_t;
+leafos_clipboard_read_t leafos_clipboard_get_sized(void *dst, leafos_size_t capacity,
+                                                  leafos_u64 mime, leafos_u64 *generation);
 leafos_result_t leafos_read(void *buffer, leafos_size_t capacity);
 leafos_result_t leafos_read_file(
     const void *path,
@@ -346,6 +402,16 @@ leafos_result_t leafos_gui_close_window(leafos_u64 window_id);
 /* Begin (1) a replacement layout or publish it (0) on the next compositor frame. */
 leafos_result_t leafos_gui_frame(leafos_u64 window_id, leafos_u64 begin);
 /* Painting the entire client area (0, 40, width, height - 40) resets retained drawing commands. */
+/* Optional high byte of RGB for rectangles (0..16 px radius) or
+ * single-line ASCII text. Zero preserves bitmap text and square corners. */
+#define LEAFOS_GUI_RADIUS(px) ((leafos_u64)(px) << 24)
+#define LEAFOS_GUI_CAPTION (1u << 24)
+#define LEAFOS_GUI_LABEL   (2u << 24)
+#define LEAFOS_GUI_HEADING (3u << 24)
+#define LEAFOS_GUI_MONO    (4u << 24)
+/* One stock symbol per call, rendered at 20 or 60 pixels. */
+#define LEAFOS_GUI_SYMBOL  (5u << 24)
+#define LEAFOS_GUI_SYMBOL_LARGE (6u << 24)
 leafos_result_t leafos_gui_draw_rect(
     leafos_u64 window_id,
     leafos_size_t x,
@@ -438,6 +504,7 @@ static inline const char *leafos_strerror(leafos_result_t err) {
         case LEAFOS_EPERM:     return "Operation not permitted";
         case LEAFOS_ENOENT:    return "No such file or process";
         case LEAFOS_EIO:       return "I/O error";
+        case LEAFOS_ENOSPC:    return "No space left on device";
         case LEAFOS_E2BIG:     return "Argument or path too long";
         case LEAFOS_EAGAIN:    return "Resource temporarily unavailable";
         case LEAFOS_ENOMEM:    return "Not enough memory";
@@ -451,6 +518,7 @@ static inline const char *leafos_strerror(leafos_result_t err) {
         case LEAFOS_EADDRINUSE: return "Address in use";
         case LEAFOS_ENETDOWN:  return "Network unavailable";
         case LEAFOS_ETIMEDOUT: return "Timed out";
+        case LEAFOS_ECONNRESET: return "Connection reset";
         case LEAFOS_ECONNREFUSED: return "Connection refused";
         case LEAFOS_EHOSTUNREACH: return "DNS lookup failed";
         case LEAFOS_ERANGE:    return "Result too large";

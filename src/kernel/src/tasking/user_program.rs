@@ -14,7 +14,7 @@ pub const RAW_PROGRAM_MAX_SIZE: usize = 64 * 1024;
 const APP_MAGIC: &[u8; 8] = b"LEAFAPP\0";
 const APP_VERSION: u16 = 1;
 const APP_HEADER_SIZE: usize = 48;
-const APP_MAX_MEMORY_SIZE: usize = 512 * 1024;
+const APP_MAX_MEMORY_SIZE: usize = 1024 * 1024;
 pub const MAX_PROGRAM_ARGUMENTS: usize = 16;
 pub const MAX_PROGRAM_ARGUMENT_BYTES: usize = 1024;
 pub const MAX_PROGRAM_ENV_VARS: usize = 16;
@@ -595,6 +595,12 @@ fn load_segments(
     let data_end = data_start
         .checked_add(data_mapped_size)
         .ok_or(ProgramError::ImageTooLarge)?;
+    // Large decoder apps need room for nested transform and resampler scratch.
+    let user_stack_size = if memory_size > 512 * 1024 && user_stack_size == USER_STACK_SIZE {
+        256 * 1024
+    } else {
+        user_stack_size
+    };
     // Validate stack size
     if user_stack_size < USER_STACK_SIZE_MIN || user_stack_size > USER_STACK_SIZE_MAX {
         return Err(ProgramError::InvalidArguments);

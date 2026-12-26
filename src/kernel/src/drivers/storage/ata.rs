@@ -90,7 +90,6 @@ fn delay_400ns(alt_status: &mut Port<u8>) {
 fn read_sectors_locked(lba: u32, count: u8, output: &mut [u8]) -> Result<(), AtaError> {
     validate_request(lba, count, output.len())?;
 
-    let mut data = Port::<u16>::new(DATA);
     let mut error = Port::<u8>::new(ERROR_FEATURES);
     let mut sector_count = Port::<u8>::new(SECTOR_COUNT);
     let mut lba_low = Port::<u8>::new(LBA_LOW);
@@ -121,9 +120,18 @@ fn read_sectors_locked(lba: u32, count: u8, output: &mut [u8]) -> Result<(), Ata
         if status & STATUS_DRQ == 0 {
             return Err(AtaError::Device);
         }
-        for word_bytes in sector.chunks_exact_mut(2) {
-            let word = unsafe { data.read() }.to_le_bytes();
-            word_bytes.copy_from_slice(&word);
+        // SAFETY: DRQ is asserted, the channel is locked, and this slice
+        // owns the 512 writable bytes consumed by 256 forward word inputs.
+        // Keep the per-sector status checks even on multi-sector reads.
+        unsafe {
+            core::arch::asm!(
+                "cld",
+                "rep insw",
+                in("dx") DATA,
+                inout("rdi") sector.as_mut_ptr() => _,
+                inout("rcx") 256usize => _,
+                options(nostack),
+            );
         }
     }
 

@@ -387,9 +387,12 @@ mod tests {
     }
 
     #[test_case]
-    fn decodes_ctrl_c_as_interrupt_byte() {
+    fn decodes_editor_control_bytes() {
         let mut keyboard = Keyboard::new();
         keyboard.process_scancode(0x1d);
         assert_eq!(keyboard.process_scancode(0x2e).unwrap().ascii, Some(0x03));
+        assert_eq!(keyboard.process_scancode(0x2d).unwrap().ascii, Some(0x18));
+        assert_eq!(keyboard.process_scancode(0x2f).unwrap().ascii, Some(0x16));
+        assert_eq!(keyboard.process_scancode(0x1e).unwrap().ascii, Some(0x01));
     }
 }

@@ -156,6 +156,13 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
         if keyboard.lock_shortcut(event) {
             drop(keyboard);
             crate::gui::lockscreen::lock_screen();
+        } else if crate::gui::lockscreen::is_visible() {
+            drop(keyboard);
+            if event.state == KeyState::Pressed {
+                if let Some(byte) = event.ascii {
+                    crate::gui::lockscreen::handle_key(byte);
+                }
+            }
         } else if event.state == KeyState::Pressed && event.code == KeyCode::F(12) {
             crate::drivers::gpu::intel::stats::request_dump();
         } else if event.state == KeyState::Pressed && event.code == KeyCode::Tab && keyboard.alt_pressed()
@@ -165,7 +172,13 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStack
             crate::gui::cycle_focus(reverse);
         } else if event.state == KeyState::Pressed {
             if let Some(byte) = event.ascii {
-                if matches!(byte, b'\n' | b'\t' | 0x08 | 0x03 | 0x04 | 0x11 | 0x13 | 0x1b)
+                // GUI Ctrl+A/C/V/X belong to the focused window. The task
+                // interrupted by the keyboard need not own that window.
+                if crate::drivers::input::clipboard_key(byte, keyboard.shift_pressed())
+                    .is_some_and(crate::gui::push_key)
+                {
+                    crate::tasking::scheduler::wake_all_blocked_tasks();
+                } else if matches!(byte, b'\n' | b'\t' | 0x08 | 0x03 | 0x04 | 0x11 | 0x13 | 0x1b)
                     || (0x20..=0x7e).contains(&byte)
                 {
                     if user_task_running && byte == 0x03 {

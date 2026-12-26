@@ -11,6 +11,27 @@ pub mod mouse;
 
 pub const INPUT_CAPACITY: usize = 256;
 
+// Keep shifted clipboard shortcuts distinct from terminal control bytes.
+pub fn clipboard_key(byte: u8, shift: bool) -> Option<u8> {
+    match (byte, shift) {
+        (0x03, true) => Some(0x89),
+        (0x16, true) => Some(0x8a),
+        (0x18, true) => Some(0x8b),
+        (0x01 | 0x03 | 0x16 | 0x18, _) => Some(byte),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test_case]
+fn shifted_clipboard_keys_preserve_interrupt() {
+    assert_eq!(clipboard_key(3, false), Some(3));
+    assert_eq!(clipboard_key(3, true), Some(0x89));
+    assert_eq!(clipboard_key(22, true), Some(0x8a));
+    assert_eq!(clipboard_key(24, true), Some(0x8b));
+    assert_eq!(clipboard_key(b'C', true), None);
+}
+
 #[derive(Clone, Copy)]
 pub struct InputBuffer {
     bytes: [u8; INPUT_CAPACITY],

@@ -863,24 +863,16 @@ impl MemoryManager<'_> {
             {
                 return Ok(false);
             }
-            if let Some(alias_address) = self
-                .mapper
-                .phys_offset()
-                .as_u64()
-                .checked_add(page_address)
-                .and_then(|address| VirtAddr::try_new(address).ok())
-                && alias_address.as_u64() != page_address
-                && self
-                    .mapper
-                    .translate_addr(alias_address)
-                    .is_some_and(|mapped| mapped.as_u64() == page_address)
+            if let Some(alias) = self.framebuffer_alias(page_address)
+                && self.framebuffer_page_entry(alias, page_address).is_none()
             {
                 return Ok(false);
             }
             page_address += PAGE_SIZE;
         }
 
-        if !configure_framebuffer_pat() {
+        // The BSP installs the slot before publishing WC_ACTIVE to APs.
+        if !install_framebuffer_pat() {
             return Ok(false);
         }
 
@@ -888,14 +880,19 @@ impl MemoryManager<'_> {
         let pat_mask = PageTableFlags::from_bits_retain(1 << 7);
         let wc_flags = PageTableFlags::WRITE_THROUGH | PageTableFlags::NO_CACHE | pat_mask;
         let cache_mask = wc_flags;
+        unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
         page_address = start_page;
         while page_address < end_page {
-            let entry = self
-                .framebuffer_page_entry(page_address, page_address)
-                .ok_or(MemoryError::MmioMappingFailed)?;
-            unsafe {
-                let flags = (*entry).flags();
-                (*entry).set_flags((flags & !cache_mask) | wc_flags);
+            let alias = self.framebuffer_alias(page_address);
+            for va in [Some(page_address), alias].into_iter().flatten() {
+                let entry = self
+                    .framebuffer_page_entry(va, page_address)
+                    .ok_or(MemoryError::MmioMappingFailed)?;
+                unsafe {
+                    let flags = (*entry).flags();
+                    (*entry).set_flags((flags & !cache_mask) | wc_flags);
+                    x86_64::instructions::tlb::flush(VirtAddr::new(va));
+                }
             }
             page_address += PAGE_SIZE;
         }
@@ -906,6 +903,13 @@ impl MemoryManager<'_> {
         x86_64::instructions::tlb::flush_all();
         FRAMEBUFFER_WC_ACTIVE.store(true, core::sync::atomic::Ordering::Release);
         Ok(true)
+    }
+
+    fn framebuffer_alias(&self, physical: u64) -> Option<u64> {
+        let alias = self.mapper.phys_offset().as_u64().checked_add(physical)?;
+        let va = VirtAddr::try_new(alias).ok()?;
+        (alias != physical && self.mapper.translate_addr(va)?.as_u64() == physical)
+            .then_some(alias)
     }
 
     fn map_mmio_page(&mut self, physical: u64) -> Result<VirtAddr, MemoryError> {
@@ -1349,9 +1353,14 @@ impl MemoryManager<'_> {
 
 /// Configure PAT on the current CPU before it accesses a WC framebuffer mapping.
 pub fn configure_framebuffer_pat() -> bool {
-    if !FRAMEBUFFER_WC_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
-        return false;
-    }
+    framebuffer_wc_active() && install_framebuffer_pat()
+}
+
+pub fn framebuffer_wc_active() -> bool {
+    FRAMEBUFFER_WC_ACTIVE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+fn install_framebuffer_pat() -> bool {
     let features = core::arch::x86_64::__cpuid(1);
     if features.edx & (1 << 16) == 0 {
         return false;
@@ -1362,12 +1371,13 @@ pub fn configure_framebuffer_pat() -> bool {
     let pat = unsafe { x86::msr::rdmsr(IA32_PAT) };
     if (pat & mask) >> shift != WC_MEMORY_TYPE {
         let updated = (pat & !mask) | (WC_MEMORY_TYPE << shift);
-        unsafe { x86::msr::wrmsr(IA32_PAT, updated) };
         unsafe {
+            core::arch::asm!("wbinvd", options(nostack, preserves_flags));
+            x86::msr::wrmsr(IA32_PAT, updated);
             core::arch::asm!("wbinvd", options(nostack, preserves_flags));
         }
     }
-    true
+    (unsafe { x86::msr::rdmsr(IA32_PAT) } & mask) >> shift == WC_MEMORY_TYPE
 }
 
 /// Returns exclusive access to the active level-4 page table.

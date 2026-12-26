@@ -4,6 +4,11 @@ use super::renderer::queue_pending_gui_frame;
 use super::{backend as framebuffer, state};
 use crate::sync::{Mutex, Once};
 use crate::time::rtc;
+use crate::timer::{TICKS_PER_SECOND, ticks};
+use zeroize::{Zeroize, Zeroizing};
+
+mod password;
+use password::Password;
 
 const PASSWORD_CAPACITY: usize = 32;
 const CARD_WIDTH: usize = 368;
@@ -48,14 +53,36 @@ enum Update {
     FullRedraw,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Work {
+    Idle,
+    Queued,
+    Running,
+    Cancelled,
+    Committing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Account {
+    Unconfigured,
+    Disabled,
+    Protected,
+    Unavailable,
+}
+
 pub struct LockScreenState {
     pub is_locked: bool,
-    pub password: [u8; PASSWORD_CAPACITY],
-    pub password_len: usize,
+    // Keep only enrollment status in the GUI between attempts.
+    account: Account,
+    work: Work,
+    rotate: bool,
+    last_key: u64,
+    retry_at: u64,
+    failures: u8,
     pub input: [u8; PASSWORD_CAPACITY],
     pub input_len: usize,
     pub setting_password: bool,
+    removing: bool,
     pub error_message: [u8; PASSWORD_CAPACITY],
     pub error_len: usize,
     drawn_minute: Option<u64>,
@@ -70,11 +97,16 @@ impl LockScreenState {
     pub const fn new() -> Self {
         Self {
             is_locked: false,
-            password: [0; PASSWORD_CAPACITY],
-            password_len: 0,
+            account: Account::Unconfigured,
+            work: Work::Idle,
+            rotate: false,
+            last_key: 0,
+            retry_at: 0,
+            failures: 0,
             input: [0; PASSWORD_CAPACITY],
             input_len: 0,
             setting_password: false,
+            removing: false,
             error_message: [0; PASSWORD_CAPACITY],
             error_len: 0,
             drawn_minute: None,
@@ -87,11 +119,11 @@ impl LockScreenState {
     }
 
     fn is_visible(&self) -> bool {
-        self.is_locked || self.setting_password
+        self.is_locked || self.setting_password || self.removing
     }
 
     fn clear_input(&mut self) {
-        self.input.fill(0);
+        self.input.zeroize();
         self.input_len = 0;
     }
 
@@ -100,32 +132,58 @@ impl LockScreenState {
         self.error_len = 0;
     }
 
-    fn set_error(&mut self) {
-        const MESSAGE: &[u8] = b"Incorrect password";
-        self.error_message.fill(0);
-        self.error_message[..MESSAGE.len()].copy_from_slice(MESSAGE);
-        self.error_len = MESSAGE.len();
+    fn set_error(&mut self, message: &[u8]) {
+        self.error_message[..message.len()].copy_from_slice(message);
+        self.error_len = message.len();
+        self.drawn_error_len = None;
     }
 
-    fn submit_password(&mut self) -> Update {
-        if self.input[..self.input_len] == self.password[..self.password_len] {
-            self.is_locked = false;
-            self.clear_input();
-            self.clear_error();
-            Update::FullRedraw
-        } else {
-            self.clear_input();
-            self.set_error();
-            Update::Redraw
-        }
-    }
-
-    fn save_password(&mut self) -> Update {
-        self.password.fill(0);
-        self.password[..self.input_len].copy_from_slice(&self.input[..self.input_len]);
-        self.password_len = self.input_len;
-        self.setting_password = false;
+    fn cancel(&mut self) -> Update {
         self.clear_input();
+        self.clear_error();
+        match self.work {
+            Work::Running | Work::Cancelled => self.work = Work::Cancelled,
+            Work::Committing => return Update::Consumed,
+            _ => self.work = Work::Idle,
+        }
+        self.removing = false;
+        // A new installation cannot cancel its way into the desktop.
+        self.setting_password = self.account == Account::Unconfigured;
+        Update::FullRedraw
+    }
+
+    fn expire(&mut self, now: u64) -> bool {
+        if self.input_len > 0 && now.saturating_sub(self.last_key) >= 60 * TICKS_PER_SECOND {
+            self.cancel();
+            return true;
+        }
+        false
+    }
+
+    fn failed(&mut self, now: u64) {
+        let delay = 1u64 << self.failures.min(5);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = now.saturating_add(delay * TICKS_PER_SECOND);
+    }
+
+    fn submit(&mut self) -> Update {
+        if self.work != Work::Idle || self.account == Account::Unavailable {
+            return Update::Consumed;
+        }
+        let now = ticks();
+        if self.expire(now) {
+            return Update::FullRedraw;
+        }
+        if now < self.retry_at {
+            self.clear_input();
+            self.set_error(b"Please wait before retrying");
+            return Update::Redraw;
+        }
+        if self.input_len == 0 {
+            self.set_error(b"Enter a password");
+            return Update::Redraw;
+        }
+        self.work = Work::Queued;
         self.clear_error();
         Update::FullRedraw
     }
@@ -134,64 +192,158 @@ impl LockScreenState {
         if !self.is_visible() {
             return Update::Ignored;
         }
-
-        if byte == 27 && self.setting_password {
-            self.setting_password = false;
-            self.clear_input();
-            self.clear_error();
+        if self.account == Account::Unavailable {
+            return Update::Consumed;
+        }
+        if matches!(byte, 3 | 27) {
+            return self.cancel();
+        }
+        if self.work != Work::Idle {
+            return Update::Consumed;
+        }
+        if self.expire(ticks()) {
             return Update::FullRedraw;
         }
-
         if byte == b'\n' || byte == b'\r' {
-            if self.setting_password {
-                return self.save_password();
-            }
-            if self.password_len == 0 {
-                self.is_locked = false;
-                self.clear_error();
-                return Update::FullRedraw;
-            }
-            return self.submit_password();
+            return self.submit();
         }
-
-        if !self.setting_password && self.password_len == 0 && byte == b' ' {
-            self.is_locked = false;
-            return Update::FullRedraw;
-        }
-
         if byte == 8 || byte == 127 {
-            if self.input_len > 0 {
-                self.input_len -= 1;
-                self.input[self.input_len] = 0;
-                self.clear_error();
-                return Update::Redraw;
+            if self.input_len == 0 {
+                return Update::Consumed;
             }
-            return Update::Consumed;
-        }
-
-        if (0x20..=0x7e).contains(&byte) {
-            if self.input_len < PASSWORD_CAPACITY {
-                self.input[self.input_len] = byte;
-                self.input_len += 1;
-                self.clear_error();
-                return Update::Redraw;
-            }
-        }
-        Update::Consumed
-    }
-
-    fn unlock_from_click(&mut self) -> Update {
-        if !self.is_locked {
-            return Update::Consumed;
-        }
-        if self.password_len == 0 {
-            self.is_locked = false;
-            self.clear_error();
-            Update::FullRedraw
+            self.input_len -= 1;
+            self.input[self.input_len].zeroize();
+        } else if (0x20..=0x7e).contains(&byte) && self.input_len < PASSWORD_CAPACITY {
+            self.input[self.input_len] = byte;
+            self.input_len += 1;
         } else {
-            self.submit_password()
+            return Update::Consumed;
+        }
+        self.last_key = ticks();
+        self.clear_error();
+        Update::Redraw
+    }
+}
+
+pub fn initialize() {
+    let password = Password::load();
+    let mut lock = lock_state().lock();
+    lock.account = match password {
+        Ok((account, _)) => account,
+        Err(message) => {
+            lock.set_error(message);
+            Account::Unavailable
+        }
+    };
+    lock.setting_password = lock.account == Account::Unconfigured;
+    lock.is_locked = lock.account != Account::Disabled;
+    lock.rotate = lock.account == Account::Protected;
+    drop(lock);
+    super::enable();
+    queue_update(true);
+}
+
+fn timed<T>(operation: &str, f: impl FnOnce() -> T) -> T {
+    let start = ticks();
+    let result = f();
+    crate::serial_println!(
+        "[AUTH] Argon2id {} {} ticks at {} Hz",
+        operation,
+        ticks().saturating_sub(start),
+        TICKS_PER_SECOND
+    );
+    result
+}
+
+// The GUI input task owns hashing and I/O. Neither runs under the IRQ mutex.
+pub(crate) fn process_pending() {
+    let mut input = Zeroizing::new([0u8; PASSWORD_CAPACITY]);
+    let (len, saving, removing, enroll, rotate) = {
+        let mut lock = lock_state().lock();
+        if lock.expire(ticks()) {
+            drop(lock);
+            queue_update(true);
+            return;
+        }
+        if lock.work != Work::Queued {
+            return;
+        }
+        lock.work = Work::Running;
+        input.copy_from_slice(&lock.input);
+        let len = lock.input_len;
+        lock.clear_input();
+        (
+            len,
+            lock.setting_password,
+            lock.removing,
+            lock.account == Account::Unconfigured,
+            lock.rotate,
+        )
+    };
+    let result = (|| {
+        if !saving {
+            let stored = Password::load()?.1.ok_or(b"Cannot read password".as_slice())?;
+            timed("verify", || stored.verify(&input[..len]))?;
+            if removing {
+                {
+                    let mut lock = lock_state().lock();
+                    if lock.work == Work::Cancelled {
+                        return Err(b"Cancelled".as_slice());
+                    }
+                    lock.work = Work::Committing;
+                }
+                return Password::disable();
+            }
+            if !rotate {
+                return Ok(());
+            }
+        }
+        // A boot salt can only replace the stored salt after authentication.
+        if lock_state().lock().work == Work::Cancelled {
+            return Err(b"Cancelled".as_slice());
+        }
+        let replacement = timed("hash", || Password::create(&input[..len]))?;
+        input.zeroize();
+        {
+            let mut lock = lock_state().lock();
+            if lock.work == Work::Cancelled {
+                return Err(b"Cancelled".as_slice());
+            }
+            lock.work = Work::Committing;
+        }
+        replacement.persist()
+    })();
+    input.zeroize();
+    let mut lock = lock_state().lock();
+    let cancelled = lock.work == Work::Cancelled;
+    lock.work = Work::Idle;
+    match result {
+        Err(password::MISMATCH) => {
+            lock.failed(ticks());
+            lock.set_error(password::MISMATCH);
+        }
+        _ if cancelled => {}
+        Ok(()) => {
+            lock.account = if removing { Account::Disabled } else { Account::Protected };
+            lock.removing = false;
+            lock.rotate = false;
+            lock.setting_password = false;
+            lock.failures = 0;
+            lock.retry_at = 0;
+            if !saving || enroll {
+                lock.is_locked = false;
+            }
+            lock.clear_error();
+        }
+        Err(message) => {
+            if lock.is_locked {
+                lock.setting_password = enroll;
+            }
+            lock.set_error(message);
         }
     }
+    drop(lock);
+    queue_update(true);
 }
 
 fn rtc_hour_minute() -> (u32, u32) {
@@ -216,25 +368,29 @@ pub fn is_locked() -> bool {
     lock_state().lock().is_locked
 }
 
-pub(super) fn is_visible() -> bool {
+pub(crate) fn is_visible() -> bool {
     lock_state().lock().is_visible()
 }
 
 fn queue_update(full_redraw: bool) {
     let mut gui = state().lock();
+    if full_redraw {
+        super::events::cancel_capture(&mut gui);
+        gui.dragging = None;
+        gui.resizing = None;
+        gui.volume = super::volume::Menu::CLOSED;
+    }
     queue_pending_gui_frame(&mut gui, full_redraw);
 }
 
 pub fn lock_screen() {
     let changed = {
         let mut lock = lock_state().lock();
-        if lock.is_locked {
+        if lock.is_locked || lock.account == Account::Disabled || lock.work == Work::Committing {
             false
         } else {
             lock.is_locked = true;
-            lock.setting_password = false;
-            lock.clear_input();
-            lock.clear_error();
+            lock.cancel();
             true
         }
     };
@@ -243,17 +399,25 @@ pub fn lock_screen() {
     }
 }
 
+pub(super) fn has_password() -> bool {
+    lock_state().lock().account == Account::Protected
+}
+
 pub fn begin_password_setup() {
     {
         let mut lock = lock_state().lock();
-        lock.setting_password = true;
+        if lock.is_locked || lock.work != Work::Idle {
+            return;
+        }
+        lock.removing = lock.account == Account::Protected;
+        lock.setting_password = !lock.removing;
         lock.clear_input();
         lock.clear_error();
     }
     queue_update(true);
 }
 
-pub(super) fn handle_key(byte: u8) -> bool {
+pub(crate) fn handle_key(byte: u8) -> bool {
     let update = lock_state().lock().handle_key(byte);
     match update {
         Update::Ignored => false,
@@ -282,16 +446,18 @@ pub(super) fn handle_mouse(x: i32, y: i32, buttons: u8) -> bool {
         gui.mouse_buttons = buttons;
         gui.dragging = None;
         gui.resizing = None;
-        (click_started, old_cursor != (x, y))
+        let width = framebuffer::dimensions().unwrap_or((1280, 800)).0;
+        let volume =
+            gui.volume
+                .pointer(width, true, false, (x, y), click_started, buttons & 1 != 0);
+        (
+            click_started && !volume,
+            old_cursor != (x, y) || gui.volume.dirty(),
+        )
     };
 
     let update = if click_started && point_in_unlock_button(x, y) {
-        let mut lock = lock_state().lock();
-        if lock.setting_password {
-            lock.save_password()
-        } else {
-            lock.unlock_from_click()
-        }
+        lock_state().lock().submit()
     } else {
         Update::Consumed
     };
@@ -369,7 +535,7 @@ pub(super) fn card_is_stale() -> bool {
     lock.drawn_input_len != Some(lock.input_len)
         || lock.drawn_error_len != Some(lock.error_len)
         || lock.drawn_setting_password != Some(lock.setting_password)
-        || lock.drawn_password_mode != Some(lock.password_len == 0)
+        || lock.drawn_password_mode != Some(lock.account == Account::Unconfigured)
 }
 
 fn greeting_id() -> u8 {
@@ -390,7 +556,7 @@ fn mark_card_drawn(lock: &mut LockScreenState) {
     lock.drawn_input_len = Some(lock.input_len);
     lock.drawn_error_len = Some(lock.error_len);
     lock.drawn_setting_password = Some(lock.setting_password);
-    lock.drawn_password_mode = Some(lock.password_len == 0);
+    lock.drawn_password_mode = Some(lock.account == Account::Unconfigured);
 }
 
 fn unlock_button_bounds(screen_width: usize, screen_height: usize) -> (usize, usize, usize, usize) {
@@ -525,7 +691,18 @@ pub(super) fn draw_card_background(surface: &mut Surface) {
 
 pub(super) fn draw_card(wallpaper: &Surface) {
     let (screen_width, screen_height) = (wallpaper.width(), wallpaper.height());
-    let lock = *lock_state().lock();
+    let (enroll, setting_password, removing, pending, input_len, error_message, error_len) = {
+        let lock = lock_state().lock();
+        (
+            lock.account == Account::Unconfigured,
+            lock.setting_password,
+            lock.removing,
+            lock.work != Work::Idle,
+            lock.input_len,
+            lock.error_message,
+            lock.error_len,
+        )
+    };
     let card = card_bounds(screen_width, screen_height);
     let Some(mut surface) = Surface::new(card.2, card.3) else {
         return;
@@ -553,19 +730,7 @@ pub(super) fn draw_card(wallpaper: &Surface) {
         "m",
     );
 
-    if lock.is_locked && lock.password_len == 0 && !lock.setting_password {
-        let hint = "Press Enter or Space to unlock";
-        let (hint_width, hint_height) = measure_text_ttf(FontId::Regular, LABEL_FONT_SIZE, hint);
-        draw_text_ttf(
-            &mut surface,
-            card.2.saturating_sub(hint_width) / 2,
-            INPUT_TOP + INPUT_HEIGHT.saturating_sub(hint_height) / 2,
-            FontId::Regular,
-            LABEL_FONT_SIZE,
-            MUTED,
-            hint,
-        );
-    } else {
+    {
         // Clean centered input box with monospace masked glyphs.
         let input_width = INPUT_WIDTH.min(card.2.saturating_sub(24));
         let input_x = card.2.saturating_sub(input_width) / 2;
@@ -585,7 +750,11 @@ pub(super) fn draw_card(wallpaper: &Surface) {
             INPUT_BACKGROUND,
         );
         let masked = [b'*'; PASSWORD_CAPACITY];
-        let masked_str = core::str::from_utf8(&masked[..lock.input_len]).unwrap_or("");
+        let masked_str = if removing && input_len == 0 && !pending {
+            "Current password"
+        } else {
+            core::str::from_utf8(&masked[..input_len]).unwrap_or("")
+        };
         let (masked_width, masked_height) =
             measure_text_ttf(FontId::Mono, MASKED_INPUT_FONT_SIZE, masked_str);
         draw_text_ttf(
@@ -599,8 +768,8 @@ pub(super) fn draw_card(wallpaper: &Surface) {
         );
     }
 
-    if lock.error_len != 0 {
-        let error_str = core::str::from_utf8(&lock.error_message[..lock.error_len]).unwrap_or("");
+    if error_len != 0 {
+        let error_str = core::str::from_utf8(&error_message[..error_len]).unwrap_or("");
         let (error_width, _) = measure_text_ttf(FontId::Regular, LABEL_FONT_SIZE, error_str);
         draw_text_ttf(
             &mut surface,
@@ -623,7 +792,13 @@ pub(super) fn draw_card(wallpaper: &Surface) {
         button_height / 2,
         BUTTON_BACKGROUND,
     );
-    let button_label = if lock.setting_password {
+    let button_label = if pending {
+        "Please wait..."
+    } else if removing {
+        "Remove Password"
+    } else if enroll {
+        "Create Password"
+    } else if setting_password {
         "Save Password"
     } else {
         "Unlock"
@@ -655,8 +830,7 @@ pub(super) fn draw_card(wallpaper: &Surface) {
 }
 
 pub(super) fn draw_overlay(wallpaper: &Surface) {
-    let lock = *lock_state().lock();
-    if !lock.is_visible() {
+    if !is_visible() {
         return;
     }
     draw_floating(wallpaper);
@@ -675,48 +849,71 @@ mod tests {
     use super::*;
 
     #[test_case]
-    fn passwordless_lock_unlocks_on_enter() {
-        let mut lock = LockScreenState::default();
-        lock.is_locked = true;
-
-        assert_eq!(lock.handle_key(b'\n'), Update::FullRedraw);
-        assert!(!lock.is_locked);
+    fn removal_needs_input_and_can_be_cancelled() {
+        let mut lock = LockScreenState::new();
+        lock.account = Account::Protected;
+        lock.removing = true;
+        assert!(lock.is_visible());
+        lock.handle_key(b'\n');
+        assert_eq!(lock.work, Work::Idle);
+        lock.handle_key(b'x');
+        lock.handle_key(b'\n');
+        assert_eq!(lock.work, Work::Queued);
+        lock.handle_key(27);
+        assert!(!lock.is_visible());
+        assert!(lock.account == Account::Protected);
+        assert_eq!(lock.input, [0; PASSWORD_CAPACITY]);
     }
 
     #[test_case]
-    fn wrong_password_is_rejected_and_matching_password_unlocks() {
-        let mut lock = LockScreenState::default();
+    fn enrollment_cannot_be_bypassed() {
+        let mut lock = LockScreenState::new();
         lock.is_locked = true;
-        lock.password[..4].copy_from_slice(b"leaf");
-        lock.password_len = 4;
-
-        for byte in b"nope" {
-            lock.handle_key(*byte);
-        }
-        assert_eq!(lock.handle_key(b'\n'), Update::Redraw);
-        assert!(lock.is_locked);
-        assert_ne!(lock.error_len, 0);
-
-        for byte in b"leaf" {
-            lock.handle_key(*byte);
-        }
-        assert_eq!(lock.handle_key(b'\n'), Update::FullRedraw);
-        assert!(!lock.is_locked);
-    }
-
-    #[test_case]
-    fn saving_an_empty_password_restores_passwordless_unlock() {
-        let mut lock = LockScreenState::default();
-        lock.password[..4].copy_from_slice(b"leaf");
-        lock.password_len = 4;
         lock.setting_password = true;
+        for byte in [b'\n', 27, b'x', 3] {
+            lock.handle_key(byte);
+            assert!(lock.is_locked && lock.setting_password);
+        }
+        assert_eq!(lock.input, [0; PASSWORD_CAPACITY]);
+        assert_eq!(lock.work, Work::Idle);
+        lock.account = Account::Unavailable;
+        assert_eq!(lock.submit(), Update::Consumed);
+        assert!(lock.is_locked);
+    }
 
-        assert_eq!(lock.handle_key(b'\n'), Update::FullRedraw);
-        assert_eq!(lock.password_len, 0);
-        assert!(!lock.setting_password);
-
+    #[test_case]
+    fn cancellation_and_timeout_wipe_input() {
+        let mut lock = LockScreenState::new();
         lock.is_locked = true;
-        assert_eq!(lock.handle_key(b' '), Update::FullRedraw);
-        assert!(!lock.is_locked);
+        lock.setting_password = true;
+        for key in [3, 27] {
+            lock.handle_key(b'x');
+            lock.handle_key(b'\n');
+            assert_eq!(lock.work, Work::Queued);
+            assert_eq!(lock.handle_key(b'y'), Update::Consumed);
+            lock.handle_key(key);
+            assert_eq!(lock.work, Work::Idle);
+            assert_eq!(lock.input, [0; PASSWORD_CAPACITY]);
+        }
+        lock.handle_key(b'x');
+        assert!(lock.expire(lock.last_key + 60 * TICKS_PER_SECOND));
+        assert_eq!(lock.input, [0; PASSWORD_CAPACITY]);
+        assert!(lock.is_locked);
+    }
+
+    #[test_case]
+    fn retries_are_bounded_and_clear_input() {
+        let mut lock = LockScreenState::new();
+        lock.is_locked = true;
+        for delay in [1, 2, 4, 8, 16, 32, 32] {
+            let now = ticks();
+            lock.failed(now);
+            assert_eq!(lock.retry_at - now, delay * TICKS_PER_SECOND);
+            lock.handle_key(b'a');
+            lock.submit();
+            assert_eq!(lock.work, Work::Idle);
+            assert_eq!(lock.input, [0; PASSWORD_CAPACITY]);
+            assert!(lock.is_locked);
+        }
     }
 }

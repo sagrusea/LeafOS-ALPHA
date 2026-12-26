@@ -44,6 +44,22 @@ leafos_wait:
     syscall
     ret
 
+.global leafos_wallpaper
+.type leafos_wallpaper, @function
+leafos_wallpaper:
+    mov eax, 68
+    syscall
+    ret
+
+.global leafos_spawn_detached
+.type leafos_spawn_detached, @function
+leafos_spawn_detached:
+    xor r8d, r8d
+    mov r10, rcx
+    mov eax, 69
+    syscall
+    ret
+
 .global leafos_spawn_with_arguments
 .type leafos_spawn_with_arguments, @function
 leafos_spawn_with_arguments:
@@ -418,3 +434,17 @@ net_call leafos_ping, 60
 net_call leafos_net_config, 61
 net_call leafos_resolve, 62
 net_call leafos_dns_server, 63
+net_call leafos_perf_sample, 64
+net_call leafos_clipboard_set, 65
+net_call leafos_clipboard_get, 66
+
+.global leafos_clipboard_get_versioned
+.type leafos_clipboard_get_versioned, @function
+.global leafos_clipboard_get_sized
+.type leafos_clipboard_get_sized, @function
+leafos_clipboard_get_sized:
+leafos_clipboard_get_versioned:
+    mov r10, rcx
+    mov eax, 67
+    syscall
+    ret

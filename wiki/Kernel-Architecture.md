@@ -196,6 +196,71 @@ The packaged `gui-demo.app` exercises this path end to end: it creates a
 window, draws three retained colored panels and a text label, and exits on
 Escape or Ctrl+C.
 
+### ELAN clickpad gestures
+
+A tap presses the left button immediately and starts a 180 ms timer.
+Touching again within that interval keeps the same press and window
+capture. Moving starts a drag. A second quick, stationary tap releases
+the first click and presses again for a double-click. After moving, lift
+for up to 300 ms to reposition the finger without losing the drag.
+Physical button release uses a separate 30 ms debounce after movement.
+
+The first packet of each Precision Touchpad frame supplies the integrated
+and discrete left switches. Either holds the left button. Contact IDs
+track movement across slot changes. The driver uses motion before a second
+finger lands to distinguish the pressing finger from the pointing finger.
+When the descriptor includes confidence, low-confidence contacts remain
+visible in the trace and do not steer the pointer.
+
+The implementation follows [libinput tap gestures](https://wayland.freedesktop.org/libinput/doc/latest/tapping.html)
+and [thumb detection](https://wayland.freedesktop.org/libinput/doc/latest/touchpad-thumb-detection.html).
+For report layout see [Microsoft Precision Touchpad buttons](https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/touchpad-buttons-report-level-usages)
+and [Linux HID multitouch handling](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-multitouch.c).
+
+### ELAN hold trace
+
+The ELAN driver starts at Standard-mode and tries I²C Fast-mode for the
+identified touchpad only. Three matching descriptor reads enable continued
+use. A failed probe or three consecutive input read errors restore
+Standard-mode. F12 reports the current `fast_mode` setting, read count and
+`max_read_tsc` (longest observed read in timestamp-counter cycles).
+These counters reset on each dump. The mode indicates the controller
+setting, not a measured bus frequency.
+
+The serial console prints `TP` records during a left-button hold and follows
+remaining fingers through lift. Each record describes a completed input
+frame before GUI coalescing. The driver skips identical stale packets.
+
+```text
+TP 123M 1>1 2 1:0,0 2:-3,4 p-6,8
+```
+
+In this example, tick 123 is a held sample. The hardware and driver both
+report left down. Of two active contacts, finger 1 stayed still and finger
+2 moved by −3 and +4 raw units. The cursor moved by −6 and +8 pixels.
+New contact IDs start at zero delta. Mouse-mode reports use `m` for relative
+motion because they carry no finger IDs.
+
+| Mark | Meaning |
+| --- | --- |
+| `D` | Left down |
+| `M` | Still held, including stationary frames |
+| `U` | Release on an input frame |
+| `u` | Timed release after a tap, drag lock or switch debounce |
+| `T` | Double-tap releases the first press and starts the second |
+| `.` | Tracking remaining contacts after release |
+
+During a physical drag, check for `1>1` and changing deltas on the moving
+finger. A `0>1` means the driver kept the button held while the raw switch
+was up. This is expected during tap-and-drag and brief switch bounce.
+Check for an early `U` or `u` when a drag drops. A stationary thumb, screen
+edge, or fractional pointer movement can legitimately produce zero deltas.
+
+The serial writer drains a 512-record buffer without waiting on the UART.
+Allow time for output to catch up. `TP lost=N` counts overwritten trace
+records. F12 prints aggregate polling gaps, read errors and motion counts
+since the previous dump.
+
 ### Timer
 
 The kernel programs the legacy PIT to generate 100 interrupts per second on the

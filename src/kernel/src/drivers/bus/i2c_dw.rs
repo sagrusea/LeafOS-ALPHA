@@ -110,6 +110,12 @@ pub enum I2cError {
 struct DwI2cController {
     pci_addr: PciAddress,
     mmio_base: VirtAddr,
+    fast_addr: Option<u8>,
+}
+
+fn master_config(fast: bool) -> u32 {
+    let speed = if fast { IC_CON_SPEED_FAST } else { IC_CON_SPEED_STD };
+    IC_CON_MASTER_MODE | speed | IC_CON_RESTART_EN | IC_CON_SLAVE_DISABLE
 }
 
 impl DwI2cController {
@@ -156,11 +162,9 @@ impl DwI2cController {
             self.write_reg(IC_SDA_HOLD, DEFAULT_SDA_HOLD);
         }
 
-        // Configure Standard-Mode (100 kHz) master with repeated START enabled.
-        // 100 kHz is universally reliable across Skylake/Kaby Lake LPSS clocks and pull-ups.
-        let _ = IC_CON_SPEED_FAST;
-        let con = IC_CON_MASTER_MODE | IC_CON_SPEED_STD | IC_CON_RESTART_EN | IC_CON_SLAVE_DISABLE;
-        self.write_reg(IC_CON, con);
+        // Discovery and devices without a verified Fast-mode transfer use
+        // Standard-mode. Keep both sets of firmware SCL timings intact.
+        self.write_reg(IC_CON, master_config(false));
 
         Ok(())
     }
@@ -214,6 +218,9 @@ impl DwI2cController {
             return Err(I2cError::InvalidArgument);
         }
         self.set_enabled(false)?;
+        // IC_CON may only be changed with the controller disabled. Select
+        // the speed per target so other devices stay at Standard-mode.
+        self.write_reg(IC_CON, master_config(self.fast_addr == Some(addr)));
         self.write_reg(IC_TAR, u32::from(addr));
         let _ = self.read_reg(IC_CLR_INTR);
         let _ = self.read_reg(IC_CLR_TX_ABRT);
@@ -443,6 +450,7 @@ fn try_init_controller(addr: PciAddress) -> Option<DwI2cController> {
     let ctrl = DwI2cController {
         pci_addr: addr,
         mmio_base,
+        fast_addr: None,
     };
     if let Err(err) = ctrl.configure_master() {
         crate::serial_println!(
@@ -507,6 +515,19 @@ pub fn controller_count() -> usize {
     CONTROLLER_COUNT.load(Ordering::Acquire)
 }
 
+/// Select Fast-mode for one target. The caller must validate the device
+/// before polling it and revert to Standard-mode on transfer errors.
+pub(crate) fn set_fast_mode(bus: usize, addr: u8, enabled: bool) -> Result<(), I2cError> {
+    let slot = CONTROLLERS.get(bus).ok_or(I2cError::InvalidController)?;
+    let mut guard = slot.lock();
+    let ctrl = guard.as_mut().ok_or(I2cError::NotInitialized)?;
+    if addr > 0x7f || ctrl.fast_addr.is_some_and(|other| other != addr) {
+        return Err(I2cError::InvalidArgument);
+    }
+    ctrl.fast_addr = enabled.then_some(addr);
+    Ok(())
+}
+
 pub fn write(bus: usize, addr: u8, data: &[u8]) -> Result<(), I2cError> {
     let slot = CONTROLLERS.get(bus).ok_or(I2cError::InvalidController)?;
     let guard = slot.lock();
@@ -542,6 +563,14 @@ pub fn probe_device(bus: usize, addr: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test_case]
+    fn fast_mode_changes_only_the_speed_bits() {
+        let mask = 3 << 1;
+        assert_eq!(master_config(false) & mask, IC_CON_SPEED_STD);
+        assert_eq!(master_config(true) & mask, IC_CON_SPEED_FAST);
+        assert_eq!(master_config(true) & !mask, master_config(false) & !mask);
+    }
 
     #[test_case]
     fn uninitialized_controller_returns_error() {

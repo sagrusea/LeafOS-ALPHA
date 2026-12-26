@@ -276,6 +276,7 @@ impl TerminalBuffer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowRect {
+    pub(super) radius: u8,
     pub(super) x: usize,
     pub(super) y: usize,
     pub(super) width: usize,
@@ -285,6 +286,7 @@ pub(super) struct WindowRect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WindowText {
+    pub(super) style: u8,
     pub(super) x: usize,
     pub(super) y: usize,
     pub(super) bytes: [u8; MAX_TEXT_BYTES],
@@ -294,6 +296,7 @@ pub(super) struct WindowText {
 
 impl WindowText {
     pub(super) const EMPTY: Self = Self {
+        style: 0,
         x: 0,
         y: 0,
         bytes: [0; MAX_TEXT_BYTES],
@@ -304,6 +307,7 @@ impl WindowText {
 
 impl WindowRect {
     pub(super) const EMPTY: Self = Self {
+        radius: 0,
         x: 0,
         y: 0,
         width: 0,

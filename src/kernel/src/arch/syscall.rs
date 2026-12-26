@@ -139,6 +139,14 @@ pub const SYS_PING: u64 = 60;
 pub const SYS_NET_CONFIG: u64 = 61;
 pub const SYS_RESOLVE: u64 = 62;
 pub const SYS_DNS_SERVER: u64 = 63;
+pub const SYS_PERF_SAMPLE: u64 = 64;
+pub const SYS_CLIPBOARD_SET: u64 = 65;
+pub const SYS_CLIPBOARD_GET: u64 = 66;
+pub const SYS_CLIPBOARD_GET_VERSIONED: u64 = 67;
+pub const SYS_WALLPAPER: u64 = 68;
+pub const SYS_SPAWN_DETACHED: u64 = 69;
+pub const CLIPBOARD_TEXT_PLAIN: u64 = 1;
+pub const CLIPBOARD_MAX_BYTES: usize = 16 * 1024;
 
 pub const GRND_NONBLOCK: u64 = 1;
 pub const GRND_RANDOM: u64 = 2;
@@ -161,6 +169,7 @@ pub const SEEK_CUR: u64 = crate::tasking::fd::SEEK_CUR;
 pub const SEEK_END: u64 = crate::tasking::fd::SEEK_END;
 
 pub const MAX_SYSCALL_BUFFER: usize = 4096;
+const MAX_FILE_WRITE: usize = 64 * 1024;
 pub const MAX_SYSCALL_PATH: usize = 255;
 pub const MAX_SYSCALL_SLEEP_TICKS: u64 = 360_000;
 
@@ -169,6 +178,7 @@ pub const MAX_SYSCALL_SLEEP_TICKS: u64 = 360_000;
 pub const SYS_ERR_EPERM: u64 = (-1i64) as u64;
 pub const SYS_ERR_E2BIG: u64 = (-7i64) as u64;
 pub const SYS_ERR_EIO: u64 = (-5i64) as u64;
+pub const SYS_ERR_ENOSPC: u64 = (-28i64) as u64;
 pub const SYS_ERR_EPIPE: u64 = (-32i64) as u64;
 pub const SYS_ERR_EAGAIN: u64 = (-11i64) as u64;
 pub const SYS_ERR_EFAULT: u64 = (-14i64) as u64;
@@ -181,6 +191,7 @@ pub const SYS_ERR_ENFILE: u64 = (-23i64) as u64;
 pub const SYS_ERR_EADDRINUSE: u64 = (-98i64) as u64;
 pub const SYS_ERR_ENETDOWN: u64 = (-100i64) as u64;
 pub const SYS_ERR_ETIMEDOUT: u64 = (-110i64) as u64;
+pub const SYS_ERR_ECONNRESET: u64 = (-104i64) as u64;
 pub const SYS_ERR_ECONNREFUSED: u64 = (-111i64) as u64;
 pub const SYS_ERR_EHOSTUNREACH: u64 = (-113i64) as u64;
 pub const SYS_ERR_ERANGE: u64 = (-34i64) as u64;
@@ -388,8 +399,8 @@ syscall_bad_return:
 );
 
 #[unsafe(no_mangle)]
-extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
-    let frame = unsafe { &*frame };
+extern "C" fn syscall_dispatch(saved: *mut SyscallFrame) -> u64 {
+    let frame = unsafe { &*saved };
     match frame.rax {
         SYS_GET_TICKS => crate::timer::ticks(),
         SYS_EXIT => crate::tasking::scheduler::exit_current_with_code(frame.rdi),
@@ -401,7 +412,8 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_SLEEP => sys_sleep(frame.rdi),
         SYS_SPAWN => sys_spawn(frame),
         SYS_WAIT => sys_wait(frame),
-        SYS_SPAWN_WITH_ARGUMENTS => sys_spawn_with_arguments(frame),
+        SYS_SPAWN_WITH_ARGUMENTS | SYS_SPAWN_DETACHED => sys_spawn_with_arguments(frame),
+        SYS_WALLPAPER => sys_wallpaper(frame),
         SYS_FD_READ | SYS_FD_TRY_READ => sys_fd_read(frame),
         SYS_FD_WRITE | SYS_FD_TRY_WRITE => sys_fd_write(frame),
         SYS_PIPE => sys_pipe(frame),
@@ -460,6 +472,18 @@ extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_NET_INFO => sys_net_info(frame),
         SYS_NET_CONFIG => sys_net_config(frame),
         SYS_AUDIO_WRITE => sys_audio_write(frame),
+        SYS_PERF_SAMPLE => sys_perf_sample(frame),
+        SYS_CLIPBOARD_SET => sys_clipboard_set(frame),
+        SYS_CLIPBOARD_GET | SYS_CLIPBOARD_GET_VERSIONED => {
+            let mut required = 0;
+            let result = sys_clipboard_get(frame, &mut required);
+            // The entry stub restores RDX from this writable saved register.
+            // Keep R10 pointing at a single u64 for existing callers.
+            if frame.rax == SYS_CLIPBOARD_GET_VERSIONED {
+                unsafe { (*saved).rdx = required };
+            }
+            result
+        }
         SYS_SHUTDOWN => sys_shutdown(),
         _ => SYSCALL_NOT_IMPLEMENTED,
     }
@@ -693,10 +717,33 @@ fn hardware_report_fits_shell_buffer() {
 }
 
 #[inline(never)]
+fn sys_wallpaper(frame: &SyscallFrame) -> u64 {
+    let mut buffer = [0; MAX_SYSCALL_PATH];
+    let path = if frame.rdi == 5 {
+        match copy_user_path(frame.rsi, frame.rdx, &mut buffer) {
+            Ok(path) => Some(path),
+            Err(error) => return error,
+        }
+    } else {
+        None
+    };
+    let Some(owner) = crate::scheduler::current_task_id() else { return SYS_ERR_EPERM };
+    crate::gui::wallpaper(owner.get(), frame.rdi, path).unwrap_or(SYS_ERR_EINVAL)
+}
+
+#[inline(never)]
 fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
     // Keep the original five-word ABI for existing applications.
     let base = core::mem::size_of::<SysInfo>();
-    let required = if frame.rsi >= (base + 8) as u64 { base + 8 } else { base };
+    let required = if frame.rsi >= (base + 56) as u64 {
+        base + 56
+    } else if frame.rsi >= (base + 24) as u64 {
+        base + 24
+    } else if frame.rsi >= (base + 8) as u64 {
+        base + 8
+    } else {
+        base
+    };
     if frame.rsi < required as u64 {
         return SYS_ERR_EINVAL;
     }
@@ -726,6 +773,11 @@ fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
         max_task_count: crate::tasking::scheduler::MAX_TASKS as u64,
         cpu_count: cpu_count as u64,
     };
+    let (ram_total, ram_free) = if required >= base + 24 {
+        crate::mm::with_manager(|m| m.ram_bytes()).unwrap_or_default()
+    } else {
+        (0, 0)
+    };
     let fields = [
         info.uptime_ticks,
         info.heap_mapped_bytes,
@@ -733,8 +785,13 @@ fn sys_sysinfo(frame: &SyscallFrame) -> u64 {
         info.max_task_count,
         info.cpu_count,
         crate::drivers::battery::status(),
+        ram_total,
+        ram_free,
     ];
-    let mut output = [0u8; core::mem::size_of::<SysInfo>() + 8];
+    let mut output = [0u8; core::mem::size_of::<SysInfo>() + 56];
+    const VERSION: &[u8] = env!("CARGO_PKG_VERSION").as_bytes();
+    const _: () = assert!(VERSION.len() < 32);
+    output[base + 24..base + 24 + VERSION.len()].copy_from_slice(VERSION);
     for (index, field) in fields.into_iter().enumerate() {
         output[index * 8..index * 8 + 8].copy_from_slice(&field.to_le_bytes());
     }
@@ -862,7 +919,7 @@ fn sys_gui_draw_rect(frame: &SyscallFrame) -> u64 {
         || frame.rdx > usize::MAX as u64
         || frame.r10 > usize::MAX as u64
         || frame.r8 > usize::MAX as u64
-        || frame.r9 > 0x00ff_ffff
+        || frame.r9 > 0x10ff_ffff
     {
         return SYS_ERR_EINVAL;
     }
@@ -883,6 +940,7 @@ fn sys_gui_draw_rect(frame: &SyscallFrame) -> u64 {
         frame.r10 as usize,
         frame.r8 as usize,
         color,
+        (frame.r9 >> 24) as u8,
     ) {
         0
     } else {
@@ -898,7 +956,7 @@ fn sys_gui_draw_text(frame: &SyscallFrame) -> u64 {
         || frame.rsi > usize::MAX as u64
         || frame.rdx > usize::MAX as u64
         || frame.r8 > MAX_TEXT_BLOCK as u64
-        || frame.r9 > 0x00ff_ffff
+        || frame.r9 > 0x06ff_ffff
     {
         return SYS_ERR_EINVAL;
     }
@@ -921,6 +979,7 @@ fn sys_gui_draw_text(frame: &SyscallFrame) -> u64 {
     );
     let text = &text[..length];
     let drawn = if text.contains(&b'\n') {
+        if frame.r9 >> 24 != 0 { return SYS_ERR_EINVAL; }
         crate::gui::draw_window_text_block(
             owner,
             frame.rdi as u32,
@@ -937,6 +996,7 @@ fn sys_gui_draw_text(frame: &SyscallFrame) -> u64 {
             frame.rdx as usize,
             text,
             color,
+            (frame.r9 >> 24) as u8,
         )
     } else {
         false
@@ -1250,7 +1310,7 @@ fn sys_fd_read(frame: &SyscallFrame) -> u64 {
                     return error;
                 }
             }
-            Err(crate::tasking::scheduler::SchedulerError::BrokenPipe) => return SYS_ERR_EPIPE,
+            Err(crate::tasking::scheduler::SchedulerError::ConnectionReset) => return SYS_ERR_ECONNRESET,
             Err(crate::tasking::scheduler::SchedulerError::Io) => return SYS_ERR_EIO,
             Err(_) => return SYS_ERR_EIO,
         }
@@ -1279,6 +1339,7 @@ fn sys_open(frame: &SyscallFrame) -> u64 {
         Ok(fd) => fd as u64,
         Err(crate::tasking::scheduler::SchedulerError::Full) => SYS_ERR_EMFILE,
         Err(crate::tasking::scheduler::SchedulerError::FileNotFound) => SYS_ERR_ENOENT,
+        Err(crate::tasking::scheduler::SchedulerError::NoSpace) => SYS_ERR_ENOSPC,
         Err(crate::tasking::scheduler::SchedulerError::InvalidPath) => SYS_ERR_EINVAL,
         Err(crate::tasking::scheduler::SchedulerError::PermissionDenied) => SYS_ERR_EPERM,
         Err(_) => SYS_ERR_EIO,
@@ -1309,17 +1370,29 @@ fn sys_fd_write(frame: &SyscallFrame) -> u64 {
     if frame.rdi >= crate::tasking::fd::MAX_FDS as u64 {
         return SYS_ERR_EINVAL;
     }
-    let length = (frame.rdx as usize).min(MAX_SYSCALL_BUFFER);
-    if length == 0 {
+    let requested = frame.rdx as usize;
+    if requested == 0 {
         return 0;
     }
-    let mut buffer = [0u8; MAX_SYSCALL_BUFFER];
-    if crate::tasking::scheduler::copy_from_current_user(frame.rsi, &mut buffer[..length]).is_err()
+    // Amortize ext2 metadata commits for sequential file writes. Keep the
+    // normal stack buffer and short-write semantics for all other descriptors.
+    let mut small = [0u8; MAX_SYSCALL_BUFFER];
+    let mut large = alloc::vec::Vec::new();
+    let length = requested.min(MAX_FILE_WRITE);
+    let buffer = if length > small.len()
+        && crate::tasking::scheduler::current_fd_is_writable_file(frame.rdi as usize)
+        && large.try_reserve_exact(length).is_ok()
     {
+        large.resize(length, 0);
+        large.as_mut_slice()
+    } else {
+        &mut small[..length.min(MAX_SYSCALL_BUFFER)]
+    };
+    if crate::tasking::scheduler::copy_from_current_user(frame.rsi, buffer).is_err() {
         return SYS_ERR_EFAULT;
     }
     loop {
-        match crate::tasking::scheduler::write_current_fd(frame.rdi as usize, &buffer[..length]) {
+        match crate::tasking::scheduler::write_current_fd(frame.rdi as usize, buffer) {
             Ok(count) => {
                 crate::tasking::scheduler::wake_all_blocked_tasks();
                 return count as u64;
@@ -1334,6 +1407,7 @@ fn sys_fd_write(frame: &SyscallFrame) -> u64 {
                 }
             }
             Err(crate::tasking::scheduler::SchedulerError::BrokenPipe) => return SYS_ERR_EPIPE,
+            Err(crate::tasking::scheduler::SchedulerError::NoSpace) => return SYS_ERR_ENOSPC,
             Err(_) => return SYS_ERR_EIO,
         }
     }
@@ -1567,7 +1641,12 @@ fn sys_spawn_with_arguments(frame: &SyscallFrame) -> u64 {
         )
     };
     match launch {
-        Ok(task) => task.get(),
+        Ok(task) => {
+            if frame.rax == SYS_SPAWN_DETACHED {
+                let _ = crate::scheduler::set_task_auto_reap(task, true);
+            }
+            task.get()
+        }
         Err(crate::user_program::ProgramError::FileNotFound) => SYS_ERR_ENOENT,
         Err(crate::user_program::ProgramError::InvalidExtension)
         | Err(crate::user_program::ProgramError::InvalidAppFormat)
@@ -1606,6 +1685,64 @@ fn sys_wait(frame: &SyscallFrame) -> u64 {
     }
 }
 
+// Read-only snapshot. Do not expose arbitrary MSRs or change power policy.
+fn sys_perf_sample(frame: &SyscallFrame) -> u64 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count, _rdtsc};
+    use crate::drivers::gpu;
+    if frame.rsi < 10 * 8 { return SYS_ERR_EINVAL; }
+    let vendor = __cpuid(0);
+    let features = __cpuid(1);
+    // The calling app uses RDTSC between snapshots.
+    if features.edx & (1 << 4) == 0 || x86_64::registers::control::Cr4::read().bits() & 4 != 0 {
+        return SYSCALL_NOT_IMPLEMENTED;
+    }
+    let mut flags = u64::from(mm::framebuffer_wc_active());
+    if gpu::virtio::is_initialized() { flags |= 16; }
+    else if gpu::intel::is_initialized() && !gpu::intel::single_buffer() { flags |= 32; }
+    let mut aperf = 0;
+    let mut mperf = 0;
+    let mut hz = 0;
+    let mut base = 0;
+    let intel = [vendor.ebx, vendor.edx, vendor.ecx] == [0x756e6547, 0x49656e69, 0x6c65746e];
+    if intel && vendor.eax >= 6 && features.ecx & (1 << 31) == 0 && features.edx & (1 << 5) != 0 {
+        let power = __cpuid_count(6, 0);
+        if power.eax & (1 << 7) != 0 {
+            flags |= 2;
+            if unsafe { x86::msr::rdmsr(0x770) } & 1 != 0 { flags |= 4; }
+        }
+        if power.ecx & 1 != 0 {
+            flags |= 8;
+            aperf = unsafe { x86::msr::rdmsr(0xe8) };
+            mperf = unsafe { x86::msr::rdmsr(0xe7) };
+        }
+        if vendor.eax >= 0x16 {
+            base = u64::from(__cpuid(0x16).eax & 0xffff);
+        }
+        if vendor.eax >= 0x15 {
+            let ratio = __cpuid(0x15);
+            let model = ((features.eax >> 12) & 0xf0) | ((features.eax >> 4) & 15);
+            let crystal = match (ratio.ecx, model) {
+                (0, 0x8e | 0x9e) => 24_000_000, // Kaby Lake
+                (value, _) => value,
+            };
+            hz = (u64::from(crystal) * u64::from(ratio.ebx))
+                .checked_div(u64::from(ratio.eax)).unwrap_or(0);
+        }
+    }
+    let (outputs, output_tsc) = crate::gui::output_totals();
+    let cpu = u64::from(features.ebx >> 24);
+    let wall = crate::devices::audio::wall_clock().map(u64::from).unwrap_or(u64::MAX);
+    let sample = [unsafe { _rdtsc() }, hz, cpu, base, aperf, mperf, flags, outputs, output_tsc, wall];
+    let mut bytes = [0u8; 80];
+    for (dst, word) in bytes.chunks_exact_mut(8).zip(sample) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    if crate::tasking::scheduler::copy_to_current_user(frame.rdi, &bytes).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    0
+}
+
 #[inline(never)]
 fn sys_audio_write(frame: &SyscallFrame) -> u64 {
     let len = frame.rsi as usize;
@@ -1618,6 +1755,120 @@ fn sys_audio_write(frame: &SyscallFrame) -> u64 {
         return SYS_ERR_EFAULT;
     }
     crate::devices::audio::write(task.get() as u64, &buffer[..len]).unwrap_or(SYS_ERR_EIO)
+}
+
+// One kernel-owned snapshot. Never hold this lock while accessing user memory
+// or looking up the current task (both take the scheduler lock).
+struct Clipboard {
+    uid: u32,
+    generation: u64,
+    closed: bool,
+    len: usize,
+    bytes: [u8; CLIPBOARD_MAX_BYTES],
+}
+
+static CLIPBOARD: spin::Mutex<Clipboard> = spin::Mutex::new(Clipboard {
+    uid: 0,
+    generation: 0,
+    closed: false,
+    len: 0,
+    bytes: [0; CLIPBOARD_MAX_BYTES],
+});
+
+pub(crate) fn shutdown_clipboard() {
+    use zeroize::Zeroize;
+    let mut current = CLIPBOARD.lock();
+    current.closed = true;
+    current.bytes.zeroize();
+    current.len = 0;
+}
+
+// Keep large transfers off the syscall stack and scrub even on early returns.
+fn clipboard_buffer(len: usize) -> Result<zeroize::Zeroizing<alloc::vec::Vec<u8>>, u64> {
+    let mut bytes = alloc::vec::Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| SYS_ERR_ENOMEM)?;
+    bytes.resize(len, 0);
+    Ok(zeroize::Zeroizing::new(bytes))
+}
+
+#[inline(never)]
+fn sys_clipboard_set(frame: &SyscallFrame) -> u64 {
+    use crate::tasking::scheduler;
+    use zeroize::Zeroize;
+    if frame.rdx != CLIPBOARD_TEXT_PLAIN {
+        return SYS_ERR_EINVAL;
+    }
+    if frame.rsi > CLIPBOARD_MAX_BYTES as u64 {
+        return SYS_ERR_E2BIG;
+    }
+    let len = frame.rsi as usize;
+    let uid = scheduler::current_uid();
+    let mut next = match clipboard_buffer(len) {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
+    if len != 0 && scheduler::copy_from_current_user(frame.rdi, &mut next).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    if core::str::from_utf8(&next).is_err() {
+        return SYS_ERR_EINVAL;
+    }
+    let mut current = CLIPBOARD.lock();
+    if current.closed {
+        return SYS_ERR_EPERM;
+    }
+    current.bytes.zeroize();
+    current.bytes[..len].copy_from_slice(&next);
+    current.uid = uid;
+    current.len = len;
+    current.generation = current.generation.wrapping_add(1).max(1);
+    len as u64
+}
+
+#[inline(never)]
+fn sys_clipboard_get(frame: &SyscallFrame, required: &mut u64) -> u64 {
+    use crate::tasking::scheduler;
+    if frame.rdx != CLIPBOARD_TEXT_PLAIN {
+        return SYS_ERR_EINVAL;
+    }
+    let uid = scheduler::current_uid();
+    let mut bytes = match clipboard_buffer((frame.rsi as usize).min(CLIPBOARD_MAX_BYTES)) {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
+    // Sample all metadata and any requested payload under the same lock.
+    // User memory access and buffer allocation stay outside this section.
+    let (len, generation) = {
+        let current = CLIPBOARD.lock();
+        if current.uid != uid || current.closed {
+            (0, 0)
+        } else {
+            if frame.rsi != 0 && bytes.len() >= current.len {
+                bytes[..current.len].copy_from_slice(&current.bytes[..current.len]);
+            }
+            (current.len, current.generation)
+        }
+    };
+    let versioned = frame.rax == SYS_CLIPBOARD_GET_VERSIONED;
+    let short = frame.rsi != 0 && frame.rsi < len as u64;
+    if versioned && scheduler::validate_current_user_range(frame.r10, 8, true).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    if frame.rsi != 0 && len != 0 {
+        if versioned && frame.r10 < frame.rdi.saturating_add(frame.rsi.min(len as u64))
+            && frame.rdi < frame.r10.saturating_add(8)
+        {
+            return SYS_ERR_EINVAL;
+        }
+        if !short && scheduler::copy_to_current_user(frame.rdi, &bytes[..len]).is_err() {
+            return SYS_ERR_EFAULT;
+        }
+    }
+    if versioned && scheduler::copy_to_current_user(frame.r10, &generation.to_le_bytes()).is_err() {
+        return SYS_ERR_EFAULT;
+    }
+    *required = len as u64;
+    if short { SYS_ERR_ERANGE } else { len as u64 }
 }
 
 #[inline(never)]
@@ -1738,6 +1989,7 @@ fn sys_write_file(frame: &SyscallFrame) -> u64 {
     }
 
     match crate::fs::ext2::write_file(path, &contents[..contents_length]) {
+        Err(crate::fs::ext2::Ext2Error::NoSpace) => SYS_ERR_ENOSPC,
         Ok(()) => 0,
         Err(crate::fs::ext2::Ext2Error::InvalidPath) => SYS_ERR_EINVAL,
         Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
@@ -2209,6 +2461,7 @@ fn sys_rename(frame: &SyscallFrame) -> u64 {
         Err(error) => return error,
     };
     match crate::fs::ext2::rename(old_path, new_path) {
+        Err(crate::fs::ext2::Ext2Error::NoSpace) => SYS_ERR_ENOSPC,
         Ok(()) => 0,
         Err(crate::fs::ext2::Ext2Error::NotFound) => SYS_ERR_ENOENT,
         Err(crate::fs::ext2::Ext2Error::AlreadyExists) => SYS_ERR_EEXIST,
@@ -2350,12 +2603,13 @@ fn fallback_random_u64() -> u64 {
     z ^ (z >> 31)
 }
 
+pub(crate) fn hardware_random_u64() -> Option<u64> {
+    try_rdseed_u64().or_else(try_rdrand_u64)
+}
+
 pub(crate) fn next_random_u64(prefer_rdseed: bool) -> u64 {
     if prefer_rdseed {
-        if let Some(value) = try_rdseed_u64() {
-            return value;
-        }
-        if let Some(value) = try_rdrand_u64() {
+        if let Some(value) = hardware_random_u64() {
             return value;
         }
     } else {
@@ -4300,6 +4554,23 @@ mod tests {
             assert_eq!(heap_mapped, 0);
             assert_eq!(active_tasks, 1);
 
+            // The extended record exposes physical RAM even when heap data is hidden.
+            let mut extended = [0u8; 64];
+            assert_eq!(
+                dispatch(SyscallFrame {
+                    rax: SYS_SYSINFO,
+                    rdi: buf,
+                    rsi: extended.len() as u64,
+                    ..SyscallFrame::default()
+                }),
+                0
+            );
+            scheduler::copy_from_current_user(buf, &mut extended).expect("extended sysinfo");
+            let total = u64::from_le_bytes(extended[48..56].try_into().unwrap());
+            let free = u64::from_le_bytes(extended[56..64].try_into().unwrap());
+            assert_eq!(total, mm::with_manager(|m| m.ram_bytes().0).unwrap());
+            assert!(free < total);
+
             // Hardware summaries are available to the unprivileged shell.
             let hw = |len| dispatch(SyscallFrame {
                 rax: SYS_HWINFO,
@@ -4521,6 +4792,144 @@ mod tests {
                 }),
                 0
             );
+        });
+    }
+
+    #[test_case]
+    fn clipboard_copies_between_tasks_and_preserves_valid_data() {
+        use crate::tasking::scheduler;
+        let buf = mm::USER_SPACE_START + 0x2000;
+        let call = |rax, rdi, rsi, rdx| {
+            let mut frame = SyscallFrame { rax, rdi, rsi, rdx, ..SyscallFrame::default() };
+            syscall_dispatch(&mut frame)
+        };
+        let tag = CLIPBOARD_TEXT_PLAIN;
+        let max = CLIPBOARD_MAX_BYTES as u64;
+        scheduler::with_test_user_task(&[], || {
+            scheduler::set_current_credentials(1000, 0).unwrap();
+            let large = call(SYS_MMAP, 0, max, PROT_READ | PROT_WRITE);
+            assert!((mm::USER_SPACE_START..mm::USER_SPACE_END).contains(&large));
+            let mut payload = alloc::vec![b'x'; CLIPBOARD_MAX_BYTES];
+            payload[4096] = 0;
+            payload[CLIPBOARD_MAX_BYTES - 1] = b'z';
+            scheduler::copy_to_current_user(large, &payload).unwrap();
+            assert_eq!(call(SYS_CLIPBOARD_SET, large, max, tag), max);
+            assert_eq!(call(SYS_CLIPBOARD_GET, 0, 0, tag), max);
+            scheduler::copy_to_current_user(large + max - 1, b"!").unwrap();
+            assert_eq!(call(SYS_CLIPBOARD_GET, large, max, tag), max);
+            scheduler::copy_from_current_user(large, &mut payload).unwrap();
+            assert_eq!(payload[4096], 0);
+            assert_eq!(payload[CLIPBOARD_MAX_BYTES - 1], b'z');
+            assert_eq!(call(SYS_MUNMAP, large, max, 0), 0);
+            scheduler::copy_to_current_user(buf, "é".as_bytes()).unwrap();
+            assert_eq!(call(SYS_CLIPBOARD_SET, buf, 2, tag), 2);
+            assert!(CLIPBOARD.lock().bytes[2..].iter().all(|&b| b == 0));
+            let generation = CLIPBOARD.lock().generation;
+            scheduler::copy_to_current_user(buf, &[0xff]).unwrap();
+            assert_eq!(call(SYS_CLIPBOARD_SET, buf, 1, tag), SYS_ERR_EINVAL);
+            assert_eq!(call(SYS_CLIPBOARD_SET, buf, 1, 0), SYS_ERR_EINVAL);
+            assert_eq!(call(SYS_CLIPBOARD_SET, buf, max + 1, tag), SYS_ERR_E2BIG);
+            assert_eq!(call(SYS_CLIPBOARD_SET, 0, 1, tag), SYS_ERR_EFAULT);
+            assert_eq!(CLIPBOARD.lock().generation, generation);
+        });
+        scheduler::with_test_user_task(&[], || {
+            let read_version = |capacity, expected, required| {
+                scheduler::copy_to_current_user(buf + 8, &[0xff; 8]).unwrap();
+                let mut frame = SyscallFrame {
+                    rax: SYS_CLIPBOARD_GET_VERSIONED,
+                    rdi: buf,
+                    rsi: capacity,
+                    rdx: tag,
+                    r10: buf + 8,
+                    ..SyscallFrame::default()
+                };
+                assert_eq!(syscall_dispatch(&mut frame), expected);
+                assert_eq!(frame.rdx, required);
+                let mut raw = [0; 8];
+                scheduler::copy_from_current_user(buf + 8, &mut raw).unwrap();
+                u64::from_le_bytes(raw)
+            };
+            scheduler::set_current_credentials(scheduler::ROOT_UID, scheduler::CAP_ALL).unwrap();
+            assert_eq!(read_version(1, 0, 0), 0);
+            scheduler::set_current_credentials(1001, 0).unwrap();
+            assert_eq!(call(SYS_CLIPBOARD_GET, 0, 0, tag), 0);
+            scheduler::set_current_credentials(1000, 0).unwrap();
+            assert_eq!(call(SYS_CLIPBOARD_GET, 0, 0, tag), 2);
+            let generation = read_version(0, 2, 2);
+            assert_ne!(generation, 0);
+            scheduler::copy_to_current_user(buf, b"---").unwrap();
+            assert_eq!(read_version(1, SYS_ERR_ERANGE, 2), generation);
+            let mut untouched = [0; 3];
+            scheduler::copy_from_current_user(buf, &mut untouched).unwrap();
+            assert_eq!(&untouched, b"---");
+            assert_eq!(read_version(2, 2, 2), generation);
+            assert_eq!(call(SYS_CLIPBOARD_GET_VERSIONED, buf, 2, tag), SYS_ERR_EFAULT);
+            assert_eq!(call(SYS_CLIPBOARD_GET, buf, 2, 0), SYS_ERR_EINVAL);
+            assert_eq!(call(SYS_CLIPBOARD_GET, 0, 2, tag), SYS_ERR_EFAULT);
+            for _ in 0..2 {
+                scheduler::copy_to_current_user(buf, b"---").unwrap();
+                assert_eq!(call(SYS_CLIPBOARD_GET, buf, 1, tag), SYS_ERR_ERANGE);
+                let mut out = [0; 3];
+                scheduler::copy_from_current_user(buf, &mut out).unwrap();
+                assert_eq!(&out, b"---");
+                assert_eq!(call(SYS_CLIPBOARD_GET, buf, 3, tag), 2);
+                scheduler::copy_from_current_user(buf, &mut out).unwrap();
+                assert_eq!(&out, "é-".as_bytes());
+            }
+            assert_eq!(call(SYS_CLIPBOARD_SET, 0, 0, 0), SYS_ERR_EINVAL);
+            assert_eq!(read_version(2, 2, 2), generation);
+            assert_eq!(call(SYS_CLIPBOARD_SET, 0, 0, tag), 0);
+            assert_eq!(read_version(0, 0, 0), generation + 1);
+            assert!(CLIPBOARD.lock().bytes.iter().all(|&b| b == 0));
+            assert_eq!(call(SYS_CLIPBOARD_GET, buf, 2, tag), 0);
+        });
+    }
+
+    #[test_case]
+    fn clipboard_multiline_retry_preserves_bytes_and_generation_across_tasks() {
+        use crate::tasking::scheduler;
+        let buf = mm::USER_SPACE_START + 0x2000;
+        let text = "Žluťoučký\n\0🍃".repeat(32);
+        let len = text.len() as u64;
+        scheduler::with_test_user_task(&[], || {
+            scheduler::set_current_credentials(1000, 0).unwrap();
+            scheduler::copy_to_current_user(buf, text.as_bytes()).unwrap();
+            let mut frame = SyscallFrame {
+                rax: SYS_CLIPBOARD_SET,
+                rdi: buf,
+                rsi: len,
+                rdx: CLIPBOARD_TEXT_PLAIN,
+                ..SyscallFrame::default()
+            };
+            assert_eq!(syscall_dispatch(&mut frame), len);
+        });
+        scheduler::with_test_user_task(&[], || {
+            scheduler::set_current_credentials(1000, 0).unwrap();
+            let read = |capacity| {
+                let mut frame = SyscallFrame {
+                    rax: SYS_CLIPBOARD_GET_VERSIONED,
+                    rdi: buf,
+                    rsi: capacity,
+                    rdx: CLIPBOARD_TEXT_PLAIN,
+                    r10: buf + 4096,
+                    ..SyscallFrame::default()
+                };
+                let result = syscall_dispatch(&mut frame);
+                let mut id = [0; 8];
+                scheduler::copy_from_current_user(buf + 4096, &mut id).unwrap();
+                (result, frame.rdx, u64::from_le_bytes(id))
+            };
+            let (status, size, generation) = read(256);
+            assert_eq!((status, size), (SYS_ERR_ERANGE, len));
+            assert_ne!(generation, 0);
+            assert_eq!(read(size), (len, len, generation));
+            let mut out = alloc::vec![0; text.len()];
+            scheduler::copy_from_current_user(buf, &mut out).unwrap();
+            assert_eq!(out, text.as_bytes());
+            assert_eq!(sys_clipboard_set(&SyscallFrame {
+                rdx: CLIPBOARD_TEXT_PLAIN,
+                ..SyscallFrame::default()
+            }), 0);
         });
     }
 

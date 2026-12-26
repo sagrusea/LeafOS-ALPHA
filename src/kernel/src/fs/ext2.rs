@@ -108,6 +108,48 @@ struct Inode {
 
 static EXT2: Once<Result<Metadata, Ext2Error>> = Once::new();
 static EXT2_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+// One mounted filesystem. Keep frequently reused metadata separate from
+// sequential data so that a large read cannot evict its own inode table.
+struct ReadCache {
+    blocks: [Option<u32>; 8],
+    bytes: [[u8; 4096]; 8],
+    next: usize,
+    pages: [ReadPage; 256],
+}
+
+struct ReadPage {
+    first: Option<u32>,
+    data: Vec<u8>,
+}
+
+impl ReadCache {
+    fn invalidate(&mut self, block: u32, blocks_per_page: u32) {
+        if let Some(slot) = self.blocks.iter().position(|&b| b == Some(block)) {
+            self.blocks[slot] = None;
+        }
+        // A 4 KiB read can start on any filesystem block. Its first
+        // block falls in this bucket or the preceding one.
+        let bucket = block / blocks_per_page;
+        for index in [bucket, bucket.wrapping_sub(1)] {
+            let slot = index as usize % self.pages.len();
+            let page = &mut self.pages[slot];
+            if page.first.is_some_and(|start| block.wrapping_sub(start) < blocks_per_page) {
+                page.first = None;
+            }
+        }
+    }
+}
+
+static READ_CACHE: Mutex<ReadCache> = Mutex::new(ReadCache {
+    blocks: [None; 8],
+    bytes: [[0; 4096]; 8],
+    next: 0,
+    pages: [const {
+        ReadPage { first: None, data: Vec::new() }
+    }; 256],
+});
+
 #[cfg(feature = "test-hooks")]
 static WRITE_FAILURE_AFTER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
@@ -184,20 +226,100 @@ fn read_block(metadata: Metadata, block: u32, output: &mut [u8]) -> Result<(), E
     block::read_sectors(lba, sectors, &mut output[..length]).map_err(Ext2Error::Disk)
 }
 
+fn read_metadata_block(metadata: Metadata, block: u32, output: &mut [u8]) -> Result<(), Ext2Error> {
+    let output = output
+        .get_mut(..metadata.block_size)
+        .ok_or(Ext2Error::InvalidFilesystem)?;
+    let mut cache = READ_CACHE.lock();
+    if let Some(slot) = cache.blocks.iter().position(|&b| b == Some(block)) {
+        output.copy_from_slice(&cache.bytes[slot][..output.len()]);
+    } else {
+        read_block(metadata, block, output)?;
+        let slot = cache.next;
+        cache.bytes[slot][..output.len()].copy_from_slice(output);
+        cache.blocks[slot] = Some(block);
+        cache.next = (slot + 1) % cache.blocks.len();
+    }
+    Ok(())
+}
+
+fn read_data_blocks(metadata: Metadata, first: u32, output: &mut [u8]) -> Result<(), Ext2Error> {
+    let lba = first
+        .checked_mul(u32::from(disk_block_size(metadata.block_size)?))
+        .ok_or(Ext2Error::InvalidFilesystem)?;
+    let sectors = disk_block_size(output.len())?;
+    if output.len() != 4096 {
+        return block::read_sectors(lba, sectors, output).map_err(Ext2Error::Disk);
+    }
+    let mut cache = READ_CACHE.lock();
+    let index = first as usize / (4096 / metadata.block_size) % cache.pages.len();
+    let page = &mut cache.pages[index];
+    if page.first == Some(first) {
+        output.copy_from_slice(&page.data);
+        return Ok(());
+    }
+    block::read_sectors(lba, sectors, output).map_err(Ext2Error::Disk)?;
+    // At most 1 MiB, allocated on demand. A cache miss must still succeed
+    // when the heap has no space for an optional copy.
+    if !page.data.is_empty() || page.data.try_reserve_exact(output.len()).is_ok() {
+        page.data.clear();
+        page.data.extend_from_slice(output);
+        page.first = Some(first);
+    }
+    Ok(())
+}
+
 fn write_block(metadata: Metadata, block: u32, input: &[u8]) -> Result<(), Ext2Error> {
-    if block >= metadata.blocks_count || input.len() < metadata.block_size {
+    let data = input.get(..metadata.block_size).ok_or(Ext2Error::InvalidFilesystem)?;
+    write_block_run(metadata, block, data)
+}
+
+fn write_block_run(metadata: Metadata, first: u32, data: &[u8]) -> Result<(), Ext2Error> {
+    let sectors = disk_block_size(data.len())?;
+    let count = (data.len() / metadata.block_size) as u32;
+    if count == 0 || data.len() % metadata.block_size != 0
+        || first.checked_add(count).is_none_or(|end| end > metadata.blocks_count)
+    {
         return Err(Ext2Error::InvalidFilesystem);
     }
-    #[cfg(feature = "test-hooks")]
-    if fail_test_write() {
-        return Err(Ext2Error::Disk(BlockError::Device));
-    }
-    let length = metadata.block_size;
-    let sectors = disk_block_size(length)?;
-    let lba = block
-        .checked_mul(u32::from(sectors))
+    let lba = first
+        .checked_mul(u32::from(disk_block_size(metadata.block_size)?))
         .ok_or(Ext2Error::InvalidFilesystem)?;
-    block::write_sectors(lba, sectors, &input[..length]).map_err(Ext2Error::Disk)
+    // Serialize invalidation with cache fills, even on failed writes or
+    // rollback. A formerly indirect block can become a data block.
+    let mut cache = READ_CACHE.lock();
+    for block in first..first + count {
+        #[cfg(feature = "test-hooks")]
+        if fail_test_write() {
+            return Err(Ext2Error::Disk(BlockError::Device));
+        }
+        cache.invalidate(block, (4096 / metadata.block_size) as u32);
+    }
+    block::write_sectors(lba, sectors, data).map_err(Ext2Error::Disk)
+}
+
+// These blocks are newly allocated and still private to the pending inode.
+// Batch adjacent full blocks without combining any metadata transaction writes.
+fn write_new_data(metadata: Metadata, blocks: &[u32], mut bytes: &[u8]) -> Result<(), Ext2Error> {
+    let size = metadata.block_size;
+    let mut i = 0;
+    while bytes.len() >= size {
+        let mut run = 1;
+        let limit = (bytes.len() / size).min(64 * 1024 / size);
+        while run < limit && blocks[i + run] == blocks[i] + run as u32 {
+            run += 1;
+        }
+        let (data, rest) = bytes.split_at(run * size);
+        write_block_run(metadata, blocks[i], data)?;
+        bytes = rest;
+        i += run;
+    }
+    if !bytes.is_empty() {
+        let mut tail = zeroed_block();
+        tail[..bytes.len()].copy_from_slice(bytes);
+        write_block(metadata, blocks[i], &tail)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "test-hooks")]
@@ -386,7 +508,7 @@ fn read_group_descriptor(
     let descriptor_block = descriptor_table
         .checked_add(u32::try_from(block_offset).map_err(|_| Ext2Error::InvalidFilesystem)?)
         .ok_or(Ext2Error::InvalidFilesystem)?;
-    read_block(metadata, descriptor_block, output)?;
+    read_metadata_block(metadata, descriptor_block, output)?;
     let inode_table = le32(output, descriptor_offset + 8);
     if inode_table >= metadata.blocks_count {
         return Err(Ext2Error::InvalidFilesystem);
@@ -425,7 +547,7 @@ fn read_inode(metadata: Metadata, inode_number: u32) -> Result<Inode, Ext2Error>
     let block_number = inode_table
         .checked_add(u32::try_from(block_delta).map_err(|_| Ext2Error::InvalidFilesystem)?)
         .ok_or(Ext2Error::InvalidFilesystem)?;
-    read_block(metadata, block_number, &mut block)?;
+    read_metadata_block(metadata, block_number, &mut block)?;
     if within_block + metadata.inode_size > metadata.block_size {
         return Err(Ext2Error::InvalidFilesystem);
     }
@@ -498,7 +620,7 @@ fn inode_data_block(
             return Ok(0);
         }
         if *cached_indirect_block != inode.single_indirect {
-            read_block(metadata, inode.single_indirect, indirect_data)?;
+            read_metadata_block(metadata, inode.single_indirect, indirect_data)?;
             *cached_indirect_block = inode.single_indirect;
         }
         le32(indirect_data, indirect_index * 4)
@@ -513,7 +635,7 @@ fn inode_data_block(
             return Ok(0);
         }
         if *cached_double_indirect_block != inode.double_indirect {
-            read_block(metadata, inode.double_indirect, double_indirect_data)?;
+            read_metadata_block(metadata, inode.double_indirect, double_indirect_data)?;
             *cached_double_indirect_block = inode.double_indirect;
             *cached_indirect_block = 0;
         }
@@ -525,7 +647,7 @@ fn inode_data_block(
             return Err(Ext2Error::InvalidFilesystem);
         }
         if *cached_indirect_block != indirect_block {
-            read_block(metadata, indirect_block, indirect_data)?;
+            read_metadata_block(metadata, indirect_block, indirect_data)?;
             *cached_indirect_block = indirect_block;
         }
         le32(indirect_data, inner_index * 4)
@@ -839,7 +961,7 @@ fn ensure_directory_entry_space(
 
 fn writable_metadata() -> Result<Metadata, Ext2Error> {
     let metadata = metadata()?;
-    if metadata.block_size != 1024
+    if !matches!(metadata.block_size, 1024 | 2048 | 4096)
         || metadata.group_count != 1
         || metadata.inode_size != 128
         || metadata.blocks_per_group < metadata.blocks_count - metadata.first_data_block
@@ -1098,14 +1220,6 @@ fn free_data_blocks(
     }
 }
 
-fn push_unique_block(blocks: &mut Vec<u32>, block: u32) -> Result<(), Ext2Error> {
-    if blocks.contains(&block) {
-        return Err(Ext2Error::InvalidFilesystem);
-    }
-    blocks.push(block);
-    Ok(())
-}
-
 fn collect_file_allocations(metadata: Metadata, inode: Inode) -> Result<Vec<u32>, Ext2Error> {
     if inode.size > (double_indirect_capacity(metadata)? * metadata.block_size) as u64 {
         return Err(Ext2Error::UnsupportedFeature);
@@ -1129,13 +1243,28 @@ fn collect_file_allocations(metadata: Metadata, inode: Inode) -> Result<Vec<u32>
     }
     let mut blocks = Vec::new();
     blocks
-        .try_reserve_exact(allocation_capacity)
+        .try_reserve_exact(allocation_capacity.min(metadata.blocks_count as usize))
         .map_err(|_| Ext2Error::AllocationFailed)?;
+    // Writable volumes have a single block group. Test membership in constant
+    // time instead of searching every previously visited block on each append.
+    let mut seen = zeroed_block();
+    let mut push = |block: u32| -> Result<(), Ext2Error> {
+        let index = block.checked_sub(metadata.first_data_block)
+            .ok_or(Ext2Error::InvalidFilesystem)? as usize;
+        let byte = seen.get_mut(index / 8).ok_or(Ext2Error::InvalidFilesystem)?;
+        let mask = 1 << (index % 8);
+        if *byte & mask != 0 {
+            return Err(Ext2Error::InvalidFilesystem);
+        }
+        *byte |= mask;
+        blocks.push(block);
+        Ok(())
+    };
     for block in inode.blocks.iter().copied().filter(|block| *block != 0) {
         if block >= metadata.blocks_count {
             return Err(Ext2Error::InvalidFilesystem);
         }
-        push_unique_block(&mut blocks, block)?;
+        push(block)?;
     }
     if inode.single_indirect != 0 {
         if inode.single_indirect >= metadata.blocks_count {
@@ -1149,10 +1278,10 @@ fn collect_file_allocations(metadata: Metadata, inode: Inode) -> Result<Vec<u32>
                 if block >= metadata.blocks_count {
                     return Err(Ext2Error::InvalidFilesystem);
                 }
-                push_unique_block(&mut blocks, block)?;
+                push(block)?;
             }
         }
-        push_unique_block(&mut blocks, inode.single_indirect)?;
+        push(inode.single_indirect)?;
     }
     if inode.double_indirect != 0 {
         if inode.double_indirect >= metadata.blocks_count {
@@ -1176,12 +1305,12 @@ fn collect_file_allocations(metadata: Metadata, inode: Inode) -> Result<Vec<u32>
                     if block >= metadata.blocks_count {
                         return Err(Ext2Error::InvalidFilesystem);
                     }
-                    push_unique_block(&mut blocks, block)?;
+                    push(block)?;
                 }
             }
-            push_unique_block(&mut blocks, indirect)?;
+            push(indirect)?;
         }
-        push_unique_block(&mut blocks, inode.double_indirect)?;
+        push(inode.double_indirect)?;
     }
     Ok(blocks)
 }
@@ -1515,8 +1644,10 @@ pub(crate) fn try_append_blocks(path: &str, offset: usize, data: &[u8]) -> Resul
     write_file_inner(path, data, Some(offset))
 }
 
+pub(crate) const LOCK_PASSWORD: &str = "etc/lock.password";
+
 pub(crate) fn write_config(path: &str, contents: &[u8]) -> Result<(), Ext2Error> {
-    if !matches!(path, "etc/dns.conf" | "etc/net.conf" | "etc/wallpaper.conf") {
+    if !matches!(path, "etc/dns.conf" | "etc/net.conf" | "etc/wallpaper.conf" | LOCK_PASSWORD) {
         return Err(Ext2Error::PermissionDenied);
     }
     write_file_inner(path, contents, None).map(|_| ())
@@ -1652,11 +1783,7 @@ fn write_file_inner(path: &str, contents: &[u8], append_at: Option<usize>) -> Re
     let allocated_block_count =
         i32::try_from(allocated_blocks - retained).map_err(|_| Ext2Error::InvalidFilesystem)?;
 
-    for (index, contents_chunk) in contents.chunks(metadata.block_size).enumerate() {
-        let mut data = zeroed_block();
-        data[..contents_chunk.len()].copy_from_slice(contents_chunk);
-        write_block(metadata, data_blocks[retained + index], &data)?;
-    }
+    write_new_data(metadata, &data_blocks[retained..], contents)?;
     if single_indirect != 0 {
         let mut pointer_block = zeroed_block();
         for index in 0..pointer_capacity {
@@ -1712,6 +1839,7 @@ fn write_file_inner(path: &str, contents: &[u8], append_at: Option<usize>) -> Re
         )?;
 
         let file_mode = match existing_inode {
+            _ if path == LOCK_PASSWORD => 0x8000 | 0o600,
             Some(inode) => inode.mode,
             None => 0x8000 | (0o666 & !current_umask()),
         };
@@ -2202,7 +2330,7 @@ fn read_inode_range(
         .unwrap_or(usize::MAX)
         .min(output.len());
     let mut copied = 0;
-    let mut block = zeroed_block();
+    let mut partial = None;
     let mut indirect_data = zeroed_block();
     let mut double_indirect_data = zeroed_block();
     let mut cached_indirect_block = 0;
@@ -2226,11 +2354,32 @@ fn read_inode_range(
             &mut double_indirect_data,
             &mut cached_double_indirect_block,
         )?;
-        let amount = (metadata.block_size - block_offset).min(copy_len - copied);
+        let mut amount = (metadata.block_size - block_offset).min(copy_len - copied);
         if block_number == 0 {
             output[copied..copied + amount].fill(0);
+        } else if amount == metadata.block_size {
+            // Read adjacent full blocks directly into the caller's buffer.
+            // A 4 KiB cap also keeps each device lock hold bounded.
+            while amount + metadata.block_size <= (copy_len - copied).min(4096) {
+                let delta = amount / metadata.block_size;
+                let next = inode_data_block(
+                    metadata,
+                    inode,
+                    block_index + delta,
+                    &mut indirect_data,
+                    &mut cached_indirect_block,
+                    &mut double_indirect_data,
+                    &mut cached_double_indirect_block,
+                )?;
+                if block_number.checked_add(delta as u32) != Some(next) {
+                    break;
+                }
+                amount += metadata.block_size;
+            }
+            read_data_blocks(metadata, block_number, &mut output[copied..copied + amount])?;
         } else {
-            read_block(metadata, block_number, &mut block)?;
+            let block = partial.get_or_insert_with(zeroed_block);
+            read_block(metadata, block_number, block)?;
             output[copied..copied + amount]
                 .copy_from_slice(&block[block_offset..block_offset + amount]);
         }

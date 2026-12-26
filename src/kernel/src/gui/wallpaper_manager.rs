@@ -31,11 +31,56 @@ pub(super) fn load() -> Option<(WallpaperPreset, Option<crate::image::Image>)> {
     Some((fallback, image))
 }
 
+static SAVE: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
+pub(crate) fn wallpaper(owner: u64, mode: u64, path: Option<&str>) -> Option<u64> {
+    {
+        let gui = super::state().lock();
+        if !gui.windows.iter().any(|w| w.visible && w.owner == owner) {
+            return None;
+        }
+        if mode == 0 {
+            return Some(WallpaperPreset::ALL.iter().position(|p| *p == gui.wallpaper_preset)
+                .map_or(5, |i| i as u64 + 1));
+        }
+    }
+
+    // Decode before taking the compositor or GUI locks.
+    let mut filename = [0; 320];
+    let (preset, image, config) = if let Some(path) = path {
+        let path = path.trim_start_matches('/');
+        if path.contains(['\n', '\r']) || path.trim_end() != path || path.len() >= filename.len() {
+            return None;
+        }
+        let limits = crate::image::WALLPAPER;
+        let bytes = crate::fs::ext2::read_file_vec(path, limits.max_file).ok()??;
+        let image = limits.decode(&bytes).ok()?;
+        filename[0] = b'/';
+        filename[1..=path.len()].copy_from_slice(path.as_bytes());
+        (WallpaperPreset::Image, Some(image), &filename[..=path.len()])
+    } else {
+        let preset = *WallpaperPreset::ALL.get((mode - 1) as usize)?;
+        (preset, None, preset.label())
+    };
+    let _guard = SAVE.lock();
+    {
+        // Keep the new image and its preset in sync across compositor frames.
+        let mut compositor = super::renderer::compositor()?.lock();
+        if let Some(image) = image {
+            compositor.set_wallpaper_image(image);
+        }
+        let mut gui = super::state().lock();
+        gui.wallpaper_preset = preset;
+        super::renderer::queue_pending_gui_frame(&mut gui, true);
+    }
+    Some(crate::fs::ext2::write_config(PATH, config).is_err() as u64)
+}
+
 pub(super) fn save() {
     // Serialize mouse devices, but release GUI state before touching disk.
-    static SAVE: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
     let _guard = SAVE.lock();
     let preset = super::state().lock().wallpaper_preset;
+    if preset == WallpaperPreset::Image { return; }
     if let Err(error) = crate::fs::ext2::write_config(PATH, preset.label()) {
         crate::serial_println!("[WARN] Wallpaper not saved: {:?}", error);
     }

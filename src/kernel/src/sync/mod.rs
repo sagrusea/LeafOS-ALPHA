@@ -53,6 +53,15 @@ impl<T> Mutex<T> {
 }
 
 impl<T: ?Sized> Mutex<T> {
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        let interrupt_state = InterruptState::disable();
+        let guard = self.inner.try_lock()?;
+        Some(MutexGuard {
+            guard: Some(guard),
+            _interrupt_state: interrupt_state,
+        })
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, T> {
         let interrupt_state = InterruptState::disable();
         let guard = self.inner.lock();

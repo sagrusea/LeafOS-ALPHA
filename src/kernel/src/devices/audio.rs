@@ -3,6 +3,7 @@
 use crate::{drivers::bus::pci, mm, serial_println, sync::Mutex};
 use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU8, Ordering};
 use x86_64::VirtAddr;
 
 const FORMAT: u16 = 0x11; // 48 kHz, 16 bits, two channels
@@ -11,6 +12,16 @@ const PAGES: usize = 16;
 const SIZE: usize = PAGE * PAGES;
 const TAG: u32 = 1 << 20;
 static OUTPUT: Mutex<Option<Output>> = Mutex::new(None);
+static VOLUME: AtomicU8 = AtomicU8::new(100);
+
+pub(crate) fn volume() -> u8 {
+    VOLUME.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_volume(percent: u8) {
+    VOLUME.store(percent.min(100), Ordering::Relaxed);
+}
+
 // Canonical PCM WAV, mono 48 kHz, signed 16-bit. Leave time for host audio to drain.
 const CONNECT: &[u8] = include_bytes!("usb-connect.wav");
 const CUE_END: usize = CONNECT.len() + 9600 * 2;
@@ -234,6 +245,7 @@ impl Drop for DmaPage {
 }
 
 struct Output {
+    controller: Registers,
     stream: Registers,
     bdl: DmaPage,
     pages: alloc::vec::Vec<DmaPage>,
@@ -295,6 +307,7 @@ impl Output {
             pages.push(page);
         }
         Some(Self {
+            controller: r,
             stream,
             bdl,
             pages,
@@ -341,6 +354,7 @@ impl Output {
             let idx = (self.position + self.queued) % SIZE;
             let dst = self.pages[idx / PAGE].0 as *mut i16;
             let frames = (PAGE - idx % PAGE) / 4;
+            let gain = i32::from(volume());
             for frame in 0..frames {
                 let mut sound = 0;
                 if self.cue < CONNECT.len() {
@@ -353,7 +367,7 @@ impl Output {
                     let music = self.pending.pop_front().unwrap_or(0);
                     unsafe {
                         dst.add(idx % PAGE / 2 + frame * 2 + channel)
-                            .write(music.saturating_add(sound));
+                            .write((i32::from(music.saturating_add(sound)) * gain / 100) as i16);
                     }
                 }
             }
@@ -392,6 +406,11 @@ pub fn initialize() {
     let output = pci::find_device(Output::probe);
     serial_println!("[HDA] playback ready={}", output.is_some());
     *OUTPUT.lock() = output;
+}
+
+/// HDA WALLCLK runs at 24 MHz even when the playback stream is idle.
+pub(crate) fn wall_clock() -> Option<u32> {
+    OUTPUT.lock().as_ref().map(|out| out.controller.read(0x30))
 }
 
 pub(crate) fn tick() {

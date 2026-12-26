@@ -362,13 +362,22 @@ fn poll_keyboard() {
             crate::gui::lockscreen::lock_screen();
             continue;
         }
+        if crate::gui::lockscreen::is_visible() {
+            if let Some(byte) = translate_hid_usage(usage, modifiers) {
+                crate::gui::lockscreen::handle_key(byte);
+            }
+            continue;
+        }
         if alt && usage == 0x2B {
             crate::gui::cycle_focus(shift);
             continue;
         }
         if let Some(byte) = translate_hid_usage(usage, modifiers) {
-            crate::drivers::input::enqueue(byte);
-            let _ = crate::gui::push_key(byte);
+            let shortcut = crate::drivers::input::clipboard_key(byte, shift);
+            let handled = crate::gui::push_key(shortcut.unwrap_or(byte));
+            if !handled || shortcut.is_none() {
+                crate::drivers::input::enqueue(byte);
+            }
             crate::tasking::scheduler::wake_all_blocked_tasks();
         }
     }
@@ -536,6 +545,9 @@ mod tests {
         assert_eq!(translate_hid_usage(0x04, 0), Some(b'a'));
         assert_eq!(translate_hid_usage(0x04, 0x02), Some(b'A'));
         assert_eq!(translate_hid_usage(0x06, 0x01), Some(0x03)); // Ctrl+C
+        assert_eq!(translate_hid_usage(0x1B, 0x01), Some(0x18)); // Ctrl+X
+        assert_eq!(translate_hid_usage(0x19, 0x01), Some(0x16)); // Ctrl+V
+        assert_eq!(translate_hid_usage(0x04, 0x01), Some(0x01)); // Ctrl+A
         assert_eq!(translate_hid_usage(0x1E, 0x02), Some(b'!'));
         assert_eq!(translate_hid_usage(0x50, 0), Some(0x80)); // Left
         assert_eq!(translate_hid_usage(0x4F, 0), Some(0x81)); // Right

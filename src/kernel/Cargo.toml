@@ -4,6 +4,9 @@ version = "0.5.2"
 edition = "2024"
 
 [dependencies]
+argon2 = { version = "0.5.3", default-features = false, features = ["zeroize"] }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 spin = "0.9.8"
 x86 = "0.52.0"
 uart_16550 = "0.6.0"

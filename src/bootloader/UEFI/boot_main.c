@@ -203,7 +203,7 @@ struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
 /* ========================================================================== */
 
 #define BOOT_INFO_MAGIC 0x52555354424F4F54ULL
-#define INITRD_MAX_SIZE (16ULL * 1024ULL * 1024ULL)
+#define INITRD_MAX_SIZE (128ULL * 1024ULL * 1024ULL)
 
 typedef struct {
     UINT64 Magic;
@@ -249,6 +249,7 @@ EFI_HANDLE gImageHandle = NULL;
 static EFI_PHYSICAL_ADDRESS gOriginalPageTableRoot = 0;
 static EFI_PHYSICAL_ADDRESS gKernelPageTableRoot = 0;
 static EFI_PHYSICAL_ADDRESS gPhysicalMemoryOffset = 0;
+static UINT64 gDirectMapEnd;
 static UINTN gPhysicalMemoryPml4Index = 0;
 
 static BOOLEAN GuidEqual(const EFI_GUID *Left, const EFI_GUID *Right)
@@ -655,6 +656,7 @@ static EFI_STATUS BuildPhysicalMemoryMapping(void)
             return Status;
         }
     }
+    gDirectMapEnd = MaxPhysicalAddress;
 
     return EFI_SUCCESS;
 }
@@ -774,9 +776,11 @@ static EFI_STATUS EnsureKernelPageTable(UINT64 VirtualAddress, UINT64 **PageTabl
             PAGE_TABLE_ENTRY_WRITABLE;
     } else if ((Level2[Level2Index] & PAGE_TABLE_ENTRY_HUGE) != 0) {
         UINT64 OldEntry = Level2[Level2Index];
-        UINT64 BasePhys = OldEntry & PAGE_TABLE_ADDRESS_MASK;
+        /* Large PAT is bit 12, whereas a 4 KiB PTE uses bit 7. */
+        UINT64 BasePhys = OldEntry & PAGE_TABLE_ADDRESS_MASK & ~(HUGE_PAGE_SIZE - 1);
         UINT64 Flags = OldEntry & ~(PAGE_TABLE_ADDRESS_MASK | PAGE_TABLE_ENTRY_HUGE);
         UINT64 *NewLevel1;
+        if (OldEntry & (1ULL << 12)) Flags |= 1ULL << 7;
 
         Status = AllocateZeroedPage(&NewPage);
         if (EFI_ERROR(Status)) {
@@ -795,6 +799,29 @@ static EFI_STATUS EnsureKernelPageTable(UINT64 VirtualAddress, UINT64 **PageTabl
     }
 
     *PageTable = (UINT64 *)(UINTN)(Level2[Level2Index] & PAGE_TABLE_ADDRESS_MASK);
+    return EFI_SUCCESS;
+}
+
+/* Split only the cloned mappings covering visible pixels. The kernel
+ * validates both aliases before changing either mapping's cache type. */
+static EFI_STATUS PrepareFramebufferPages(const BootInfo *Info)
+{
+    UINT64 Stride = (UINT64)Info->FramebufferPixelsPerScanLine * 4;
+    UINT64 Base = Info->FramebufferBase;
+    if (!Base || !Stride || !Info->FramebufferHeight ||
+        Info->FramebufferHeight > Info->FramebufferSize / Stride ||
+        Base >= (1ULL << 47) || Info->FramebufferSize > (1ULL << 47) - Base)
+        return EFI_SUCCESS;
+    UINT64 End = Base + Stride * Info->FramebufferHeight;
+    for (UINT64 Addr = Base & ~(HUGE_PAGE_SIZE - 1); Addr < End; Addr += HUGE_PAGE_SIZE) {
+        UINT64 *Table;
+        EFI_STATUS Status = EnsureKernelPageTable(Addr, &Table);
+        if (EFI_ERROR(Status)) return Status;
+        if (Addr < gDirectMapEnd) {
+            Status = EnsureKernelPageTable(gPhysicalMemoryOffset + Addr, &Table);
+            if (EFI_ERROR(Status)) return Status;
+        }
+    }
     return EFI_SUCCESS;
 }
 
@@ -1686,6 +1713,10 @@ EFI_STATUS EFIAPI efi_main(
         PrintHex64(Status);
         PrintAscii("\r\n");
         return Status;
+    }
+    Status = PrepareFramebufferPages(Info);
+    if (EFI_ERROR(Status)) {
+        PrintAscii("[WARN] Could not split all GOP mappings for WC\r\n");
     }
     Status = MapKernelVirtualRange(
         KERNEL_BASE_ADDRESS,

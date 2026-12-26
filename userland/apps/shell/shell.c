@@ -1,4 +1,4 @@
-#include "net.h"
+#include "../shared/net.h"
 
 _Static_assert(sizeof(leafos_gui_event_t) == 32, "GUI event ABI mismatch");
 _Static_assert(sizeof(leafos_gui_text_row_t) == 96, "GUI row ABI mismatch");
@@ -153,6 +153,7 @@ static void clear_bytes(char *bytes, unsigned long count) {
 }
 
 #include "terminal.h"
+#include "shell_clipboard.h"
 
 static void output_text(const char *text) {
     output_bytes(text, text_length(text));
@@ -186,6 +187,7 @@ static unsigned long wrapped_rows(void) {
 
 static void build_prompt(char *prompt, const input_line_t *line) {
     unsigned long limit = columns / 2;
+    if (limit + 2 >= columns) limit = columns - 3;
     unsigned long length = text_length(current_directory);
     unsigned long shown = length < limit ? length : limit;
     for (unsigned long i = 0; i < shown; ++i)
@@ -193,11 +195,24 @@ static void build_prompt(char *prompt, const input_line_t *line) {
     prompt[shown++] = '$';
     prompt[shown++] = ' ';
     unsigned long available = columns - shown;
-    unsigned long start = line->cursor >= available ? line->cursor - available + 1 : 0;
+    prompt_col = shown;
+    unsigned long caret = char_count(line->bytes, 0, line->cursor);
+    if (!marked.prompt || (!marked.dragging && marked.anchor == marked.focus))
+        prompt_start = at_column(line->bytes, 0, line->length,
+                                 caret >= available ? caret - available + 1 : 0);
+    unsigned long index = prompt_start;
+    int selected = marked.prompt && marked.anchor != marked.focus;
     for (unsigned long i = 0; i < available; ++i) {
-        unsigned long index = start + i;
-        prompt[shown + i] = index == line->cursor ? '_' :
-            index < line->length ? line->bytes[index] : ' ';
+        unsigned char c = index < line->length ? line->bytes[index] : ' ';
+        prompt[shown + i] = index == line->cursor && !selected ? '_' : c >= 128 ? '?' : c;
+        if (index < line->length) index = next_char(line->bytes, index, line->length);
+        else ++index;
+    }
+    if (selected && mark_last() > prompt_start) {
+        unsigned long left = char_count(line->bytes, prompt_start, mark_first());
+        unsigned long right = char_count(line->bytes, prompt_start, mark_last());
+        if (right > available) right = available;
+        if (left < right) highlight(last_displayed_rows, shown + left, right - left, 1);
     }
 }
 
@@ -240,14 +255,21 @@ static void redraw(const input_line_t *line) {
     unsigned long skip = total - rows - scroll_offset;
     unsigned long count = 0, row = 0, start = 0;
 
-    unsigned long extra = LEAFOS_GUI_RETAINED_TEXT_CAPACITY - (rows + 1) * ((columns + 63) / 64);
+    unsigned long extra = LEAFOS_GUI_RETAINED_TEXT_CAPACITY - 1 - (rows + 1) * ((columns + 63) / 64);
     leafos_gui_frame(window_id, 1);
     leafos_gui_draw_rect(window_id, 0, 40, shell_width, shell_height - 40, COLOR_BACKGROUND);
+    if (clip_message) {
+        unsigned long n = text_length(clip_message);
+        add_row(&count, 0, 0, clip_message, n < columns ? n : columns, COLOR_MUTED);
+        gui_text_rows[0].y = 50;
+    }
     for (unsigned long i = 0; i <= output_length && row < rows; ++i) {
         int newline = i == output_length || scrollback[i] == '\n';
         if (!newline && i - start < columns) continue;
         if (skip) --skip;
         else {
+            displayed[row].start = start;
+            displayed[row].end = i;
             // Reserve enough retained text slots for every row and the prompt.
             for (unsigned long j = start; j < i;) {
                 ink_t style = inks[j];
@@ -270,6 +292,7 @@ static void redraw(const input_line_t *line) {
         start = i + newline;
     }
     last_displayed_rows = rows;
+    highlight_output();
     if (line) draw_prompt(line, &count);
     else flush_rows(&count);
     leafos_gui_frame(window_id, 0);
@@ -507,7 +530,7 @@ static int read_file(const char *path, char *buffer, unsigned long capacity, uns
 }
 
 static void show_sysinfo(const char *heading) {
-    leafos_sysinfo_t info;
+    leafos_sysinfo_t info = {0};
     leafos_result_t result = leafos_sysinfo(&info, sizeof(info));
     if (result < 0) {
         print_error("sysinfo", result);
@@ -523,6 +546,13 @@ static void show_sysinfo(const char *heading) {
     print_two_digits((seconds / 60) % 60);
     output_text(":");
     print_two_digits(seconds % 60);
+    if (info.ram_total_bytes && info.ram_free_bytes <= info.ram_total_bytes) {
+        output_text("\nRAM used: ");
+        print_u64((info.ram_total_bytes - info.ram_free_bytes) / 1024);
+        output_text(" / ");
+        print_u64(info.ram_total_bytes / 1024);
+        output_text(" KiB");
+    }
     output_text("\nHeap mapped: ");
     print_u64(info.heap_mapped_bytes / 1024);
     output_text(" KiB\nScheduled tasks: ");
@@ -1031,7 +1061,9 @@ static void command_help(void) {
         "info [-os|-sw|-hw]\n  Show system, OS, software, or hardware details.\n"
         "ip | ifconfig | ping <host> [count]\n  Inspect the interface or send ICMP echoes.\n"
         "ip static <IPv4/prefix> <gateway> | ip dhcp\n  Set a temporary address or restart DHCP (root).\n"
-        "fetch http://<host>[:port][/path] [-o file]\n  Print an HTTP response or save its body.\n"
+        "fetch [--quiet] [--resume] http[s]://<host>[:port][/path] [-o file]\n"
+        "  Print the response or save its body. --quiet hides download progress and summary.\n"
+        "  Retry with --resume and the same -o file to continue a partial download.\n"
         "nc <host> <port> [text] | nc -l <port> [text]\n  Connect or accept one TCP stream.\n"
         "run <app> [args] | diskrun <app> [args]\n  Run an app and wait for it.\n"
         "<app> [args]\n  Run an app from /apps by its name.\n"
@@ -1401,7 +1433,7 @@ static int read_output_pipe(
     int *overflow
 ) {
     char buffer[256];
-    char pending[256];
+    static char pending[LEAFOS_CLIPBOARD_MAX_BYTES];
     unsigned long pending_length = 0;
     int eof = 0;
     int dirty = 0;
@@ -1430,7 +1462,12 @@ static int read_output_pipe(
                 ok = 0;
                 break;
             }
-            if (event.kind == LEAFOS_GUI_EVENT_KEY && input_fd >= 0 && !eof) {
+            if (dirty && event.kind == LEAFOS_GUI_EVENT_CLICK) redraw(NULL);
+            if (shell_pointer(&event, NULL) ||
+                (event.kind == LEAFOS_GUI_EVENT_KEY &&
+                 shell_chord(event.x_or_key, NULL, input_fd >= 0 && !eof ? pending : NULL, &pending_length))) {
+                redraw(NULL);
+            } else if (event.kind == LEAFOS_GUI_EVENT_KEY && input_fd >= 0 && !eof) {
                 if (event.x_or_key == 0x04) { // Ctrl+D
                     eof = 1;
                 } else if (pending_length < sizeof(pending)) {
@@ -1476,11 +1513,14 @@ static int read_output_pipe(
                 *overflow = 1;
             }
         } else {
+            unmark();
             output_bytes(buffer, (unsigned long)count);
             dirty = 1;
         }
     }
     if (input_fd >= 0) leafos_close(input_fd);
+    unmark();
+    clear_bytes(pending, sizeof(pending));
     mode = PLAIN;
     reset_style();
     return ok;
@@ -1498,6 +1538,18 @@ static void wait_for_task(leafos_u64 task_id) {
     }
 }
 
+// GUI editors consume window events, not stdin. Keep the prompt available
+// while they are open. Explicit redirection still uses the normal pipe path.
+static int launch_editor(const command_t *command, const char *path,
+                         const char *const *arguments, unsigned long count) {
+    if (command->input_path || command->output_path ||
+        (!text_equal(path, "/apps/edit.app") && !text_equal(path, "/apps/textedit.app")))
+        return 0;
+    leafos_result_t task = leafos_spawn_detached(path, text_length(path), arguments, count);
+    if (task < 0) print_error("editor", task);
+    return 1;
+}
+
 static int run_external(command_t *command, int run_command) {
     char path[LEAFOS_MAX_SYSCALL_PATH + 1];
     const char *arguments[16];
@@ -1506,6 +1558,8 @@ static int run_external(command_t *command, int run_command) {
         output_text("invalid program path or too many arguments\n");
         return 0;
     }
+
+    if (launch_editor(command, path, arguments, argument_count)) return 1;
 
     int output_read = -1;
     int output_write = -1;
@@ -1744,7 +1798,8 @@ static void execute_line(input_line_t *line) {
     }
     if (command_count == 1 && commands[0].input_path == 0
         && commands[0].output_path == 0
-        && is_builtin(commands[0].arguments[0])) {
+        && is_builtin(commands[0].arguments[0])
+        && !(commands[0].count == 1 && text_equal(commands[0].arguments[0], "settings"))) {
         command_builtin(&commands[0], line);
         return;
     }
@@ -1785,13 +1840,14 @@ static void input_backspace(input_line_t *line) {
     if (line->cursor == 0) {
         return;
     }
+    unsigned long prev = prev_char(line->bytes, line->cursor);
     move_bytes(
-        line->bytes + line->cursor - 1,
+        line->bytes + prev,
         line->bytes + line->cursor,
         line->length - line->cursor
     );
-    --line->cursor;
-    --line->length;
+    line->length -= line->cursor - prev;
+    line->cursor = prev;
     line->bytes[line->length] = '\0';
     history_browse = HISTORY_CAPACITY;
 }
@@ -1800,12 +1856,9 @@ static void input_delete(input_line_t *line) {
     if (line->cursor == line->length) {
         return;
     }
-    move_bytes(
-        line->bytes + line->cursor,
-        line->bytes + line->cursor + 1,
-        line->length - line->cursor - 1
-    );
-    --line->length;
+    unsigned long next = next_char(line->bytes, line->cursor, line->length);
+    move_bytes(line->bytes + line->cursor, line->bytes + next, line->length - next);
+    line->length -= next - line->cursor;
     line->bytes[line->length] = '\0';
     history_browse = HISTORY_CAPACITY;
 }
@@ -1882,7 +1935,7 @@ static void resize_window(unsigned long width, unsigned long height, const input
     visible_rows = height >= OUTPUT_START_Y + 30
         ? (height - OUTPUT_START_Y - 15) / OUTPUT_LINE_HEIGHT : 1;
     unsigned long chunks = (columns + CHUNK_COLUMNS - 1) / CHUNK_COLUMNS;
-    unsigned long capacity = LEAFOS_GUI_RETAINED_TEXT_CAPACITY / chunks - 1;
+    unsigned long capacity = (LEAFOS_GUI_RETAINED_TEXT_CAPACITY - 1) / chunks - 1;
     if (visible_rows > capacity) visible_rows = capacity;
     redraw(line);
 }
@@ -1922,6 +1975,10 @@ int main(void) {
             resize_window(event.x_or_key, event.y, &line);
             continue;
         }
+        if (shell_pointer(&event, &line)) {
+            redraw(&line);
+            continue;
+        }
         if (event.kind == LEAFOS_GUI_EVENT_MOUSE) {
             int wheel_delta = event_wheel_delta(&event);
             if (wheel_delta != 0) {
@@ -1933,6 +1990,20 @@ int main(void) {
             continue;
         }
         unsigned long key = event.x_or_key;
+        if (shell_chord(key, &line, NULL, NULL)) {
+            if (key == LEAFOS_KEY_CTRL_SHIFT_V || key == 0x16) scroll_offset = 0;
+            redraw(&line);
+            continue;
+        }
+        int repaint = marked.anchor != marked.focus || clip_message != NULL;
+        if (marked.prompt && marked.anchor != marked.focus &&
+            (key == 8 || key == 0x86 || (key >= 32 && key <= 126))) {
+            char byte = (char)key;
+            replace_input(&line, &byte, key == 8 || key == 0x86 ? 0 : 1);
+            redraw(&line);
+            continue;
+        }
+        unmark();
         if (key == KEY_PAGE_UP) {
             scroll_output(&line, (int)visible_rows);
             continue;
@@ -1967,11 +2038,11 @@ int main(void) {
             input_delete(&line);
         } else if (key == 0x80) {
             if (line.cursor != 0) {
-                --line.cursor;
+                line.cursor = prev_char(line.bytes, line.cursor);
             }
         } else if (key == 0x81) {
             if (line.cursor < line.length) {
-                ++line.cursor;
+                line.cursor = next_char(line.bytes, line.cursor, line.length);
             }
         } else if (key == 0x84) {
             line.cursor = 0;
@@ -1984,6 +2055,7 @@ int main(void) {
         } else if (key >= 0x20 && key <= 0x7e) {
             input_insert(&line, (unsigned char)key);
         }
-        redraw_prompt(&line);
+        if (repaint) redraw(&line);
+        else redraw_prompt(&line);
     }
 }
